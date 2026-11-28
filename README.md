@@ -16,7 +16,7 @@ ser chamadas por tarefas concorrentes sem sincronização.
 
 Comandos disponíveis: `help`, `clear`, `echo`, `about`, `date`, `time`, `tasks`, `parallel`, `ls`, `cd`, `pwd`, `vi`,
 `touch`, `mkdir`, `rmdir`, `rm`, `delete`, `mv`, `write`, `cat`, `python`, `python-stop`, `sqlite3`, `curl`, `halt` e `reboot`. O kernel lê e grava uma imagem ext4
-por setores ATA PIO. `make run` cria e conecta `ext4-2g.img`, uma imagem ext4
+por um dispositivo virtio-blk com filas DMA. `make run` cria e conecta `ext4-2g.img`, uma imagem ext4
 de 2 GiB, preservando `disk.img` e `ext4.img` preexistentes.
 O driver mapeia blocos diretos e indiretos simples, duplos e triplos.
 O comando `help` pagina a lista; pressione qualquer tecla para avançar ou `q`
@@ -176,9 +176,10 @@ e deve retornar `str` ou `bytes`. O corpo é lido conforme `Content-Length`, at�
 Respostas usam HTTP 200; requisições malformadas e erros do callback recebem
 400 e 500, respectivamente.
 
-O alvo `make install-python-stdlib` instala `/python311.zip` na imagem ext4 com
-CPython e os pacotes puros Django 5.2.19, asgiref 3.13.0 e sqlparse 0.6.1.
-`make run` também atualiza esse arquivo e instala o exemplo como `/django`.
+O alvo `make install-python-stdlib` instala ou atualiza somente `/python311.zip`
+na imagem ext4, com CPython e os pacotes puros Django 5.2.19, asgiref 3.13.0 e
+sqlparse 0.6.1. Execute esse alvo explicitamente depois de atualizar o código
+empacotado. `make run` reutiliza a imagem existente sem substituir arquivos.
 Como o servidor HTTP permanece ativo, inicie-o em segundo plano no terminal do
 maiOs com `python django &`; assim o prompt continua disponível. Acesse
 `http://127.0.0.1:8070/` no host e use `python-stop` para encerrar o servidor.
