@@ -1,5 +1,6 @@
 #include "ext4.h"
 #include "scheduler.h"
+#include "virtio_blk.h"
 
 #define SECTOR_SIZE 512u
 #define BLOCK_SIZE 1024u
@@ -24,11 +25,8 @@ static uint8_t read_inode_data[128];
 static uint32_t cwd_stack[MAX_PATH_DEPTH + 1];
 static char cwd_names[MAX_PATH_DEPTH][64];
 static uint32_t cwd_depth, cwd_inode;
+static int mount_error;
 
-static inline uint8_t inb(uint16_t p) { uint8_t v; __asm__ volatile("inb %1,%0":"=a"(v):"Nd"(p)); return v; }
-static inline void outb(uint16_t p,uint8_t v) { __asm__ volatile("outb %0,%1"::"a"(v),"Nd"(p)); }
-static inline uint16_t inw(uint16_t p) { uint16_t v; __asm__ volatile("inw %1,%0":"=a"(v):"Nd"(p)); return v; }
-static inline void outw(uint16_t p,uint16_t v) { __asm__ volatile("outw %0,%1"::"a"(v),"Nd"(p)); }
 static uint16_t rd16(const uint8_t *p) { return p[0] | (uint16_t)p[1]<<8; }
 static uint32_t rd32(const uint8_t *p) { return rd16(p) | (uint32_t)rd16(p+2)<<16; }
 static void wr16(uint8_t *p,uint16_t v) { p[0]=v; p[1]=v>>8; }
@@ -37,31 +35,8 @@ static void zero(uint8_t *p,size_t n) { for(size_t i=0;i<n;i++) p[i]=0; }
 static void copy(uint8_t *d,const uint8_t *s,size_t n) { for(size_t i=0;i<n;i++) d[i]=s[i]; }
 static int same(const char *a,const char *b) { while(*a&&*a==*b){a++;b++;}return *a==*b; }
 
-static int wait_ata(int data) {
-    for(uint32_t i=0;i<1000000;i++){ uint8_t s=inb(0x1f7); if(s&1)return 0; if(!(s&0x80)&&(!data||(s&8)))return 1; }
-    return 0;
-}
-static int wait_ata_command_ready(void) {
-    for(uint32_t i=0;i<1000000;i++){
-        uint8_t s=inb(0x1f7);
-        if(!(s&0x80)&&!(s&8))return 1;
-    }
-    return 0;
-}
-static int sector_io_once(uint32_t lba,uint8_t *buf,int write) {
-    if(lba>=0x10000000||!wait_ata_command_ready())return 0;
-    outb(0x1f6,0xe0|((lba>>24)&15)); outb(0x1f2,1); outb(0x1f3,lba); outb(0x1f4,lba>>8); outb(0x1f5,lba>>16); outb(0x1f7,write?0x30:0x20);
-    if(!wait_ata(1))return 0;
-    for(size_t i=0;i<256;i++) if(write) outw(0x1f0,buf[i*2]|(uint16_t)buf[i*2+1]<<8); else {uint16_t w=inw(0x1f0);buf[i*2]=w;buf[i*2+1]=w>>8;}
-    if(write){outb(0x1f7,0xe7);return wait_ata(0);} return 1;
-}
-static int sector_io(uint32_t lba,uint8_t *buf,int write) {
-    for(uint8_t attempt=0;attempt<3;attempt++)
-        if(sector_io_once(lba,buf,write))return 1;
-    return 0;
-}
-static int block_read(uint32_t b,uint8_t *p){return b<blocks_count&&sector_io(b*2,p,0)&&sector_io(b*2+1,p+512,0);}
-static int block_write(uint32_t b,const uint8_t *p){return b<blocks_count&&sector_io(b*2,(uint8_t*)p,1)&&sector_io(b*2+1,(uint8_t*)p+512,1);}
+static int block_read(uint32_t b,uint8_t *p){return b<blocks_count&&virtio_blk_read_sector(b*2,p)&&virtio_blk_read_sector(b*2+1,p+512);}
+static int block_write(uint32_t b,const uint8_t *p){return b<blocks_count&&virtio_blk_write_sector(b*2,p)&&virtio_blk_write_sector(b*2+1,p+512);}
 static uint8_t *group_desc(uint32_t group) { return group_descs[group]; }
 static int group_desc_write(uint32_t group) {
     uint8_t table[BLOCK_SIZE];
@@ -250,31 +225,32 @@ triple_indirect:
 }
 
 static int ext4_mount_impl(void){
-    uint8_t sec[512]; mounted=0;
-    if(!sector_io(2,sec,0))return 0;
+    uint8_t sec[512]; mounted=0; mount_error=0;
+    if(!virtio_blk_init()){mount_error=1;return 0;}
+    if(!virtio_blk_read_sector(2,sec)){mount_error=2;return 0;}
     copy(super,sec,512);
-    if(!sector_io(3,sec,0))return 0;
+    if(!virtio_blk_read_sector(3,sec)){mount_error=3;return 0;}
     copy(super+512,sec,512);
-    if(rd16(super+56)!=0xef53||rd32(super+24)!=0||rd16(super+88)<128)return 0;
+    if(rd16(super+56)!=0xef53||rd32(super+24)!=0||rd16(super+88)<128){mount_error=4;return 0;}
     blocks_count=rd32(super+4);inodes_count=rd32(super);first_data_block=rd32(super+20);blocks_per_group=rd32(super+32);inodes_per_group=rd32(super+40);inode_size=rd16(super+88);
     uint32_t compat=rd32(super+92), incompat=rd32(super+96), ro=rd32(super+100);
     /* 1 KiB ext2-layout subset with up to 256 block groups. */
     uint16_t desc_size=rd16(super+254);
-    if(!blocks_count||blocks_count>MAX_BLOCKS||first_data_block!=1||!blocks_per_group||blocks_per_group>BLOCKS_PER_GROUP_LIMIT||!inodes_per_group||inodes_per_group>BLOCKS_PER_GROUP_LIMIT||inode_size>BLOCK_SIZE||BLOCK_SIZE%inode_size|| (desc_size&&desc_size!=GROUP_DESC_SIZE))return 0;
-    if((compat&~0x59u)||(incompat&~0x02u)||(ro&~0x6bu))return 0;
+    if(!blocks_count||blocks_count>MAX_BLOCKS||first_data_block!=1||!blocks_per_group||blocks_per_group>BLOCKS_PER_GROUP_LIMIT||!inodes_per_group||inodes_per_group>BLOCKS_PER_GROUP_LIMIT||inode_size>BLOCK_SIZE||BLOCK_SIZE%inode_size|| (desc_size&&desc_size!=GROUP_DESC_SIZE)){mount_error=5;return 0;}
+    if((compat&~0x59u)||(incompat&~0x02u)||(ro&~0x6bu)){mount_error=6;return 0;}
     group_count=(blocks_count-first_data_block+blocks_per_group-1)/blocks_per_group;
-    if(!group_count||group_count>MAX_GROUPS||group_count*inodes_per_group<inodes_count)return 0;
+    if(!group_count||group_count>MAX_GROUPS||group_count*inodes_per_group<inodes_count){mount_error=7;return 0;}
     for(uint32_t g=0;g<group_count;){
         uint8_t table[BLOCK_SIZE];
-        if(!block_read(2+g/GROUP_DESCS_PER_BLOCK,table))return 0;
+        if(!block_read(2+g/GROUP_DESCS_PER_BLOCK,table)){mount_error=8;return 0;}
         uint32_t first=g;
         for(uint32_t n=0;n<GROUP_DESCS_PER_BLOCK&&g<group_count;n++,g++)
             copy(group_desc(g),table+n*GROUP_DESC_SIZE,GROUP_DESC_SIZE);
-        if(g==first)return 0;
+        if(g==first){mount_error=8;return 0;}
     }
     for(uint32_t g=0;g<group_count;g++){
         uint8_t *desc=group_desc(g);
-        if(rd32(desc)>=blocks_count||rd32(desc+4)>=blocks_count||rd32(desc+8)>=blocks_count)return 0;
+        if(rd32(desc)>=blocks_count||rd32(desc+4)>=blocks_count||rd32(desc+8)>=blocks_count){mount_error=9;return 0;}
     }
     cwd_depth=0;cwd_inode=ROOT_INODE;cwd_stack[0]=ROOT_INODE;
     mounted=1;return 1;
@@ -641,6 +617,14 @@ static int ext4_inode_number_impl(const char *path,uint32_t *result){
 int ext4_inode_number(const char *path,uint32_t *inode){
     scheduler_critical_enter();int ok=ext4_inode_number_impl(path,inode);scheduler_critical_leave();return ok;
 }
+int ext4_inode_size(uint32_t ino,uint32_t *size){
+    scheduler_critical_enter();
+    uint8_t raw[128];
+    int ok=mounted&&size&&inode_read(ino,raw);
+    if(ok)*size=rd32(raw+4);
+    scheduler_critical_leave();
+    return ok;
+}
 static int ext4_readlink_impl(const char *path,char *target,size_t capacity){
     if(!path||!*path||!target||!capacity)return 0;
     char old_directory[256],input[512],parent_input[512],parent[512],leaf[64];
@@ -754,6 +738,7 @@ static int ext4_symlink_impl(const char *target,const char *name){
 }
 
 int ext4_mount(void){scheduler_critical_enter();int ok=ext4_mount_impl();scheduler_critical_leave();return ok;}
+int ext4_mount_last_error(void){return mount_error;}
 int ext4_unlink(const char *name){scheduler_critical_enter();int ok=ext4_unlink_impl(name);scheduler_critical_leave();return ok;}
 int ext4_rmdir(const char *name){scheduler_critical_enter();int ok=ext4_rmdir_impl(name);scheduler_critical_leave();return ok;}
 int ext4_delete(const char *name){scheduler_critical_enter();int ok=ext4_delete_impl(name);scheduler_critical_leave();return ok;}

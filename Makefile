@@ -46,11 +46,14 @@ $(ARCH_STAMP):
 	@mkdir -p $(dir $@)
 	@touch $@
 
-$(KERNEL_IMAGE) kernel.elf: boot.o scheduler.o linux_compat.o linux_elf.o linux_fs.o memory.o archpkg.o archrepo.o zstd.o $(CPYTHON_KERNEL_OBJECT) pacman.o gitpack.o ext4.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a $(CPYTHON_ARCHIVE) $(CPYTHON_RUNTIME) $(CPYTHON_ADAPTER) linker.ld
-	$(LD) $(LDFLAGS) -o $@ boot.o scheduler.o linux_compat.o linux_elf.o linux_fs.o memory.o archpkg.o archrepo.o zstd.o $(CPYTHON_KERNEL_OBJECT) pacman.o gitpack.o ext4.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a $(CPYTHON_ADAPTER) $(CPYTHON_ARCHIVE) $(CPYTHON_RUNTIME) $(CPYTHON_LIBGCC)
+$(KERNEL_IMAGE) kernel.elf: boot.o scheduler.o linux_compat.o linux_elf.o linux_fs.o memory.o archpkg.o archrepo.o zstd.o $(CPYTHON_KERNEL_OBJECT) pacman.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a $(CPYTHON_ARCHIVE) $(CPYTHON_RUNTIME) $(CPYTHON_ADAPTER) linker.ld
+	$(LD) $(LDFLAGS) -o $@ boot.o scheduler.o linux_compat.o linux_elf.o linux_fs.o memory.o archpkg.o archrepo.o zstd.o $(CPYTHON_KERNEL_OBJECT) pacman.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a $(CPYTHON_ADAPTER) $(CPYTHON_ARCHIVE) $(CPYTHON_RUNTIME) $(CPYTHON_LIBGCC)
 
-kernel-pvh.elf: boot.o scheduler.o linux_compat.o linux_elf.o linux_fs.o memory.o archpkg.o archrepo.o zstd.o $(CPYTHON_KERNEL_OBJECT) pacman.o gitpack.o ext4.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a $(CPYTHON_ARCHIVE) $(CPYTHON_RUNTIME) $(CPYTHON_ADAPTER) linker-pvh.ld
-	$(LD) -m elf_x86_64 -T linker-pvh.ld -o $@ boot.o scheduler.o linux_compat.o linux_elf.o linux_fs.o memory.o archpkg.o archrepo.o zstd.o $(CPYTHON_KERNEL_OBJECT) pacman.o gitpack.o ext4.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a $(CPYTHON_ADAPTER) $(CPYTHON_ARCHIVE) $(CPYTHON_RUNTIME) $(CPYTHON_LIBGCC)
+kernel-pvh.elf: boot.o scheduler.o linux_compat.o linux_elf.o linux_fs.o memory.o archpkg.o archrepo.o zstd.o $(CPYTHON_KERNEL_OBJECT) pacman.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a $(CPYTHON_ARCHIVE) $(CPYTHON_RUNTIME) $(CPYTHON_ADAPTER) linker-pvh.ld
+	$(LD) -m elf_x86_64 -T linker-pvh.ld -o $@ boot.o scheduler.o linux_compat.o linux_elf.o linux_fs.o memory.o archpkg.o archrepo.o zstd.o $(CPYTHON_KERNEL_OBJECT) pacman.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a $(CPYTHON_ADAPTER) $(CPYTHON_ARCHIVE) $(CPYTHON_RUNTIME) $(CPYTHON_LIBGCC)
+
+virtio_blk.o: virtio_blk.c virtio_blk.h $(ARCH_STAMP)
+	$(CC) $(CFLAGS) -c $< -o $@
 
 archpkg.o: archpkg.c archpkg.h ext4.h $(ARCH_STAMP)
 	$(CC) $(CFLAGS) -Ithird_party/zstd -c $< -o $@
@@ -82,10 +85,10 @@ linux_fs.o: linux_fs.c linux_fs.h ext4.h memory.h $(ARCH_STAMP)
 memory.o: memory.c memory.h $(ARCH_STAMP)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-kernel.o: kernel.c third_party/cpython/ports/maios/cpython_port.h scheduler.h pacman.h archrepo.h memory.h linux_elf.h linux_compat.h $(ARCH_STAMP)
+kernel.o: kernel.c third_party/cpython/ports/maios/cpython_port.h scheduler.h pacman.h archrepo.h memory.h linux_elf.h linux_compat.h virtio_blk.h $(ARCH_STAMP)
 	$(CC) $(CFLAGS) -I$(CPYTHON_PORT) -c $< -o $@
 
-$(CPYTHON_KERNEL_OBJECT): kernel.c third_party/cpython/ports/maios/cpython_port.h scheduler.h pacman.h archpkg.h archrepo.h memory.h linux_elf.h linux_compat.h $(ARCH_STAMP)
+$(CPYTHON_KERNEL_OBJECT): kernel.c third_party/cpython/ports/maios/cpython_port.h scheduler.h pacman.h archpkg.h archrepo.h memory.h linux_elf.h linux_compat.h virtio_blk.h $(ARCH_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -I$(CPYTHON_PORT) -c $< -o $@
 
@@ -157,12 +160,12 @@ ext4-2g.img:
 	mke2fs -q -F -t ext4 -b 1024 -O ^has_journal,^metadata_csum,^64bit,^extent,^flex_bg,^dir_index ext4-2g.img
 
 install-python-stdlib: ext4-2g.img $(PYTHON_STDLIB_ZIP)
-	python3 tools/install_python_stdlib.py ext4-2g.img $(PYTHON_STDLIB_ZIP) --demo examples/django_demo.py
+	python3 tools/install_python_stdlib.py ext4-2g.img $(PYTHON_STDLIB_ZIP)
 
 run: run-grub
 
-run-pvh: kernel-pvh.elf ext4-2g.img install-python-stdlib
-	qemu-system-x86_64 -m 256M -cpu max -k pt-br -kernel kernel-pvh.elf -drive file=ext4-2g.img,format=raw,if=ide -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8070-:8070 -serial stdio -no-reboot
+run-pvh: kernel-pvh.elf ext4-2g.img
+	qemu-system-x86_64 -m 256M -cpu max -k pt-br -kernel kernel-pvh.elf -drive if=none,id=maiosdisk,file=ext4-2g.img,format=raw -device virtio-blk-pci,drive=maiosdisk,disable-modern=on -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8070-:8070 -serial stdio -no-reboot
 
 grub-iso: $(KERNEL_IMAGE) grub/grub.cfg
 	command -v grub-mkrescue >/dev/null || { echo "Falta grub-mkrescue. No Arch: sudo pacman -S grub xorriso mtools; no Debian/Ubuntu: sudo apt install grub-pc-bin grub-common xorriso mtools."; exit 1; }
@@ -175,11 +178,11 @@ grub-iso: $(KERNEL_IMAGE) grub/grub.cfg
 	cp grub/grub.cfg $(GRUB_ISO_ROOT)/boot/grub/grub.cfg
 	grub-mkrescue -o $(GRUB_ISO) $(GRUB_ISO_ROOT)
 
-run-grub: grub-iso ext4-2g.img install-python-stdlib
-	qemu-system-x86_64 -m 256M -cpu max -k pt-br -cdrom $(GRUB_ISO) -boot d -drive file=ext4-2g.img,format=raw,if=ide -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8070-:8070 -serial stdio -no-reboot
+run-grub: grub-iso ext4-2g.img
+	qemu-system-x86_64 -m 256M -cpu max -k pt-br -cdrom $(GRUB_ISO) -boot d -drive if=none,id=maiosdisk,file=ext4-2g.img,format=raw -device virtio-blk-pci,drive=maiosdisk,disable-modern=on -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8070-:8070 -serial stdio -no-reboot
 
 clean:
-	rm -f boot.o scheduler.o kernel.o pacman.o archpkg.o archrepo.o zstd.o linux_compat.o linux_elf.o linux_fs.o memory.o gitpack.o ext4.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a kernel.elf kernel-cpython.elf kernel-pvh.elf $(GRUB_ISO)
+	rm -f boot.o scheduler.o kernel.o pacman.o archpkg.o archrepo.o zstd.o linux_compat.o linux_elf.o linux_fs.o memory.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a kernel.elf kernel-cpython.elf kernel-pvh.elf $(GRUB_ISO)
 	rm -rf build/bearssl
 	rm -f $(ARCH_STAMP)
 	rm -rf $(CPYTHON_BUILD)

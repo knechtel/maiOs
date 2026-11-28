@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "ext4.h"
+#include "virtio_blk.h"
 #include "e1000.h"
 #include "net.h"
 #include "gitpack.h"
@@ -2240,7 +2241,19 @@ void kernel_main(void)
     if (network_stack_ready) net_init(mac);
     print("maiOs 0.1 - terminal do sistema\nDigite 'help' para ver os comandos.\n\n");
     if (disk_ready) print("Disco pronto.\n");
-    else print("Imagem ext4 ausente ou com recursos nao suportados.\n");
+    else {
+        print("Imagem ext4 ausente ou com recursos nao suportados.\n");
+        if (virtio_blk_last_error()) {
+            print("Diagnostico virtio-blk: ");
+            print_u32((uint32_t)virtio_blk_last_error());
+            put_char('\n');
+        }
+        if (ext4_mount_last_error()) {
+            print("Diagnostico ext4: ");
+            print_u32((uint32_t)ext4_mount_last_error());
+            put_char('\n');
+        }
+    }
     if (network_device_ready) {
         print("E1000 inicializada. MAC=");
         for (uint8_t i = 0; i < 6; ++i) {

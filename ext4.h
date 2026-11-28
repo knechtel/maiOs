@@ -10,12 +10,14 @@ typedef struct {
 } ext4_entry_t;
 
 int ext4_mount(void);
+int ext4_mount_last_error(void);
 int ext4_list(ext4_entry_t *entries, size_t capacity);
 int ext4_chdir(const char *path);
 int ext4_pwd(char *buffer, size_t capacity);
 int ext4_resolve_path(const char *path, char *resolved, size_t capacity,
                       int allow_missing_leaf);
 int ext4_inode_number(const char *path, uint32_t *inode);
+int ext4_inode_size(uint32_t inode, uint32_t *size);
 int ext4_readlink(const char *path, char *target, size_t capacity);
 /* Returns 0 when absent, 1 for a file, 2 for a directory, or 3 for a symlink. */
 int ext4_entry_type(const char *name);
