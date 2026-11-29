@@ -190,9 +190,12 @@ horários. Os wheels usados na compilação estão em `third_party/django_wheels
 O shell inclui `django-admin startproject NOME` e `django-admin startapp NOME`.
 Por exemplo, `django-admin startproject site` cria `site/` no diretório atual;
 depois, `cd site` e `django-admin startapp core` cria a aplicação `core/`.
-Para iniciar o projeto, ainda dentro de `site/`, use `django-admin runserver`;
-ele serve a aplicação WSGI na porta 8070, encaminhada para
-`http://127.0.0.1:8070/`. Pressione Ctrl+C no maiOs para parar o servidor.
+Para iniciar o projeto e liberar o terminal para outras tarefas, ainda dentro
+de `site/`, use `django-admin runserver &`. Ele serve a aplicação WSGI na porta
+8070, encaminhada para `http://127.0.0.1:8070/`; use `python-stop` para
+encerrá-lo. Sem `&`, o servidor ocupa o terminal até receber Ctrl+C. Enquanto
+estiver em segundo plano, o CPython e os comandos de rede ficam indisponíveis
+para outras tarefas.
 O comando usa os templates oficiais empacotados com o wheel Django e grava os
 arquivos no ext4. O `runserver` do maiOs usa o servidor WSGI do kernel porque o
 port não oferece sockets POSIX gerais.
