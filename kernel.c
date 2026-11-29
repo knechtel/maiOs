@@ -68,6 +68,7 @@ static void update_hardware_cursor(void);
 static char *next_argument(char **cursor);
 static void win_desktop(void);
 static void gui_console_char(char c);
+static uint8_t rtc_read_register(uint8_t reg);
 static void execute_command(char *command);
 
 static volatile uint8_t keyboard_ctrl_down;
@@ -400,6 +401,39 @@ static void gui_char(int x,int y,char ch,uint32_t c,int scale){
  for(int a=0;a<5;a++)for(int b=0;b<7;b++)if(g[a]&(1u<<b))gui_rect(x+a*scale,y+b*scale,scale,scale,c);
 }
 static void gui_text(int x,int y,const char*s,uint32_t c,int z){while(*s){gui_char(x,y,*s++,c,z);x+=6*z;}}
+static void gui_clock_draw(void)
+{
+ static uint64_t last_second = (uint64_t)-1;
+ static char clock_text[6] = "--:--";
+ uint64_t second = scheduler_ticks() / 100;
+ if (second != last_second) {
+  last_second = second;
+  for (unsigned int attempt = 0; attempt < 1000; ++attempt) {
+   if (rtc_read_register(0x0A) & 0x80) continue;
+   uint8_t hour = rtc_read_register(0x04), minute = rtc_read_register(0x02);
+   uint8_t status = rtc_read_register(0x0B);
+   if (rtc_read_register(0x0A) & 0x80) continue;
+   uint8_t pm = (hour & 0x80) != 0;
+   hour &= 0x7f;
+   if (!(status & 0x04)) {
+    hour = (uint8_t)((hour & 0x0f) + (hour >> 4) * 10);
+    minute = (uint8_t)((minute & 0x0f) + (minute >> 4) * 10);
+   }
+   if (!(status & 0x02)) { hour %= 12; if (pm) hour += 12; }
+   if (hour > 23 || minute > 59) break;
+   clock_text[0] = (char)('0' + hour / 10);
+   clock_text[1] = (char)('0' + hour % 10);
+   clock_text[2] = ':';
+   clock_text[3] = (char)('0' + minute / 10);
+   clock_text[4] = (char)('0' + minute % 10);
+   clock_text[5] = '\0';
+   break;
+  }
+ }
+ int x = (int)gui_width - 74, y = (int)gui_height - 29;
+ gui_rect(x - 2, (int)gui_height - 36, 64, 24, 0x00152136);
+ gui_text(x, y, clock_text, 0x00ffffff, 2);
+}
 static void gui_console_char(char c){
  const int left=(int)gui_width/2-220, top=(int)gui_height/2-95, bottom=(int)gui_height/2+145;
  if(c=='\n'){gui_terminal_x=0;gui_terminal_y+=18;}
@@ -415,7 +449,7 @@ static void gui_window(int x,int y,int w,int h,const char*title){gui_rect(x,y,w,
 static void gui_draw(int menu,int window){
  gui_rect(0,0,gui_width,gui_height,0x003a76b4);for(int y=40;y<(int)gui_height-50;y+=48)for(int x=40;x<(int)gui_width-40;x+=48)gui_rect(x,y,2,2,0x004681ba);
  if(window){gui_window((int)gui_width/2-250,(int)gui_height/2-170,500,340,window==1?"TERMINAL":window==2?"ARQUIVOS":"SOBRE O MAIOS");if(window==1){gui_text((int)gui_width/2-220,(int)gui_height/2-115,"DIGITE COMANDOS E PRESSIONE ENTER",0x00263d66,2);gui_terminal_x=0;gui_terminal_y=0;}else if(window==2){gui_text((int)gui_width/2-220,(int)gui_height/2-115,"NAVEGUE PELOS ARQUIVOS NO TERMINAL",0x00263d66,2);gui_text((int)gui_width/2-220,(int)gui_height/2-75,"USE LS, CD E CAT",0x00263d66,2);}else{gui_text((int)gui_width/2-220,(int)gui_height/2-115,"MAIOS - SISTEMA OPERACIONAL EXPERIMENTAL",0x00263d66,2);gui_text((int)gui_width/2-220,(int)gui_height/2-75,"AMBIENTE GRAFICO INICIAL",0x00263d66,2);}}
- gui_rect(0,(int)gui_height-44,gui_width,44,0x00152136);gui_rect(8,(int)gui_height-39,122,34,0x002b5797);gui_text(24,(int)gui_height-29,"INICIAR",0x00ffffff,2);gui_text((int)gui_width-130,(int)gui_height-29,"MAIOS",0x00ffffff,2);
+ gui_rect(0,(int)gui_height-44,gui_width,44,0x00152136);gui_rect(8,(int)gui_height-39,122,34,0x002b5797);gui_text(24,(int)gui_height-29,"INICIAR",0x00ffffff,2);gui_clock_draw();
  if(menu){int top=(int)gui_height-250;gui_rect(8,top,220,205,0x00e6edf7);gui_rect(8,top,220,30,0x00263d66);gui_text(20,top+9,"MENU INICIAR",0x00ffffff,2);gui_rect(14,top+37+gui_menu_selection*35,208,31,0x00c4d8f0);gui_text(24,(int)gui_height-200,"TERMINAL",0x00263d66,2);gui_text(24,(int)gui_height-165,"ARQUIVOS",0x00263d66,2);gui_text(24,(int)gui_height-130,"SOBRE",0x00263d66,2);gui_text(24,(int)gui_height-95,"FECHAR JANELA",0x00263d66,2);}
  gui_cursor_draw();
 }
@@ -427,6 +461,7 @@ static void win_desktop(void){
   int click=gui_mouse_poll();
   if(click){int x=gui_mouse_x,y=gui_mouse_y;int wx=(int)gui_width/2-250,wy=(int)gui_height/2-170;if(window&&x>=wx+470&&y>=wy&&y<wy+28){window=0;menu=0;gui_terminal_active=0;command_length=0;}else if(y>=(int)gui_height-44&&x<140){menu=!menu;if(menu)gui_menu_selection=0;}else if(menu&&x<235&&y>(int)gui_height-225){if(y>(int)gui_height-112)gui_menu_selection=3;else if(y>(int)gui_height-147)gui_menu_selection=2;else if(y>(int)gui_height-182)gui_menu_selection=1;else gui_menu_selection=0;window=gui_menu_selection==0?1:gui_menu_selection==1?2:gui_menu_selection==2?3:0;menu=0;command_length=0;gui_terminal_active=window==1;}gui_cursor_restore();gui_draw(menu,window);if(gui_terminal_active){gui_text((int)gui_width/2-220,(int)gui_height/2-95,"MAIOS:/#",0x00263d66,2);gui_terminal_x=8;}old_x=gui_mouse_x;old_y=gui_mouse_y;}
   if(old_x!=gui_mouse_x||old_y!=gui_mouse_y){gui_cursor_restore();old_x=gui_mouse_x;old_y=gui_mouse_y;gui_cursor_draw();}
+  if ((scheduler_ticks() % 100) == 0) { gui_cursor_restore(); gui_clock_draw(); gui_cursor_draw(); }
   if((inb(0x64)&1)&&!(inb(0x64)&0x20)){
    char key=read_key();
    if((uint8_t)key==0x1b){if(window){gui_terminal_active=0;window=0;gui_draw(menu,window);}else break;}
@@ -1730,14 +1765,20 @@ static void execute_command(char *command)
         else if (!disk_ready) print("Disco indisponivel.\n");
         else if (count == 1 || too_many) print("Uso: django-admin startproject|startapp|runserver [OPCOES] [&]\n");
         else if (background) {
-            size_t length = str_length(command + 12);
-            while (length && command[12 + length - 1] == ' ') --length;
-            if (!length || command[12 + length - 1] != '&' || length >= sizeof(background_django_arguments)) {
+            size_t length = 0;
+            for (int i = 1; i < count; ++i) {
+                size_t argument_length = str_length(arguments[i]);
+                if (length + argument_length + (i > 1 ? 1 : 0) >= sizeof(background_django_arguments)) {
+                    length = sizeof(background_django_arguments);
+                    break;
+                }
+                if (i > 1) background_django_arguments[length++] = ' ';
+                for (size_t j = 0; j < argument_length; ++j)
+                    background_django_arguments[length++] = arguments[i][j];
+            }
+            if (!length || length >= sizeof(background_django_arguments)) {
                 print("Uso: django-admin runserver [OPCOES] &\n");
             } else {
-                --length;
-                while (length && command[12 + length - 1] == ' ') --length;
-                for (size_t i = 0; i < length; ++i) background_django_arguments[i] = command[12 + i];
                 background_django_arguments[length] = '\0';
                 background_python_kind = 1;
                 background_python_stop = 0;
