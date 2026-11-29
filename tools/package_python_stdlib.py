@@ -5,11 +5,15 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import importlib.util
 import pathlib
+import sys
 import zipfile
+from importlib._bootstrap_external import _code_to_hash_pyc
 
 
 EXCLUDED_PARTS = {"__pycache__", "test", "tests", "idlelib", "tkinter", "turtledemo"}
+TARGET_MAGIC = b"\xa7\x0d\x0d\x0a"  # CPython 3.11 bytecode format.
 
 
 def archive_info(name: str) -> zipfile.ZipInfo:
@@ -17,6 +21,14 @@ def archive_info(name: str) -> zipfile.ZipInfo:
     info.compress_type = zipfile.ZIP_STORED
     info.external_attr = 0o100644 << 16
     return info
+
+
+def add_source(archive: zipfile.ZipFile, name: str, source: bytes) -> None:
+    archive.writestr(archive_info(name), source)
+    code = compile(source, "/python311.zip/" + name, "exec", dont_inherit=True)
+    bytecode = _code_to_hash_pyc(
+        code, importlib.util.source_hash(source), checked=False)
+    archive.writestr(archive_info(name + "c"), bytecode)
 
 
 def add_stdlib(archive: zipfile.ZipFile, root: pathlib.Path, overlay: pathlib.Path | None) -> None:
@@ -27,13 +39,23 @@ def add_stdlib(archive: zipfile.ZipFile, root: pathlib.Path, overlay: pathlib.Pa
             continue
         if path.suffix in {".pyc", ".pyo"}:
             continue
-        archive.writestr(archive_info(path.relative_to(root).as_posix()), path.read_bytes())
+        name = path.relative_to(root).as_posix()
+        source = path.read_bytes()
+        if path.suffix == ".py":
+            add_source(archive, name, source)
+        else:
+            archive.writestr(archive_info(name), source)
 
 
 def add_overlay(archive: zipfile.ZipFile, root: pathlib.Path) -> None:
     for path in sorted(root.rglob("*")):
         if path.is_file() and path.suffix not in {".pyc", ".pyo"}:
-            archive.writestr(archive_info(path.relative_to(root).as_posix()), path.read_bytes())
+            name = path.relative_to(root).as_posix()
+            source = path.read_bytes()
+            if path.suffix == ".py":
+                add_source(archive, name, source)
+            else:
+                archive.writestr(archive_info(name), source)
 
 
 def add_wheel(archive: zipfile.ZipFile, wheel: pathlib.Path) -> None:
@@ -44,7 +66,10 @@ def add_wheel(archive: zipfile.ZipFile, wheel: pathlib.Path) -> None:
             if name.endswith((".pyc", ".pyo")):
                 continue
             contents = source.read(name)
-            archive.writestr(archive_info(name), contents)
+            if name.endswith(".py"):
+                add_source(archive, name, contents)
+            else:
+                archive.writestr(archive_info(name), contents)
             if name == "django/contrib/auth/common-passwords.txt.gz":
                 archive.writestr(
                     archive_info("django/contrib/auth/common-passwords.txt"),
@@ -53,6 +78,8 @@ def add_wheel(archive: zipfile.ZipFile, wheel: pathlib.Path) -> None:
 
 
 def main() -> None:
+    if sys.version_info[:2] != (3, 11) or importlib.util.MAGIC_NUMBER != TARGET_MAGIC:
+        raise SystemExit("package_python_stdlib.py requires a CPython 3.11 bytecode compiler")
     parser = argparse.ArgumentParser()
     parser.add_argument("stdlib", type=pathlib.Path)
     parser.add_argument("output", type=pathlib.Path)
