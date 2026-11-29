@@ -132,7 +132,8 @@ static int inode_map_block(uint32_t ino,uint8_t *raw,uint32_t logical,int create
             wr32(raw+offset,ptr); wr32(raw+28,rd32(raw+28)+2);
             if(!inode_write(ino,raw))return 0;
         }
-        *result=ptr; return ptr!=0;
+        if(!ptr){*result=0;return create?0:2;}
+        *result=ptr; return 1;
     }
 
     logical-=12;
@@ -143,7 +144,8 @@ static int inode_map_block(uint32_t ino,uint8_t *raw,uint32_t logical,int create
             wr32(raw+88,ptr); wr32(raw+28,rd32(raw+28)+2);
             if(!inode_write(ino,raw))return 0;
         }
-        if(!ptr||!block_read(ptr,table))return 0;
+        if(!ptr){*result=0;return create?0:2;}
+        if(!block_read(ptr,table))return 0;
         uint32_t data=rd32(table+logical*4);
         if(!data&&create) {
             if(!allocate_zero_block(&data))return 0;
@@ -152,7 +154,8 @@ static int inode_map_block(uint32_t ino,uint8_t *raw,uint32_t logical,int create
             wr32(raw+28,rd32(raw+28)+2);
             if(!inode_write(ino,raw))return 0;
         }
-        *result=data; return data!=0;
+        if(!data){*result=0;return create?0:2;}
+        *result=data; return 1;
     }
 
     logical-=256;
@@ -163,7 +166,8 @@ static int inode_map_block(uint32_t ino,uint8_t *raw,uint32_t logical,int create
         wr32(raw+92,ptr); wr32(raw+28,rd32(raw+28)+2);
         if(!inode_write(ino,raw))return 0;
     }
-    if(!ptr||!block_read(ptr,table))return 0;
+    if(!ptr){*result=0;return create?0:2;}
+    if(!block_read(ptr,table))return 0;
     uint32_t first=logical/256,second=logical%256;
     uint32_t child=rd32(table+first*4);
     if(!child&&create) {
@@ -173,7 +177,8 @@ static int inode_map_block(uint32_t ino,uint8_t *raw,uint32_t logical,int create
         wr32(raw+28,rd32(raw+28)+2);
         if(!inode_write(ino,raw))return 0;
     }
-    if(!child||!block_read(child,table))return 0;
+    if(!child){*result=0;return create?0:2;}
+    if(!block_read(child,table))return 0;
     uint32_t data=rd32(table+second*4);
     if(!data&&create) {
         if(!allocate_zero_block(&data))return 0;
@@ -182,7 +187,8 @@ static int inode_map_block(uint32_t ino,uint8_t *raw,uint32_t logical,int create
         wr32(raw+28,rd32(raw+28)+2);
         if(!inode_write(ino,raw))return 0;
     }
-    *result=data; return data!=0;
+    if(!data){*result=0;return create?0:2;}
+    *result=data; return 1;
 
 triple_indirect:
     logical-=256*256;
@@ -193,7 +199,8 @@ triple_indirect:
         wr32(raw+96,ptr);wr32(raw+28,rd32(raw+28)+2);
         if(!inode_write(ino,raw))return 0;
     }
-    if(!ptr||!block_read(ptr,table))return 0;
+    if(!ptr){*result=0;return create?0:2;}
+    if(!block_read(ptr,table))return 0;
     uint32_t triple_first=logical/(256*256),middle=logical/256%256,last=logical%256;
     uint32_t triple_child=rd32(table+triple_first*4);
     if(!triple_child&&create) {
@@ -203,7 +210,8 @@ triple_indirect:
         wr32(raw+28,rd32(raw+28)+2);
         if(!inode_write(ino,raw))return 0;
     }
-    if(!triple_child||!block_read(triple_child,table))return 0;
+    if(!triple_child){*result=0;return create?0:2;}
+    if(!block_read(triple_child,table))return 0;
     uint32_t leaf=rd32(table+middle*4);
     if(!leaf&&create) {
         if(!allocate_zero_block(&leaf))return 0;
@@ -212,7 +220,8 @@ triple_indirect:
         wr32(raw+28,rd32(raw+28)+2);
         if(!inode_write(ino,raw))return 0;
     }
-    if(!leaf||!block_read(leaf,table))return 0;
+    if(!leaf){*result=0;return create?0:2;}
+    if(!block_read(leaf,table))return 0;
     data=rd32(table+last*4);
     if(!data&&create) {
         if(!allocate_zero_block(&data))return 0;
@@ -221,7 +230,8 @@ triple_indirect:
         wr32(raw+28,rd32(raw+28)+2);
         if(!inode_write(ino,raw))return 0;
     }
-    *result=data;return data!=0;
+    if(!data){*result=0;return create?0:2;}
+    *result=data;return 1;
 }
 
 static int ext4_mount_impl(void){
@@ -261,7 +271,7 @@ static int dir_find(uint32_t dir_ino,const char *name,uint32_t *ino,uint8_t *typ
     if(!inode_read(dir_ino,raw)||!rd32(raw+4))return 0;
     uint32_t blocks=(rd32(raw+4)+BLOCK_SIZE-1)/BLOCK_SIZE;
     for(uint32_t b=0;b<blocks;b++){
-        uint32_t physical;if(!inode_map_block(dir_ino,raw,b,0,&physical)||!block_read(physical,data))return 0;
+        uint32_t physical;if(inode_map_block(dir_ino,raw,b,0,&physical)!=1||!block_read(physical,data))return 0;
         for(uint32_t off=0;off+8<=BLOCK_SIZE;){
             uint32_t n=rd32(data+off);uint16_t rec=rd16(data+off+4);uint8_t len=data[off+6];
             if(rec<8||off+rec>BLOCK_SIZE||len>rec-8)return 0;
@@ -279,7 +289,7 @@ static int dir_add(uint32_t dir_ino,const char *name,uint32_t ino,uint8_t type){
     if(!len||len>255||!inode_read(dir_ino,raw))return 0;
     uint32_t blocks=(rd32(raw+4)+BLOCK_SIZE-1)/BLOCK_SIZE;
     for(uint32_t b=0;b<blocks;b++){
-        uint32_t physical;if(!inode_map_block(dir_ino,raw,b,0,&physical)||!block_read(physical,data))return 0;
+        uint32_t physical;if(inode_map_block(dir_ino,raw,b,0,&physical)!=1||!block_read(physical,data))return 0;
         for(uint32_t off=0;off+8<=BLOCK_SIZE;){
             uint16_t rec=rd16(data+off+4);uint8_t old=data[off+6];
             if(rec<8||off+rec>BLOCK_SIZE||old>rec-8)return 0;
@@ -294,7 +304,7 @@ static int dir_add(uint32_t dir_ino,const char *name,uint32_t ino,uint8_t type){
         }
     }
     uint32_t physical;
-    if(!inode_map_block(dir_ino,raw,blocks,1,&physical))return 0;
+    if(inode_map_block(dir_ino,raw,blocks,1,&physical)!=1)return 0;
     zero(data,sizeof(data));wr32(data,ino);wr16(data+4,BLOCK_SIZE);data[6]=len;data[7]=type;copy(data+8,(const uint8_t*)name,len);
     if(!block_write(physical,data))return 0;
     wr32(raw+4,(blocks+1)*BLOCK_SIZE);return inode_write(dir_ino,raw);
@@ -306,7 +316,7 @@ static int dir_remove(uint32_t dir_ino,const char *name,uint32_t expected_ino){
     uint32_t blocks=(rd32(raw+4)+BLOCK_SIZE-1)/BLOCK_SIZE;
     for(uint32_t b=0;b<blocks;b++){
         uint32_t physical;
-        if(!inode_map_block(dir_ino,raw,b,0,&physical)||!block_read(physical,data))return 0;
+        if(inode_map_block(dir_ino,raw,b,0,&physical)!=1||!block_read(physical,data))return 0;
         for(uint32_t off=0;off+8<=BLOCK_SIZE;){
             uint32_t ino=rd32(data+off);uint16_t rec=rd16(data+off+4);uint8_t len=data[off+6];
             if(rec<8||off+rec>BLOCK_SIZE||len>rec-8)return 0;
@@ -326,7 +336,7 @@ static int directory_is_empty(uint32_t ino,const uint8_t *raw){
     uint32_t blocks=(rd32(raw+4)+BLOCK_SIZE-1)/BLOCK_SIZE;
     for(uint32_t b=0;b<blocks;b++){
         uint32_t physical;
-        if(!inode_map_block(ino,(uint8_t *)raw,b,0,&physical)||!block_read(physical,data))return 0;
+        if(inode_map_block(ino,(uint8_t *)raw,b,0,&physical)!=1||!block_read(physical,data))return 0;
         for(uint32_t off=0;off+8<=BLOCK_SIZE;){
             uint32_t child=rd32(data+off);uint16_t rec=rd16(data+off+4);uint8_t len=data[off+6];
             if(rec<8||off+rec>BLOCK_SIZE||len>rec-8)return 0;
@@ -463,7 +473,7 @@ static int ext4_list_impl(ext4_entry_t *entries,size_t capacity){
     uint8_t raw[128],data[BLOCK_SIZE];if(!mounted||!inode_read(cwd_inode,raw))return -1;int count=0;
     uint32_t blocks=(rd32(raw+4)+BLOCK_SIZE-1)/BLOCK_SIZE;
     for(uint32_t b=0;b<blocks;b++){
-        uint32_t physical;if(!inode_map_block(cwd_inode,raw,b,0,&physical)||!block_read(physical,data))return -1;
+        uint32_t physical;if(inode_map_block(cwd_inode,raw,b,0,&physical)!=1||!block_read(physical,data))return -1;
         for(uint32_t off=0;off+8<=BLOCK_SIZE;){uint32_t ino=rd32(data+off);uint16_t rec=rd16(data+off+4);uint8_t len=data[off+6];if(rec<8||off+rec>BLOCK_SIZE||len>rec-8)return -1;
             if(ino&&len&&!(len==1&&data[off+8]=='.')&&!(len==2&&data[off+8]=='.'&&data[off+9]=='.')){if((size_t)count<capacity){size_t n=len<63?len:63;copy((uint8_t*)entries[count].name,data+off+8,n);entries[count].name[n]=0;entries[count].directory=data[off+7]==2;}count++;}off+=rec;}
     }
@@ -501,7 +511,7 @@ static int symlink_target(uint32_t ino,uint8_t *raw,char *target,size_t capacity
     if(!rd32(raw+28))copy((uint8_t*)target,raw+40,size);
     else {
         uint8_t block[BLOCK_SIZE];uint32_t offset=0;
-        while(offset<size){uint32_t physical;if(!inode_map_block(ino,raw,offset/BLOCK_SIZE,0,&physical)||!block_read(physical,block))return 0;
+        while(offset<size){uint32_t physical;if(inode_map_block(ino,raw,offset/BLOCK_SIZE,0,&physical)!=1||!block_read(physical,block))return 0;
             uint32_t count=size-offset;if(count>BLOCK_SIZE)count=BLOCK_SIZE;
             copy((uint8_t*)target+offset,block,count);offset+=count;}
     }
@@ -668,7 +678,10 @@ static int ext4_read_start_impl(const char *name,uint32_t *size){
 }
 static int ext4_read_block_impl(uint32_t index,uint8_t *data){
     uint32_t block;
-    return read_inode&&inode_map_block(read_inode,read_inode_data,index,0,&block)&&block_read(block,data);
+    if(!read_inode)return 0;
+    int mapped=inode_map_block(read_inode,read_inode_data,index,0,&block);
+    if(mapped==2){zero(data,BLOCK_SIZE);return 1;}
+    return mapped==1&&block_read(block,data);
 }
 static void ext4_read_end_impl(void){read_inode=0;zero(read_inode_data,sizeof(read_inode_data));}
 static int ext4_write_begin_impl(const char *name){
@@ -688,7 +701,7 @@ static int ext4_write_begin_impl(const char *name){
 }
 static int ext4_write_block_impl(uint32_t index,const uint8_t *data,size_t size){
     uint32_t block;uint8_t buffer[BLOCK_SIZE];
-    if(!active_inode||index>=MAX_FILE_BLOCKS||size>BLOCK_SIZE||!inode_map_block(active_inode,active_inode_data,index,1,&block))return 0;
+    if(!active_inode||index>=MAX_FILE_BLOCKS||size>BLOCK_SIZE||inode_map_block(active_inode,active_inode_data,index,1,&block)!=1)return 0;
     zero(buffer,sizeof(buffer));copy(buffer,data,size);return block_write(block,buffer);
 }
 static int ext4_write_finish_impl(uint32_t size){
@@ -727,7 +740,7 @@ static int ext4_symlink_impl(const char *target,const char *name){
     else {
         for(uint32_t offset=0,logical=0;offset<length;logical++){
             uint32_t block;size_t count=length-offset;if(count>BLOCK_SIZE)count=BLOCK_SIZE;
-            if(!inode_map_block(ino,raw,logical,1,&block))return 0;
+            if(inode_map_block(ino,raw,logical,1,&block)!=1)return 0;
             zero(data,sizeof(data));copy(data,(const uint8_t*)target+offset,count);
             if(!block_write(block,data))return 0;
             offset+=(uint32_t)count;
