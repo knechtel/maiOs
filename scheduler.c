@@ -134,6 +134,9 @@ int task_create(task_entry_t entry, void *argument)
         if (tasks[i].state == TASK_UNUSED) {
             task_t *task = &tasks[i];
             uint64_t *sp = task->storage + STACK_SIZE / sizeof(uint64_t) - 1;
+            uint64_t initial_rsp = (uint64_t)(uintptr_t)sp;
+            *--sp = 0x10;                     /* kernel data selector */
+            *--sp = initial_rsp;              /* bootstrap stack, ABI aligned */
             *--sp = 0x202;                    /* RFLAGS with interrupts enabled */
             *--sp = 0x18;                     /* 64-bit kernel code selector */
             *--sp = (uint64_t)(uintptr_t)task_bootstrap;
