@@ -32,6 +32,7 @@ CPYTHON_RUNTIME_SOURCES = $(wildcard $(CPYTHON_PORT)/runtime/*.c) $(wildcard thi
 CPYTHON_LIBGCC = $(shell $(CC) -m64 -print-libgcc-file-name)
 CPYTHON_KERNEL_OBJECT = build/cpython-kernel.o
 PYTHON_STDLIB_ZIP = build/python311.zip
+PYTHON311 ?= python3.11
 PYTHON_WHEELS := $(wildcard third_party/django_wheels/*.whl)
 KERNEL_IMAGE ?= kernel-cpython.elf
 GRUB_ISO = maios-grub.iso
@@ -111,7 +112,7 @@ $(CPYTHON_ARCHIVE): $(CPYTHON_STAMP) $(CPYTHON_FREEZER) third_party/cpython/Incl
 	$(MAKE) -C $(CPYTHON_PORT) core BUILD_DIR='$(abspath $(CPYTHON_BUILD))' FREEZE_MODULE='$(CPYTHON_FREEZER)'
 
 $(PYTHON_STDLIB_ZIP): tools/package_python_stdlib.py third_party/cpython/Include/patchlevel.h third_party/cpython/Lib/hashlib.py third_party/cpython/Lib/select.py third_party/cpython/Lib/subprocess.py third_party/cpython/Lib/maios_wsgi.py third_party/cpython/ports/maios/stdlib/maios_django_admin.py third_party/cpython/ports/maios/stdlib/socket.py third_party/cpython/ports/maios/stdlib/zlib.py third_party/cpython/ports/maios/stdlib/_sysconfigdata__maios_.py $(PYTHON_WHEELS)
-	python3 tools/package_python_stdlib.py third_party/cpython/Lib $@ $(PYTHON_WHEELS) --overlay third_party/cpython/ports/maios/stdlib
+	$(PYTHON311) tools/package_python_stdlib.py third_party/cpython/Lib $@ $(PYTHON_WHEELS) --overlay third_party/cpython/ports/maios/stdlib
 
 $(CPYTHON_RUNTIME): $(CPYTHON_STAMP) $(CPYTHON_PORT)/Makefile $(CPYTHON_RUNTIME_SOURCES)
 	$(MAKE) -C $(CPYTHON_PORT) runtime CC='$(CPYTHON_CC)' CFLAGS='$(CPYTHON_CFLAGS)' SYSROOT='$(CPYTHON_SYSROOT)' BUILD_DIR='$(abspath $(CPYTHON_BUILD))'
@@ -165,7 +166,7 @@ install-python-stdlib: ext4-2g.img $(PYTHON_STDLIB_ZIP)
 run: run-grub
 
 run-pvh: kernel-pvh.elf ext4-2g.img
-	qemu-system-x86_64 -m 256M -cpu max -k pt-br -kernel kernel-pvh.elf -drive if=none,id=maiosdisk,file=ext4-2g.img,format=raw -device virtio-blk-pci,drive=maiosdisk,disable-modern=on -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8070-:8070 -serial stdio -no-reboot
+	qemu-system-x86_64 -m 512M -cpu max -k pt-br -kernel kernel-pvh.elf -drive if=none,id=maiosdisk,file=ext4-2g.img,format=raw -device virtio-blk-pci,drive=maiosdisk,disable-modern=on -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8070-:8070 -serial stdio -no-reboot
 
 grub-iso: $(KERNEL_IMAGE) grub/grub.cfg
 	command -v grub-mkrescue >/dev/null || { echo "Falta grub-mkrescue. No Arch: sudo pacman -S grub xorriso mtools; no Debian/Ubuntu: sudo apt install grub-pc-bin grub-common xorriso mtools."; exit 1; }
@@ -179,7 +180,7 @@ grub-iso: $(KERNEL_IMAGE) grub/grub.cfg
 	grub-mkrescue -o $(GRUB_ISO) $(GRUB_ISO_ROOT)
 
 run-grub: grub-iso ext4-2g.img
-	qemu-system-x86_64 -m 256M -cpu max -k pt-br -cdrom $(GRUB_ISO) -boot d -drive if=none,id=maiosdisk,file=ext4-2g.img,format=raw -device virtio-blk-pci,drive=maiosdisk,disable-modern=on -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8070-:8070 -serial stdio -no-reboot
+	qemu-system-x86_64 -m 512M -cpu max -k pt-br -cdrom $(GRUB_ISO) -boot d -drive if=none,id=maiosdisk,file=ext4-2g.img,format=raw -device virtio-blk-pci,drive=maiosdisk,disable-modern=on -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8070-:8070 -serial stdio -no-reboot
 
 clean:
 	rm -f boot.o scheduler.o kernel.o pacman.o archpkg.o archrepo.o zstd.o linux_compat.o linux_elf.o linux_fs.o memory.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a kernel.elf kernel-cpython.elf kernel-pvh.elf $(GRUB_ISO)
