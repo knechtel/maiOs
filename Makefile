@@ -106,7 +106,7 @@ $(CPYTHON_HOST_STAMP): third_party/cpython/Include/patchlevel.h third_party/cpyt
 $(CPYTHON_FREEZER): $(CPYTHON_HOST_STAMP)
 	$(MAKE) -C $(CPYTHON_HOST_BUILD) -j2 Programs/_freeze_module
 
-$(CPYTHON_ARCHIVE): $(CPYTHON_STAMP) $(CPYTHON_FREEZER) third_party/cpython/Include/patchlevel.h third_party/cpython/Include/pyport.h third_party/cpython/Python/pylifecycle.c third_party/cpython/Python/frozen.c third_party/cpython/Lib/json/__init__.py third_party/cpython/Lib/json/decoder.py third_party/cpython/Lib/json/encoder.py third_party/cpython/Lib/json/scanner.py third_party/cpython/Lib/re/__init__.py third_party/cpython/Lib/re/_compiler.py third_party/cpython/Lib/re/_parser.py third_party/cpython/Lib/re/_constants.py third_party/cpython/Lib/enum.py third_party/cpython/Lib/copyreg.py third_party/cpython/Lib/select.py third_party/cpython/Lib/subprocess.py third_party/cpython/Modules/_json.c third_party/cpython/Modules/arraymodule.c third_party/cpython/Modules/clinic/arraymodule.c.h $(CPYTHON_PORT)/Modules.Setup.local.example $(CPYTHON_PORT)/maios_signal.c $(CPYTHON_PORT)/webserver.c $(CPYTHON_PORT)/maiosposix.c $(CPYTHON_PORT)/maiosfs.c $(CPYTHON_PORT)/maios_time.c third_party/sqlite/sqlite3_maios.c third_party/sqlite/sqlite3.c third_party/sqlite/sqlite3.h third_party/sqlite/maios_vfs.c
+$(CPYTHON_ARCHIVE): $(CPYTHON_STAMP) $(CPYTHON_FREEZER) third_party/cpython/Include/patchlevel.h third_party/cpython/Include/pyport.h third_party/cpython/Python/pylifecycle.c third_party/cpython/Python/frozen.c third_party/cpython/Objects/typeobject.c third_party/cpython/Lib/json/__init__.py third_party/cpython/Lib/json/decoder.py third_party/cpython/Lib/json/encoder.py third_party/cpython/Lib/json/scanner.py third_party/cpython/Lib/re/__init__.py third_party/cpython/Lib/re/_compiler.py third_party/cpython/Lib/re/_parser.py third_party/cpython/Lib/re/_constants.py third_party/cpython/Lib/enum.py third_party/cpython/Lib/copyreg.py third_party/cpython/Lib/select.py third_party/cpython/Lib/subprocess.py third_party/cpython/Modules/_json.c third_party/cpython/Modules/arraymodule.c third_party/cpython/Modules/clinic/arraymodule.c.h $(CPYTHON_PORT)/Modules.Setup.local.example $(CPYTHON_PORT)/maios_signal.c $(CPYTHON_PORT)/webserver.c $(CPYTHON_PORT)/maiosposix.c $(CPYTHON_PORT)/maiosfs.c $(CPYTHON_PORT)/maios_time.c third_party/sqlite/sqlite3_maios.c third_party/sqlite/sqlite3.c third_party/sqlite/sqlite3.h third_party/sqlite/maios_vfs.c
 	cp $(CPYTHON_PORT)/Modules.Setup.local.example $(CPYTHON_BUILD)/Modules/Setup.local
 	printf '%s\n' '_sqlite3 _sqlite/blob.c _sqlite/connection.c _sqlite/cursor.c _sqlite/microprotocols.c _sqlite/module.c _sqlite/prepare_protocol.c _sqlite/row.c _sqlite/statement.c _sqlite/util.c ../../../third_party/sqlite/sqlite3_maios.c ../../../third_party/sqlite/maios_vfs.c' >> $(CPYTHON_BUILD)/Modules/Setup.local
 	$(MAKE) -C $(CPYTHON_PORT) core BUILD_DIR='$(abspath $(CPYTHON_BUILD))' FREEZE_MODULE='$(CPYTHON_FREEZER)'
@@ -166,7 +166,7 @@ install-python-stdlib: ext4-2g.img $(PYTHON_STDLIB_ZIP)
 run: run-grub
 
 run-pvh: kernel-pvh.elf ext4-2g.img
-	qemu-system-x86_64 -m 512M -cpu max -k pt-br -kernel kernel-pvh.elf -drive if=none,id=maiosdisk,file=ext4-2g.img,format=raw -device virtio-blk-pci,drive=maiosdisk,disable-modern=on -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8070-:8070 -serial stdio -no-reboot
+	qemu-system-x86_64 -m 4096M -cpu max -k pt-br -kernel kernel-pvh.elf -drive if=none,id=maiosdisk,file=ext4-2g.img,format=raw -device virtio-blk-pci,drive=maiosdisk,disable-modern=on -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8070-:8070 -serial stdio -no-reboot
 
 grub-iso: $(KERNEL_IMAGE) grub/grub.cfg
 	command -v grub-mkrescue >/dev/null || { echo "Falta grub-mkrescue. No Arch: sudo pacman -S grub xorriso mtools; no Debian/Ubuntu: sudo apt install grub-pc-bin grub-common xorriso mtools."; exit 1; }
@@ -180,7 +180,7 @@ grub-iso: $(KERNEL_IMAGE) grub/grub.cfg
 	grub-mkrescue -o $(GRUB_ISO) $(GRUB_ISO_ROOT)
 
 run-grub: grub-iso ext4-2g.img
-	qemu-system-x86_64 -m 512M -cpu max -k pt-br -cdrom $(GRUB_ISO) -boot d -drive if=none,id=maiosdisk,file=ext4-2g.img,format=raw -device virtio-blk-pci,drive=maiosdisk,disable-modern=on -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8070-:8070 -serial stdio -no-reboot
+	qemu-system-x86_64 -m 4096M -cpu max -k pt-br -cdrom $(GRUB_ISO) -boot d -drive if=none,id=maiosdisk,file=ext4-2g.img,format=raw -device virtio-blk-pci,drive=maiosdisk,disable-modern=on -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8070-:8070 -serial stdio -no-reboot
 
 clean:
 	rm -f boot.o scheduler.o kernel.o pacman.o archpkg.o archrepo.o zstd.o linux_compat.o linux_elf.o linux_fs.o memory.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a kernel.elf kernel-cpython.elf kernel-pvh.elf $(GRUB_ISO)

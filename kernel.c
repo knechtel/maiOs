@@ -37,12 +37,24 @@ static size_t linux_primary_cursor_x, linux_primary_cursor_y;
 static size_t linux_primary_scroll_top, linux_primary_scroll_bottom = VGA_HEIGHT - 1;
 static uint8_t linux_primary_cursor_visible = 1, linux_alt_screen_active;
 static int disk_ready;
+static uint32_t *gui_fb;
+static uint32_t gui_pitch, gui_width, gui_height;
+static int gui_mouse_x, gui_mouse_y, gui_mouse_buttons;
+static uint8_t gui_mouse_packet[3], gui_mouse_packet_pos;
+static int gui_mouse_available;
+static int gui_menu_selection;
+static uint32_t gui_cursor_saved[3 * 14];
+static int gui_cursor_saved_x, gui_cursor_saved_y, gui_cursor_is_drawn;
+static uint8_t gui_terminal_active;
+static int gui_terminal_x, gui_terminal_y;
 static int network_stack_ready;
 static volatile unsigned int parallel_finished;
 static volatile uint8_t background_python_state;
 static volatile int background_python_result;
 static volatile uint8_t background_python_stop;
+static volatile uint8_t background_python_kind;
 static char background_python_filename[64];
+static char background_django_arguments[INPUT_SIZE];
 static uint8_t interactive_write_buffer[64u * 1024u];
 
 static int streq(const char *left, const char *right);
@@ -54,6 +66,9 @@ static void prompt(void);
 static inline uint8_t inb(uint16_t port);
 static void update_hardware_cursor(void);
 static char *next_argument(char **cursor);
+static void win_desktop(void);
+static void gui_console_char(char c);
+static void execute_command(char *command);
 
 static volatile uint8_t keyboard_ctrl_down;
 static volatile uint8_t keyboard_interrupt;
@@ -99,7 +114,21 @@ static void background_python_worker(void *argument)
 {
     (void)argument;
     int result = maios_cpython_initialize();
-    if (result == 0) result = maios_cpython_run_file(background_python_filename);
+    if (result == 0 && background_python_kind == 1) {
+        char *arguments[16];
+        int count = 1;
+        char *cursor = background_django_arguments;
+        arguments[0] = "django-admin";
+        while (count < (int)(sizeof(arguments) / sizeof(arguments[0]))) {
+            char *argument = next_argument(&cursor);
+            if (argument == 0) break;
+            arguments[count++] = argument;
+        }
+        if (*cursor) result = -1;
+        else result = maios_cpython_django_admin(count, arguments);
+    } else if (result == 0) {
+        result = maios_cpython_run_file(background_python_filename);
+    }
     background_python_result = result;
     background_python_state = 2;
 }
@@ -107,10 +136,11 @@ static void background_python_worker(void *argument)
 static void reap_background_python(void)
 {
     if (background_python_state != 2) return;
-    if (background_python_stop) print("Servidor Python encerrado.\n");
-    else if (background_python_result == 0) print("Script Python em segundo plano terminou.\n");
-    else print("Script Python em segundo plano terminou com erro.\n");
+    if (background_python_stop) print("Tarefa Python encerrada.\n");
+    else if (background_python_result == 0) print("Tarefa Python em segundo plano terminou.\n");
+    else print("Tarefa Python em segundo plano terminou com erro.\n");
     background_python_stop = 0;
+    background_python_kind = 0;
     background_python_state = 0;
 }
 
@@ -306,6 +336,7 @@ static void put_char(char c)
         while (!(inb(0x3FD) & 0x20) && --spins) { }
         if (spins) outb(0x3F8, (uint8_t)c);
     }
+    if (gui_terminal_active) gui_console_char(c);
     if (c == '\n') {
         cursor_x = 0;
         ++cursor_y;
@@ -339,6 +370,82 @@ static void update_hardware_cursor(void)
                                            (uint8_t)(start | 0x20u));
     outb(0x3D4, 0x0F); outb(0x3D5, (uint8_t)position);
     outb(0x3D4, 0x0E); outb(0x3D5, (uint8_t)(position >> 8));
+}
+
+/* Small 5x7 font keeps the desktop independent of userspace graphics libraries. */
+static const uint8_t gui_font[36][5] = {
+ {0x7e,0x11,0x11,0x11,0x7e},{0x7f,0x49,0x49,0x49,0x36},{0x3e,0x41,0x41,0x41,0x22},
+ {0x7f,0x41,0x41,0x22,0x1c},{0x7f,0x49,0x49,0x49,0x41},{0x7f,0x09,0x09,0x09,0x01},
+ {0x3e,0x41,0x49,0x49,0x7a},{0x7f,0x08,0x08,0x08,0x7f},{0x00,0x41,0x7f,0x41,0x00},
+ {0x20,0x40,0x41,0x3f,0x01},{0x7f,0x08,0x14,0x22,0x41},{0x7f,0x40,0x40,0x40,0x40},
+ {0x7f,0x02,0x0c,0x02,0x7f},{0x7f,0x04,0x08,0x10,0x7f},{0x3e,0x41,0x41,0x41,0x3e},
+ {0x7f,0x09,0x09,0x09,0x06},{0x3e,0x41,0x51,0x21,0x5e},{0x7f,0x09,0x19,0x29,0x46},
+ {0x46,0x49,0x49,0x49,0x31},{0x01,0x01,0x7f,0x01,0x01},{0x3f,0x40,0x40,0x40,0x3f},
+ {0x1f,0x20,0x40,0x20,0x1f},{0x3f,0x40,0x38,0x40,0x3f},{0x63,0x14,0x08,0x14,0x63},
+ {0x07,0x08,0x70,0x08,0x07},{0x61,0x51,0x49,0x45,0x43},
+ {0x3e,0x51,0x49,0x45,0x3e},{0x00,0x42,0x7f,0x40,0x00},{0x42,0x61,0x51,0x49,0x46},
+ {0x21,0x41,0x45,0x4b,0x31},{0x18,0x14,0x12,0x7f,0x10},{0x27,0x45,0x45,0x45,0x39},
+ {0x3c,0x4a,0x49,0x49,0x30},{0x01,0x71,0x09,0x05,0x03},{0x36,0x49,0x49,0x49,0x36},
+ {0x06,0x49,0x49,0x29,0x1e}
+};
+static void gui_pixel(int x,int y,uint32_t c){if(gui_fb&&x>=0&&y>=0&&(uint32_t)x<gui_width&&(uint32_t)y<gui_height)*(volatile uint32_t*)((uintptr_t)gui_fb+(uint32_t)y*gui_pitch+(uint32_t)x*4)=c;}
+static void gui_rect(int x,int y,int w,int h,uint32_t c){for(int j=0;j<h;j++)for(int i=0;i<w;i++)gui_pixel(x+i,y+j,c);}
+static void gui_cursor_restore(void){if(!gui_cursor_is_drawn)return;for(int y=0;y<14;y++)for(int x=0;x<3;x++)gui_pixel(gui_cursor_saved_x+x,gui_cursor_saved_y+y,gui_cursor_saved[y*3+x]);gui_cursor_is_drawn=0;}
+static void gui_cursor_draw(void){if(!gui_fb)return;gui_cursor_saved_x=gui_mouse_x;gui_cursor_saved_y=gui_mouse_y;for(int y=0;y<14;y++)for(int x=0;x<3;x++){int px=gui_mouse_x+x,py=gui_mouse_y+y;gui_cursor_saved[y*3+x]=(px>=0&&py>=0&&(uint32_t)px<gui_width&&(uint32_t)py<gui_height)?*(volatile uint32_t*)((uintptr_t)gui_fb+(uint32_t)py*gui_pitch+(uint32_t)px*4):0;}gui_cursor_is_drawn=1;gui_rect(gui_mouse_x,gui_mouse_y,3,14,0x00000000);gui_rect(gui_mouse_x,gui_mouse_y,2,11,0x00ffffff);}
+static void gui_char(int x,int y,char ch,uint32_t c,int scale){
+ if(ch>='a'&&ch<='z')ch=(char)(ch-'a'+'A');
+ int n=ch>='A'&&ch<='Z'?ch-'A':ch>='0'&&ch<='9'?26+ch-'0':ch==':'?36:ch=='-'?37:ch=='/'?38:ch=='.'?39:ch=='_'?40:ch=='&'?41:-1;
+ if(n<0)return;
+ static const uint8_t extra[6][5]={{0,0x36,0x36,0,0},{8,8,8,8,8},{0x60,0x10,8,4,3},{0,0x60,0x60,0,0},{0x40,0x40,0x40,0x40,0},{0x30,0x4a,0x45,0x22,0x50}};const uint8_t *g=n<36?gui_font[n]:extra[n-36];
+ for(int a=0;a<5;a++)for(int b=0;b<7;b++)if(g[a]&(1u<<b))gui_rect(x+a*scale,y+b*scale,scale,scale,c);
+}
+static void gui_text(int x,int y,const char*s,uint32_t c,int z){while(*s){gui_char(x,y,*s++,c,z);x+=6*z;}}
+static void gui_console_char(char c){
+ const int left=(int)gui_width/2-220, top=(int)gui_height/2-95, bottom=(int)gui_height/2+145;
+ if(c=='\n'){gui_terminal_x=0;gui_terminal_y+=18;}
+ else if(c=='\r')gui_terminal_x=0;
+ else if(c=='\b'){if(gui_terminal_x){gui_terminal_x-=1;gui_rect(left+gui_terminal_x*12,top+gui_terminal_y,12,16,0x00ffffff);}}
+ else if((uint8_t)c>=0x20&&c<0x7f){gui_char(left+gui_terminal_x*12,top+gui_terminal_y,c,0x00263d66,2);if(++gui_terminal_x>=35){gui_terminal_x=0;gui_terminal_y+=18;}}
+ if(gui_terminal_y>bottom-top){gui_rect(left,top,420,245,0x00ffffff);gui_terminal_y=0;gui_terminal_x=0;}
+}
+
+static void gui_mouse_init(void){unsigned int t=100000;while((inb(0x64)&2)&&--t){}outb(0x64,0xA8);t=100000;while((inb(0x64)&2)&&--t){}outb(0x64,0x20);t=100000;while(!(inb(0x64)&1)&&--t){}if(!t)return;uint8_t cfg=inb(0x60)|2; t=100000;while((inb(0x64)&2)&&--t){}outb(0x64,0x60);t=100000;while((inb(0x64)&2)&&--t){}outb(0x60,cfg);t=100000;while((inb(0x64)&2)&&--t){}outb(0x64,0xD4);t=100000;while((inb(0x64)&2)&&--t){}outb(0x60,0xF4);t=100000;while(!(inb(0x64)&1)&&--t){}if(t)(void)inb(0x60);gui_mouse_available=t!=0;}
+static int gui_mouse_poll(void){int clicked=0;while(inb(0x64)&1){uint8_t status=inb(0x64);if(!(status&0x20))break;uint8_t v=inb(0x60);gui_mouse_packet[gui_mouse_packet_pos++]=v;if(gui_mouse_packet_pos==3){gui_mouse_packet_pos=0;int old=gui_mouse_buttons;gui_mouse_buttons=gui_mouse_packet[0]&7;int dx=(int8_t)gui_mouse_packet[1],dy=(int8_t)gui_mouse_packet[2];gui_mouse_x+=dx;gui_mouse_y-=dy;if(gui_mouse_x<0)gui_mouse_x=0;if(gui_mouse_y<0)gui_mouse_y=0;if(gui_mouse_x>=(int)gui_width)gui_mouse_x=gui_width-1;if(gui_mouse_y>=(int)gui_height)gui_mouse_y=gui_height-1;if((gui_mouse_buttons&1)&&!(old&1))clicked=1;}}return clicked;}
+static void gui_window(int x,int y,int w,int h,const char*title){gui_rect(x,y,w,h,0x00e6edf7);gui_rect(x,y,w,28,0x00263d66);gui_text(x+10,y+7,title,0x00ffffff,2);gui_rect(x+w-30,y+4,24,20,0x00b83b3b);gui_char(x+w-24,y+8,'X',0x00ffffff,1);gui_rect(x+4,y+32,w-8,h-36,0x00ffffff);}
+static void gui_draw(int menu,int window){
+ gui_rect(0,0,gui_width,gui_height,0x003a76b4);for(int y=40;y<(int)gui_height-50;y+=48)for(int x=40;x<(int)gui_width-40;x+=48)gui_rect(x,y,2,2,0x004681ba);
+ if(window){gui_window((int)gui_width/2-250,(int)gui_height/2-170,500,340,window==1?"TERMINAL":window==2?"ARQUIVOS":"SOBRE O MAIOS");if(window==1){gui_text((int)gui_width/2-220,(int)gui_height/2-115,"DIGITE COMANDOS E PRESSIONE ENTER",0x00263d66,2);gui_terminal_x=0;gui_terminal_y=0;}else if(window==2){gui_text((int)gui_width/2-220,(int)gui_height/2-115,"NAVEGUE PELOS ARQUIVOS NO TERMINAL",0x00263d66,2);gui_text((int)gui_width/2-220,(int)gui_height/2-75,"USE LS, CD E CAT",0x00263d66,2);}else{gui_text((int)gui_width/2-220,(int)gui_height/2-115,"MAIOS - SISTEMA OPERACIONAL EXPERIMENTAL",0x00263d66,2);gui_text((int)gui_width/2-220,(int)gui_height/2-75,"AMBIENTE GRAFICO INICIAL",0x00263d66,2);}}
+ gui_rect(0,(int)gui_height-44,gui_width,44,0x00152136);gui_rect(8,(int)gui_height-39,122,34,0x002b5797);gui_text(24,(int)gui_height-29,"INICIAR",0x00ffffff,2);gui_text((int)gui_width-130,(int)gui_height-29,"MAIOS",0x00ffffff,2);
+ if(menu){int top=(int)gui_height-250;gui_rect(8,top,220,205,0x00e6edf7);gui_rect(8,top,220,30,0x00263d66);gui_text(20,top+9,"MENU INICIAR",0x00ffffff,2);gui_rect(14,top+37+gui_menu_selection*35,208,31,0x00c4d8f0);gui_text(24,(int)gui_height-200,"TERMINAL",0x00263d66,2);gui_text(24,(int)gui_height-165,"ARQUIVOS",0x00263d66,2);gui_text(24,(int)gui_height-130,"SOBRE",0x00263d66,2);gui_text(24,(int)gui_height-95,"FECHAR JANELA",0x00263d66,2);}
+ gui_cursor_draw();
+}
+static void win_desktop(void){
+ if(!gui_fb||gui_width<640||gui_height<480){print("Framebuffer grafico indisponivel; inicie pelo alvo run-grub.\n");return;}
+ gui_mouse_x=(int)gui_width/2;gui_mouse_y=(int)gui_height/2;gui_mouse_init();int menu=0,window=0;gui_draw(menu,window);
+ char command[INPUT_SIZE];size_t command_length=0;int old_x=gui_mouse_x,old_y=gui_mouse_y;
+ for(;;){
+  int click=gui_mouse_poll();
+  if(click){int x=gui_mouse_x,y=gui_mouse_y;int wx=(int)gui_width/2-250,wy=(int)gui_height/2-170;if(window&&x>=wx+470&&y>=wy&&y<wy+28){window=0;menu=0;gui_terminal_active=0;command_length=0;}else if(y>=(int)gui_height-44&&x<140){menu=!menu;if(menu)gui_menu_selection=0;}else if(menu&&x<235&&y>(int)gui_height-225){if(y>(int)gui_height-112)gui_menu_selection=3;else if(y>(int)gui_height-147)gui_menu_selection=2;else if(y>(int)gui_height-182)gui_menu_selection=1;else gui_menu_selection=0;window=gui_menu_selection==0?1:gui_menu_selection==1?2:gui_menu_selection==2?3:0;menu=0;command_length=0;gui_terminal_active=window==1;}gui_cursor_restore();gui_draw(menu,window);if(gui_terminal_active){gui_text((int)gui_width/2-220,(int)gui_height/2-95,"MAIOS:/#",0x00263d66,2);gui_terminal_x=8;}old_x=gui_mouse_x;old_y=gui_mouse_y;}
+  if(old_x!=gui_mouse_x||old_y!=gui_mouse_y){gui_cursor_restore();old_x=gui_mouse_x;old_y=gui_mouse_y;gui_cursor_draw();}
+  if((inb(0x64)&1)&&!(inb(0x64)&0x20)){
+   char key=read_key();
+   if((uint8_t)key==0x1b){if(window){gui_terminal_active=0;window=0;gui_draw(menu,window);}else break;}
+   else if(gui_terminal_active){
+    if(key=='\n'){put_char('\n');command[command_length]=0;execute_command(command);command_length=0;gui_terminal_x=0;gui_terminal_y+=18;gui_text((int)gui_width/2-220,(int)gui_height/2-95+gui_terminal_y,"MAIOS:/#",0x00263d66,2);gui_terminal_x=8;}
+    else if(key=='\b'&&command_length){--command_length;put_char('\b');}
+    else if((uint8_t)key>=0x20&&(uint8_t)key<0x7f&&command_length<sizeof(command)-1){command[command_length++]=key;put_char(key);}
+   }else if(menu&&((uint8_t)key==0x80||(uint8_t)key==0x81)){gui_menu_selection=(gui_menu_selection+((uint8_t)key==0x80?3:1))%4;}
+   else if(key=='\n'){
+    if(!menu){menu=1;gui_menu_selection=0;}
+    else{window=gui_menu_selection==0?1:gui_menu_selection==1?2:gui_menu_selection==2?3:0;menu=0;command_length=0;gui_terminal_active=window==1;if(gui_terminal_active){gui_draw(menu,window);gui_text((int)gui_width/2-220,(int)gui_height/2-95,"MAIOS:/#",0x00263d66,2);gui_terminal_x=8;}}
+   }
+   if(!gui_terminal_active)gui_draw(menu,window);
+  }
+  if(serial_console_ready&&(inb(0x3FD)&1)){if(inb(0x3F8)==27)break;}
+  __asm__ volatile("hlt");
+ }
+ gui_terminal_active=0;
+ gui_fb=0;clear_screen();print("Desktop encerrado.\n");
 }
 
 static void ansi_clear_line(size_t from, size_t to)
@@ -604,7 +711,7 @@ static size_t autocomplete_command(char *input, size_t length)
         "git", "halt", "help", "https", "https-post", "https-save",
         "ifconfig", "ls", "mkdir", "mv", "parallel", "ping", "pwd",
         "django-admin", "python", "python-stop", "reboot", "rm", "rmdir", "sqlite3",
-        "tasks", "tcp", "time", "touch", "write", "curl", "run", "vi"
+        "tasks", "tcp", "time", "touch", "write", "curl", "run", "vi", "win"
     };
     size_t token_length = 0;
     while (token_length < length && input[token_length] != ' ') ++token_length;
@@ -1198,6 +1305,7 @@ static void show_help(void)
         "  Tab completa comandos e arquivos nos argumentos",
         "  help       mostra esta ajuda",
         "  clear      limpa a tela",
+        "  win        abre o desktop grafico (GRUB + framebuffer)",
         "  echo TEXTO escreve uma mensagem",
         "  about      informacoes do sistema",
         "  date       mostra a data e a hora do relogio RTC",
@@ -1235,6 +1343,7 @@ static void show_help(void)
         "  python ARQUIVO.py & inicia o script em segundo plano",
         "  django-admin startproject NOME cria um projeto Django",
         "  django-admin startapp NOME cria uma aplicacao Django",
+        "  django-admin runserver [&] inicia o servidor Django",
         "  python-stop encerra um servidor Python em segundo plano",
         "  vi [ARQUIVO] abre /usr/bin/vim",
         "  parallel   executa duas tarefas concorrentes",
@@ -1475,7 +1584,9 @@ static void execute_command(char *command)
         return;
     }
 
-    if (streq(command, "vi") || starts_with(command, "vi ")) {
+    if (streq(command, "win")) {
+        win_desktop();
+    } else if (streq(command, "vi") || starts_with(command, "vi ")) {
         if (!disk_ready) print("Disco indisponivel.\n");
         else {
             static const char executable[] = "/usr/bin/vim";
@@ -1613,9 +1724,33 @@ static void execute_command(char *command)
             }
             arguments[count++] = argument;
         }
+        int background = count > 1 && streq(arguments[count - 1], "&");
+        if (background) --count;
         if (background_python_state == 1) print("CPython esta ocupado pelo script em segundo plano.\n");
         else if (!disk_ready) print("Disco indisponivel.\n");
-        else if (count == 1 || too_many) print("Uso: django-admin startproject|startapp NOME [OPCOES]\n");
+        else if (count == 1 || too_many) print("Uso: django-admin startproject|startapp|runserver [OPCOES] [&]\n");
+        else if (background) {
+            size_t length = str_length(command + 12);
+            while (length && command[12 + length - 1] == ' ') --length;
+            if (!length || command[12 + length - 1] != '&' || length >= sizeof(background_django_arguments)) {
+                print("Uso: django-admin runserver [OPCOES] &\n");
+            } else {
+                --length;
+                while (length && command[12 + length - 1] == ' ') --length;
+                for (size_t i = 0; i < length; ++i) background_django_arguments[i] = command[12 + i];
+                background_django_arguments[length] = '\0';
+                background_python_kind = 1;
+                background_python_stop = 0;
+                background_python_state = 1;
+                if (task_create(background_python_worker, 0) < 0) {
+                    background_python_state = 0;
+                    background_python_kind = 0;
+                    print("Nao foi possivel criar a tarefa Django.\n");
+                } else {
+                    print("django-admin iniciado em segundo plano. Use python-stop para encerra-lo.\n");
+                }
+            }
+        }
         else if (maios_cpython_initialize() < 0) print("Nao foi possivel iniciar o CPython.\n");
         else if (maios_cpython_django_admin(count, arguments) != 0)
             print("django-admin terminou com erro.\n");
@@ -1638,6 +1773,7 @@ static void execute_command(char *command)
         else if(!valid_file_name(filename))print("Uso: python ARQUIVO.py [&] (arquivo no diretorio atual).\n");
         else if(background){
             for(size_t i=0;i<=length;i++)background_python_filename[i]=filename[i];
+            background_python_kind=0;
             background_python_stop=0;
             background_python_state=1;
             if(task_create(background_python_worker,0)<0){
@@ -2010,6 +2146,7 @@ static char read_key(void)
     static uint8_t left_shift, right_shift, left_control, right_control, altgr, caps_lock, extended;
     static uint8_t serial_pending[4], serial_pending_offset, serial_pending_length;
     for (;;) {
+        if (gui_fb) (void)gui_mouse_poll();
         if (network_stack_ready && !maios_background_server_active()) net_poll();
         /* run-grub connects COM1 to the host terminal; pass its typed bytes
            through directly so Linux programs can read from the visible console. */
@@ -2051,7 +2188,7 @@ static char read_key(void)
             if (value == 0x7f) return '\b';
             return (char)value;
         }
-        if (inb(0x64) & 1) {
+        if ((inb(0x64) & 1) && !(inb(0x64) & 0x20)) {
             uint8_t scan = inb(0x60);
             if (scan == 0xE0) { extended = 1; continue; }
             uint8_t is_extended = extended;
@@ -2215,7 +2352,7 @@ static void prompt(void)
     print("maiOs:/# ");
 }
 
-void kernel_main(void)
+void kernel_main(uint32_t boot_magic_value, uint32_t boot_info_address)
 {
     char input[INPUT_SIZE];
     static char history[16][INPUT_SIZE];
@@ -2231,6 +2368,20 @@ void kernel_main(void)
     outb(0x3FA, 0xC7);
     outb(0x3FC, 0x0B);
     serial_console_ready = 1;
+    if (boot_magic_value == 0x2BADB002u && boot_info_address) {
+        volatile uint32_t *mbi = (volatile uint32_t *)(uintptr_t)boot_info_address;
+        if (mbi[0] & (1u << 12)) {
+            uint64_t address = *(volatile uint64_t *)(uintptr_t)(boot_info_address + 88);
+            uint32_t pitch = *(volatile uint32_t *)(uintptr_t)(boot_info_address + 96);
+            uint32_t width = *(volatile uint32_t *)(uintptr_t)(boot_info_address + 100);
+            uint32_t height = *(volatile uint32_t *)(uintptr_t)(boot_info_address + 104);
+            uint8_t bpp = *(volatile uint8_t *)(uintptr_t)(boot_info_address + 108);
+            uint8_t type = *(volatile uint8_t *)(uintptr_t)(boot_info_address + 109);
+            if (bpp == 32 && type == 1 && address < 0x100000000ull && width <= 4096 && height <= 2160 && pitch >= width * 4) {
+                gui_fb = (uint32_t *)(uintptr_t)address; gui_pitch = pitch; gui_width = width; gui_height = height;
+            }
+        }
+    }
     clear_screen();
     if (memory_init()) print("Memoria x86_64 pronta para paginas de usuario.\n");
     else print("Memoria insuficiente para paginas de usuario.\n");

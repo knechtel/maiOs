@@ -308,6 +308,12 @@ Depois execute:
 make run-grub
 ```
 
+No terminal do maiOS, execute `win` para abrir o desktop gráfico. Ele oferece
+um menu iniciar, cursor controlado pelo mouse, janelas de terminal, arquivos e
+informações do sistema. O terminal da janela aceita os comandos do maiOS. O
+desktop requer o framebuffer oferecido pelo GRUB; `run-pvh` continua iniciando
+no console de texto.
+
 O alvo `grub-iso` gera `maios-grub.iso`; `run-grub` inicia essa ISO no QEMU e
 anexa a imagem ext4 do maiOS.
 # maiOs

@@ -1,8 +1,17 @@
 .section .multiboot,"a"
 .align 4
 .long 0x1BADB002
-.long 0x00000003
-.long -(0x1BADB002 + 0x00000003)
+.long 0x00000007
+.long -(0x1BADB002 + 0x00000007)
+.long 0
+.long 0
+.long 0
+.long 0
+.long 0
+.long 0
+.long 1024
+.long 768
+.long 32
 
 /* QEMU PVH enters the kernel in 32-bit protected mode. */
 .section .note.Xen,"a",@note
@@ -15,14 +24,15 @@
 .long _start
 .align 4
 
-.section .bss
+.section .kernel_stack,"aw",@nobits
 .align 16
 stack_bottom:
-.skip 65536
+.skip 1048576
 stack_top:
 .global kernel_stack_top
 kernel_stack_top = stack_top
 
+.section .bss
 .align 4096
 pml4_table:
 .global pml4_table
@@ -40,6 +50,8 @@ page_directories:
 .type _start, @function
 _start:
     cli
+    movl %eax, boot_magic
+    movl %ebx, boot_info
     lgdt gdt_descriptor
     ljmp $0x08, $protected32
 
@@ -99,11 +111,20 @@ long_mode_entry:
     mov %ax, %ss
     movabs $stack_top, %rsp
     andq $-16, %rsp
+    movl boot_magic(%rip), %edi
+    movl boot_info(%rip), %esi
     call kernel_main
 2:
     cli
     hlt
     jmp 2b
+
+.section .bss
+.align 4
+boot_magic: .skip 4
+boot_info: .skip 4
+
+.section .text
 
 .global irq0_stub
 irq0_stub:
