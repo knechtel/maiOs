@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import importlib.util
 import pathlib
 import sys
@@ -94,6 +95,14 @@ def main() -> None:
             add_overlay(archive, args.overlay)
         for wheel in args.wheels:
             add_wheel(archive, wheel)
+        fingerprint = hashlib.sha256(b"maios-django-resources-v1")
+        for wheel in args.wheels:
+            fingerprint.update(wheel.name.encode("utf-8"))
+            with wheel.open("rb") as source:
+                for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                    fingerprint.update(chunk)
+        add_source(archive, "_maios_resource_id.py",
+                   ("RESOURCE_ID = %r\n" % fingerprint.hexdigest()).encode("ascii"))
 
 
 if __name__ == "__main__":
