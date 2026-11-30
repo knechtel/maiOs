@@ -44,6 +44,9 @@ static uint32_t gui_pitch, gui_width, gui_height;
 static int gui_mouse_x, gui_mouse_y, gui_mouse_buttons;
 static uint8_t gui_mouse_packet[3], gui_mouse_packet_pos;
 static int gui_mouse_available;
+static int gui_dragging_window, gui_drag_last_x, gui_drag_last_y;
+static int gui_window_pos_x[5], gui_window_pos_y[5];
+static uint8_t gui_window_positioned[5];
 static int gui_menu_selection;
 static uint32_t gui_cursor_saved[24 * 40];
 static int gui_cursor_saved_x, gui_cursor_saved_y, gui_cursor_is_drawn;
@@ -51,6 +54,7 @@ static int gui_cursor_saved_scale;
 static uint8_t gui_terminal_active;
 static int gui_terminal_x, gui_terminal_y;
 static int gui_terminal_maximized, gui_terminal_minimized;
+static int gui_editor_maximized,gui_editor_minimized,gui_editor_return_window=2;
 static char gui_terminal_history[16384];
 static size_t gui_terminal_history_length;
 static int network_stack_ready;
@@ -563,10 +567,21 @@ static void gui_clock_draw(void)
  gui_rect(x - 2, (int)gui_height - 36, 64, 24, 0x00152136);
  gui_text(x, y, clock_text, 0x00ffffff, 2);
 }
+static void gui_window_bounds(int window,int *x,int *y,int *w,int *h)
+{
+ *w=500;*h=340;
+ if((window==1&&gui_terminal_maximized)||(window==4&&gui_editor_maximized)){
+  *x=0;*y=0;*w=(int)gui_width;*h=(int)gui_height-44;return;
+ }
+ if(window>0&&window<5&&gui_window_positioned[window]){
+  *x=gui_window_pos_x[window];*y=gui_window_pos_y[window];
+ }else{
+  *x=(int)gui_width/2-250;*y=(int)gui_height/2-170;
+ }
+}
 static void gui_terminal_bounds(int *x, int *y, int *w, int *h)
 {
- if (gui_terminal_maximized) { *x=0; *y=0; *w=(int)gui_width; *h=(int)gui_height-44; }
- else { *x=(int)gui_width/2-250; *y=(int)gui_height/2-170; *w=500; *h=340; }
+ gui_window_bounds(1,x,y,w,h);
 }
 static void gui_console_render_char(char c){
  int x,y,w,h; gui_terminal_bounds(&x,&y,&w,&h);
@@ -655,8 +670,7 @@ static void gui_files_open_selected(void){
 static char gui_editor_text[GUI_EDITOR_CAPACITY],gui_editor_name[64],gui_editor_path[512];
 static size_t gui_editor_length,gui_editor_cursor,gui_editor_scroll;
 static int gui_editor_dirty,gui_editor_new,gui_editor_ask_close,gui_editor_existing;
-static int gui_editor_maximized,gui_editor_minimized,gui_editor_return_window=2;
-static void gui_editor_bounds(int *x,int *y,int *w,int *h){if(gui_editor_maximized){*x=0;*y=0;*w=(int)gui_width;*h=(int)gui_height-44;}else{*x=(int)gui_width/2-250;*y=(int)gui_height/2-170;*w=500;*h=340;}}
+static void gui_editor_bounds(int *x,int *y,int *w,int *h){gui_window_bounds(4,x,y,w,h);}
 static int gui_editor_columns(void){int x,y,w,h;gui_editor_bounds(&x,&y,&w,&h);return (w-36)/12;}
 static const char *gui_editor_status;
 static int gui_editor_enter_directory(char previous[512]){
@@ -833,7 +847,7 @@ static int gui_mouse_poll(void){
 static void gui_window(int x,int y,int w,int h,const char*title,int terminal){gui_rect(x,y,w,h,0x00e6edf7);gui_rect(x,y,w,28,0x00263d66);gui_text(x+10,y+7,title,0x00ffffff,2);gui_rect(x+w-30,y+4,24,20,0x00b83b3b);gui_char(x+w-24,y+8,'X',0x00ffffff,1);if(terminal){gui_rect(x+w-58,y+4,24,20,0x004b6d9d);gui_rect(x+w-53,y+8,14,12,0x00ffffff);gui_rect(x+w-51,y+10,10,8,0x004b6d9d);gui_rect(x+w-86,y+4,24,20,0x004b6d9d);gui_rect(x+w-81,y+17,14,2,0x00ffffff);}gui_rect(x+4,y+32,w-8,h-36,0x00ffffff);}
 static void gui_draw(int menu,int window){
  gui_rect(0,0,gui_width,gui_height,0x003a76b4);for(int y=40;y<(int)gui_height-50;y+=48)for(int x=40;x<(int)gui_width-40;x+=48)gui_rect(x,y,2,2,0x004681ba);
- if(window){int wx=(int)gui_width/2-250,wy=(int)gui_height/2-170,ww=500,wh=340;if(window==1)gui_terminal_bounds(&wx,&wy,&ww,&wh);else if(window==4)gui_editor_bounds(&wx,&wy,&ww,&wh);gui_window(wx,wy,ww,wh,window==1?"TERMINAL":window==2?"ARQUIVOS":window==4?"EDITOR DE TEXTO":"SOBRE O MAIOS",(window==1||window==4));if(window==1){gui_rect(wx+30,wy+49,44,22,0x004b6d9d);gui_char(wx+45,wy+53,'/',0x00ffffff,2);gui_text(wx+90,wy+55,"F2 MAXIMIZA  F3 MINIMIZA",0x00263d66,2);gui_terminal_x=0;gui_terminal_y=0;for(size_t i=0;i<gui_terminal_history_length;++i)gui_console_render_char(gui_terminal_history[i]);}else if(window==2){gui_files_draw(wx,wy);}else if(window==4){gui_editor_draw(wx,wy,ww,wh);}else{gui_text((int)gui_width/2-220,(int)gui_height/2-115,"MAIOS - SISTEMA OPERACIONAL EXPERIMENTAL",0x00263d66,2);gui_text((int)gui_width/2-220,(int)gui_height/2-75,"AMBIENTE GRAFICO INICIAL",0x00263d66,2);}}
+ if(window){int wx,wy,ww,wh;gui_window_bounds(window,&wx,&wy,&ww,&wh);gui_window(wx,wy,ww,wh,window==1?"TERMINAL":window==2?"ARQUIVOS":window==4?"EDITOR DE TEXTO":"SOBRE O MAIOS",(window==1||window==4));if(window==1){gui_rect(wx+30,wy+49,44,22,0x004b6d9d);gui_char(wx+45,wy+53,'/',0x00ffffff,2);gui_text(wx+90,wy+55,"F2 MAXIMIZA  F3 MINIMIZA",0x00263d66,2);gui_terminal_x=0;gui_terminal_y=0;for(size_t i=0;i<gui_terminal_history_length;++i)gui_console_render_char(gui_terminal_history[i]);}else if(window==2){gui_files_draw(wx,wy);}else if(window==4){gui_editor_draw(wx,wy,ww,wh);}else{gui_text(wx+30,wy+55,"MAIOS - SISTEMA OPERACIONAL EXPERIMENTAL",0x00263d66,2);gui_text(wx+30,wy+95,"AMBIENTE GRAFICO INICIAL",0x00263d66,2);}}
  gui_rect(0,(int)gui_height-44,gui_width,44,0x00152136);gui_rect(8,(int)gui_height-39,122,34,0x002b5797);gui_text(24,(int)gui_height-29,"INICIAR",0x00ffffff,2);if(window==1||gui_terminal_minimized){gui_rect(140,(int)gui_height-39,132,34,gui_terminal_minimized?0x004b6d9d:0x006388bb);gui_text(150,(int)gui_height-29,"TERMINAL",0x00ffffff,2);}if(window==4||gui_editor_minimized){gui_rect(280,(int)gui_height-39,116,34,gui_editor_minimized?0x004b6d9d:0x006388bb);gui_text(292,(int)gui_height-29,"EDITOR",0x00ffffff,2);}gui_clock_draw();
  if(menu){int top=(int)gui_height-250;gui_rect(8,top,220,205,0x00e6edf7);gui_rect(8,top,220,30,0x00263d66);gui_text(20,top+9,"MENU INICIAR",0x00ffffff,2);gui_rect(14,top+37+gui_menu_selection*35,208,31,0x00c4d8f0);gui_text(24,(int)gui_height-200,"TERMINAL",0x00263d66,2);gui_text(24,(int)gui_height-165,"ARQUIVOS",0x00263d66,2);gui_text(24,(int)gui_height-130,"SOBRE",0x00263d66,2);gui_text(24,(int)gui_height-95,"FECHAR JANELA",0x00263d66,2);}
  gui_cursor_draw();
@@ -844,9 +858,24 @@ static void win_desktop(void){
  char command[INPUT_SIZE];size_t command_length=0;int old_x=gui_mouse_x,old_y=gui_mouse_y;
  for(;;){
   int click=gui_mouse_poll();
+  if(gui_dragging_window&&!(gui_mouse_buttons&1))gui_dragging_window=0;
+  if(gui_dragging_window&&(gui_mouse_buttons&1)){
+   int dx=gui_mouse_x-gui_drag_last_x,dy=gui_mouse_y-gui_drag_last_y;
+   int wx,wy,ww,wh;gui_window_bounds(gui_dragging_window,&wx,&wy,&ww,&wh);
+   if(dx||dy){
+    wx+=dx;wy+=dy;
+    if(wx<0)wx=0;if(wy<0)wy=0;
+    if(wx+ww>(int)gui_width)wx=(int)gui_width-ww;
+    if(wy+28>(int)gui_height-44)wy=(int)gui_height-72;
+    gui_window_pos_x[gui_dragging_window]=wx;gui_window_pos_y[gui_dragging_window]=wy;
+    gui_window_positioned[gui_dragging_window]=1;
+    gui_drag_last_x=gui_mouse_x;gui_drag_last_y=gui_mouse_y;
+    gui_cursor_restore();gui_draw(menu,window);old_x=gui_mouse_x;old_y=gui_mouse_y;
+   }
+  }
   if(click){
    int x=gui_mouse_x,y=gui_mouse_y,wx=(int)gui_width/2-250,wy=(int)gui_height/2-170,ww=500,wh=340;
-   if(window==1)gui_terminal_bounds(&wx,&wy,&ww,&wh);else if(window==4)gui_editor_bounds(&wx,&wy,&ww,&wh);
+   if(window)gui_window_bounds(window,&wx,&wy,&ww,&wh);
    if(window&&x>=wx+ww-30&&x<wx+ww&&y>=wy&&y<wy+28){if(window==4){if(gui_editor_close()){window=gui_editor_return_window;if(window==1){gui_terminal_active=1;gui_terminal_minimized=0;}}}else {if(window==1){command_length=0;gui_terminal_history_length=0;gui_terminal_maximized=0;gui_terminal_minimized=0;}window=0;menu=0;gui_terminal_active=0;}}
    else if(window==4&&x>=wx+ww-86&&x<wx+ww-58&&y>=wy&&y<wy+28){window=0;gui_editor_minimized=1;}
    else if(window==4&&x>=wx+ww-58&&x<wx+ww-30&&y>=wy&&y<wy+28){gui_editor_maximized=!gui_editor_maximized;}
@@ -856,6 +885,10 @@ static void win_desktop(void){
    else if(window==2&&x>=wx+135&&x<wx+487&&y>=wy+70&&y<wy+70+GUI_FILES_ROWS*27){int index=gui_files_scroll+(y-wy-70)/27;if(index<gui_files_count){if(index==gui_files_selected){if(gui_files_entries[index].directory)gui_files_open_selected();else if(!gui_editor_minimized&&gui_editor_open(0,gui_files_path,gui_files_entries[gui_files_selected].name)){gui_editor_return_window=2;window=4;}}else gui_files_selected=index;}}
    else if(window==1&&gui_terminal_active&&x>=wx+30&&x<wx+74&&y>=wy+49&&y<wy+71){if(command_length<sizeof(command)-1){command[command_length++]='/';put_char('/');}}
    else if(window==1&&x>=wx+ww-58&&x<wx+ww-30&&y>=wy&&y<wy+28){gui_terminal_maximized=!gui_terminal_maximized;}
+   else if(window&&y>=wy&&y<wy+28&&x>=wx+8&&x<wx+ww-86&&
+           !((window==1&&gui_terminal_maximized)||(window==4&&gui_editor_maximized))){
+    gui_dragging_window=window;gui_drag_last_x=x;gui_drag_last_y=y;
+   }
    else if(y>=(int)gui_height-44&&x>=280&&x<396&&(window==4||gui_editor_minimized)){if(window==4){window=0;gui_editor_minimized=1;}else{if(gui_terminal_active){gui_terminal_active=0;gui_terminal_minimized=1;}window=4;gui_editor_minimized=0;}menu=0;}
    else if(y>=(int)gui_height-44&&x>=140&&x<272&&(window==1||gui_terminal_minimized)){if(window==4)gui_editor_minimized=1;if(gui_terminal_minimized){window=1;gui_terminal_active=1;gui_terminal_minimized=0;}else{window=0;gui_terminal_active=0;gui_terminal_minimized=1;}menu=0;}
    else if(y>=(int)gui_height-44&&x<140){if(window==4){gui_editor_minimized=1;window=0;}menu=!menu;if(menu)gui_menu_selection=0;}
