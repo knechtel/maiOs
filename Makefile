@@ -43,6 +43,7 @@ ARCH_STAMP = build/x86_64.stamp
 # to software emulation if KVM is unavailable. Override with QEMU_ACCEL=tcg.
 QEMU_ACCEL ?= kvm
 QEMU_ACCEL_FLAGS = -accel $(QEMU_ACCEL) $(if $(filter kvm,$(QEMU_ACCEL)),-accel tcg,)
+QEMU_DISPLAY_FLAGS ?= -display gtk,zoom-to-fit=off
 
 .PHONY: all run run-grub run-pvh grub-iso clean micropython-force install-python-stdlib
 
@@ -171,7 +172,7 @@ install-python-stdlib: ext4-2g.img $(PYTHON_STDLIB_ZIP)
 run: run-grub
 
 run-pvh: kernel-pvh.elf $(MAIOS_DISK)
-	qemu-system-x86_64 $(QEMU_ACCEL_FLAGS) -m 4096M -cpu max -k pt-br -kernel kernel-pvh.elf -drive if=none,id=maiosdisk,file=$(MAIOS_DISK),format=raw -device virtio-blk-pci,drive=maiosdisk,disable-modern=on -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8070-:8070 -serial stdio -no-reboot
+	qemu-system-x86_64 $(QEMU_ACCEL_FLAGS) $(QEMU_DISPLAY_FLAGS) -m 4096M -cpu max -k pt-br -kernel kernel-pvh.elf -drive if=none,id=maiosdisk,file=$(MAIOS_DISK),format=raw -device virtio-blk-pci,drive=maiosdisk,disable-modern=on -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8070-:8070 -serial stdio -no-reboot
 
 grub-iso: $(KERNEL_IMAGE) grub/grub.cfg
 	command -v grub-mkrescue >/dev/null || { echo "Falta grub-mkrescue. No Arch: sudo pacman -S grub xorriso mtools; no Debian/Ubuntu: sudo apt install grub-pc-bin grub-common xorriso mtools."; exit 1; }
@@ -185,7 +186,7 @@ grub-iso: $(KERNEL_IMAGE) grub/grub.cfg
 	grub-mkrescue -o $(GRUB_ISO) $(GRUB_ISO_ROOT)
 
 run-grub: grub-iso $(MAIOS_DISK)
-	qemu-system-x86_64 $(QEMU_ACCEL_FLAGS) -m 4096M -cpu max -k pt-br -cdrom $(GRUB_ISO) -boot d -drive if=none,id=maiosdisk,file=$(MAIOS_DISK),format=raw -device virtio-blk-pci,drive=maiosdisk,disable-modern=on -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8070-:8070 -serial stdio -no-reboot
+	qemu-system-x86_64 $(QEMU_ACCEL_FLAGS) $(QEMU_DISPLAY_FLAGS) -m 4096M -cpu max -k pt-br -cdrom $(GRUB_ISO) -boot d -drive if=none,id=maiosdisk,file=$(MAIOS_DISK),format=raw -device virtio-blk-pci,drive=maiosdisk,disable-modern=on -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8070-:8070 -serial stdio -no-reboot
 
 clean:
 	rm -f boot.o scheduler.o kernel.o pacman.o archpkg.o archrepo.o zstd.o linux_compat.o linux_elf.o linux_fs.o memory.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a kernel.elf kernel-cpython.elf kernel-pvh.elf $(GRUB_ISO)
