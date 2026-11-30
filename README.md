@@ -351,6 +351,7 @@ usar os botões da janela e da barra de tarefas.
 O alvo `grub-iso` gera `maios-grub.iso`; `run-grub` inicia essa ISO no QEMU e
 anexa a imagem ext4 do maiOS.
 # maiOs
+
 <p align="center">
-  <img src="https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEhcs8UltXHRq1ZcMo_AiiL1e1n8mWjcdOlJPXgFaaXkzRcNXW56hUJ5ej58bP8oZS4eQU2sJgXuXV2q-bo-o5Hs5BJqeZKmoG9BbVVFV-96Lqtf7Uojq0slKePplsLNSfWQYaZcxFU60Q9xKnPP1AOkvo1coNsKxCo5vWVOL-lhctDywTjp-ViFu9BRmTwH/s320/maios.png" alt="MaiOS" width="300">
+  <img src="https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEhcs8UltXHRq1ZcMo_AiiL1e1n8mWjcdOlJPXgFaaXkzRcNXW56hUJ5ej58bP8oZS4eQU2sJgXuXV2q-bo-o5Hs5BJqeZKmoG9BbVVFV-96Lqtf7Uojq0slKePplsLNSfWQYaZcxFU60Q9xKnPP1AOkvo1coNsKxCo5vWVOL-lhctDywTjp-ViFu9BRmTwH/s1032/maios.png" alt="MaiOS" width="800">
 </p>
