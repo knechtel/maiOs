@@ -1,4 +1,5 @@
 #include "net.h"
+#include "scheduler.h"
 
 extern int maios_poll_keyboard_interrupt(void);
 extern void maios_clear_keyboard_interrupt(void);
@@ -19,6 +20,10 @@ void net_request_interrupt(void) { interrupt_pending=1; }
 #define TCP_MSS 1460u
 #define ARP_CACHE_SIZE 8u
 #define IPV4_QUEUE_SIZE 8u
+#define TCP_SERVER_REQUEST_MAX (2048u + 16384u)
+#define TCP_SERVER_RESPONSE_MAX (512u * 1024u + 4096u)
+#define TCP_SERVER_SEND_WINDOW 4096u
+#define TCP_SERVER_RETRY_TICKS 100u
 #define ETH_TYPE_ARP 0x0806u
 #define ETH_TYPE_IPV4 0x0800u
 
@@ -48,7 +53,7 @@ static ipv4_queue_entry_t ipv4_queue[IPV4_QUEUE_SIZE];
 static uint8_t queue_head, queue_tail, queue_count;
 static uint16_t icmp_sequence;
 static uint16_t dns_id, udp_port_seed;
-static struct {
+typedef struct {
     uint32_t address;
     uint32_t send_sequence;
     uint32_t receive_sequence;
@@ -57,8 +62,26 @@ static struct {
     uint16_t pending_length;
     uint8_t connected;
     uint8_t pending_fin;
-    uint8_t pending[TCP_MSS*4];
-} tcp_state;
+    uint8_t pending[TCP_SERVER_REQUEST_MAX];
+} tcp_state_t;
+static tcp_state_t tcp_state;
+#define TCP_SERVER_BACKLOG 8u
+#define TCP_SERVER_IDLE_TICKS 3000u
+typedef struct {
+    tcp_state_t tcp;
+    uint64_t last_activity;
+    uint64_t sent_at;
+    uint32_t tx_length,tx_sent,tx_acked,tx_base;
+    uint16_t peer_window;
+    uint8_t phase; /* 0 free, 1 SYN, 2 receiving, 3 sending, 4 FIN, 5 active */
+    uint8_t retries;
+    uint8_t fin_acked, peer_fin;
+    uint8_t response[TCP_SERVER_RESPONSE_MAX];
+} tcp_backlog_entry_t;
+static tcp_backlog_entry_t tcp_backlog[TCP_SERVER_BACKLOG];
+static uint16_t tcp_server_port;
+static int tcp_server_active=-1;
+static net_tcp_server_request_ready_fn tcp_server_ready;
 static uint16_t tcp_port_seed=49152;
 static uint32_t tcp_sequence_seed=0x4D41494Fu;
 static int tcp_send_error;
@@ -189,6 +212,8 @@ void net_init(const uint8_t mac[6])
     queue_head=queue_tail=queue_count=arp_replace=0;ipv4_id=0;icmp_sequence=0;
     dns_id=0;udp_port_seed=53000;tcp_port_seed=49152;tcp_sequence_seed=0x4D41494Fu;
     tcp_state.connected=0;
+    tcp_server_port=0;
+    for(unsigned int i=0;i<TCP_SERVER_BACKLOG;i++)tcp_backlog[i].phase=0;
     local_ip=0x0A00020F;subnet_mask=0xFFFFFF00;gateway_ip=0x0A000202;dns_ip=0x0A000203;
 }
 
@@ -512,16 +537,144 @@ static int tcp_send_segment(uint8_t flags,const uint8_t *payload,uint16_t length
 
 static int tcp_store_received(uint8_t flags,uint32_t sequence,const uint8_t *payload,uint16_t length);
 
+void net_tcp_server_begin(uint16_t port,net_tcp_server_request_ready_fn ready)
+{
+    tcp_server_port=port;
+    tcp_server_ready=ready;
+    tcp_server_active=-1;
+    for(unsigned int i=0;i<TCP_SERVER_BACKLOG;i++)tcp_backlog[i].phase=0;
+}
+
+void net_tcp_server_end(void)
+{
+    tcp_server_port=0;
+    tcp_server_ready=0;
+    tcp_server_active=-1;
+    for(unsigned int i=0;i<TCP_SERVER_BACKLOG;i++)tcp_backlog[i].phase=0;
+}
+
+/* Service other handshakes and buffer their data while one request is active. */
+static void tcp_server_dispatch(const ipv4_packet_t *ip,const uint8_t *data)
+{
+    if(!tcp_server_port||ip->protocol!=6||ip->length<TCP_HEADER_SIZE)return;
+    uint16_t header=(uint16_t)(data[12]>>4)*4;
+    if(header<TCP_HEADER_SIZE||header>ip->length||be16(data+2)!=tcp_server_port||
+       tcp_checksum(ip->source,ip->destination,data,ip->length)!=0)return;
+    uint16_t remote_port=be16(data),length=ip->length-header;
+    uint8_t flags=data[13];uint32_t sequence=be32(data+4),ack=be32(data+8);
+    uint64_t now=scheduler_ticks();
+    tcp_backlog_entry_t *slot=0,*free_slot=0;
+    for(unsigned int i=0;i<TCP_SERVER_BACKLOG;i++){
+        tcp_backlog_entry_t *item=&tcp_backlog[i];
+        if(item->phase&&now-item->last_activity>TCP_SERVER_IDLE_TICKS)item->phase=0;
+        if(item->phase&&item->tcp.address==ip->source&&item->tcp.remote_port==remote_port){slot=item;break;}
+        if(!item->phase&&!free_slot)free_slot=item;
+    }
+    if(!slot){
+        if(!(flags&0x02)||(flags&0x10)||!free_slot)return;
+        slot=free_slot;
+        slot->tcp=(tcp_state_t){0};
+        slot->tcp.address=ip->source;slot->tcp.remote_port=remote_port;slot->tcp.local_port=tcp_server_port;
+        slot->tcp.receive_sequence=sequence+1;slot->tcp.send_sequence=++tcp_sequence_seed;
+        slot->phase=1;slot->last_activity=now;slot->peer_window=be16(data+14);
+        slot->fin_acked=slot->peer_fin=0;
+        tcp_state_t active=tcp_state;tcp_state=slot->tcp;
+        int sent=tcp_send_segment(0x12,0,0);
+        if(sent){tcp_state.send_sequence++;slot->tcp=tcp_state;}else slot->phase=0;
+        tcp_state=active;return;
+    }
+    slot->last_activity=now;
+    if(flags&0x04){slot->phase=0;return;}
+    slot->peer_window=be16(data+14);
+    tcp_state_t active=tcp_state;tcp_state=slot->tcp;
+    if(slot->phase==1){
+        if((flags&0x02)&&!(flags&0x10)){
+            --tcp_state.send_sequence;(void)tcp_send_segment(0x12,0,0);++tcp_state.send_sequence;
+        }else if((flags&0x10)&&ack==tcp_state.send_sequence&&sequence==tcp_state.receive_sequence){
+            tcp_state.connected=1;slot->phase=2;
+            if(length||(flags&0x01)){
+                if(tcp_store_received(flags,sequence,data+header,length)&&(flags&0x01))slot->peer_fin=1;
+            }
+        }
+    }else if(slot->phase==2&&(flags&0x10)&&(length||(flags&0x01))){
+        if(tcp_store_received(flags,sequence,data+header,length)&&(flags&0x01))slot->peer_fin=1;
+    }else if(slot->phase==3||slot->phase==4){
+        if(flags&0x10){
+            uint32_t acknowledged=ack-slot->tx_base;
+            if(acknowledged<=slot->tx_sent&&acknowledged>slot->tx_acked){
+                slot->tx_acked=acknowledged;slot->retries=0;slot->sent_at=now;
+            }
+            if(slot->phase==4&&ack==slot->tx_base+slot->tx_length+1)slot->fin_acked=1;
+        }
+        if(flags&0x01){
+            if(sequence==tcp_state.receive_sequence){tcp_state.receive_sequence++;slot->peer_fin=1;(void)tcp_send_segment(0x10,0,0);}
+            else (void)tcp_send_segment(0x10,0,0);
+        }
+        if(slot->phase==4&&slot->fin_acked&&slot->peer_fin)slot->phase=0;
+    }
+    slot->tcp=tcp_state;tcp_state=active;
+}
+
+/* Progress output without waiting for any single peer's ACK or receive window. */
+static void tcp_server_progress(void)
+{
+    uint64_t now=scheduler_ticks();
+    for(unsigned int i=0;i<TCP_SERVER_BACKLOG;i++){
+        tcp_backlog_entry_t *slot=&tcp_backlog[i];
+        if(slot->phase!=3&&slot->phase!=4)continue;
+        if(now-slot->last_activity>TCP_SERVER_IDLE_TICKS){slot->phase=0;continue;}
+        if(slot->phase==4){
+            if(slot->fin_acked)continue;
+            if(now-slot->sent_at<TCP_SERVER_RETRY_TICKS)continue;
+            if(++slot->retries>8){slot->phase=0;continue;}
+            tcp_state_t active=tcp_state;tcp_state=slot->tcp;
+            tcp_state.send_sequence=slot->tx_base+slot->tx_length;
+            (void)tcp_send_segment(0x11,0,0);tcp_state=active;slot->sent_at=now;
+            continue;
+        }
+        if(slot->tx_acked==slot->tx_length){
+            tcp_state_t active=tcp_state;tcp_state=slot->tcp;
+            tcp_state.send_sequence=slot->tx_base+slot->tx_length;
+            if(tcp_send_segment(0x11,0,0)){
+                slot->phase=4;slot->sent_at=now;slot->retries=0;
+                slot->tcp.send_sequence=slot->tx_base+slot->tx_length+1;
+            }
+            tcp_state=active;continue;
+        }
+        if(slot->tx_sent>slot->tx_acked&&now-slot->sent_at>=TCP_SERVER_RETRY_TICKS){
+            if(++slot->retries>8){slot->phase=0;continue;}
+            slot->tx_sent=slot->tx_acked;
+        }
+        uint32_t window=slot->peer_window;
+        if(window>TCP_SERVER_SEND_WINDOW)window=TCP_SERVER_SEND_WINDOW;
+        uint32_t outstanding=slot->tx_sent-slot->tx_acked;
+        if(slot->tx_sent>=slot->tx_length||outstanding>=window)continue;
+        uint32_t amount=slot->tx_length-slot->tx_sent;
+        if(amount>TCP_MSS)amount=TCP_MSS;
+        if(amount>window-outstanding)amount=window-outstanding;
+        tcp_state_t active=tcp_state;tcp_state=slot->tcp;
+        tcp_state.send_sequence=slot->tx_base+slot->tx_sent;
+        if(tcp_send_segment(0x18,slot->response+slot->tx_sent,(uint16_t)amount)){
+            if(slot->tx_sent==slot->tx_acked)slot->sent_at=now;
+            slot->tx_sent+=amount;
+            slot->tcp.send_sequence=slot->tx_base+slot->tx_sent;
+        }
+        tcp_state=active;
+    }
+}
+
 /* Returns 1 for a matching valid TCP segment, 0 while no match is queued. */
 static int tcp_next_segment(uint8_t *flags,uint32_t *sequence,uint32_t *acknowledgment,
                             uint8_t *payload,uint16_t capacity,uint16_t *length)
 {
     uint8_t data[IPV4_PAYLOAD_MAX];ipv4_packet_t ip;
     while(net_ipv4_receive(&ip,data,sizeof(data))==1){
-        if(ip.protocol!=6||ip.source!=tcp_state.address||ip.length<TCP_HEADER_SIZE)continue;
+        if(ip.protocol!=6||ip.length<TCP_HEADER_SIZE)continue;
         uint16_t header=(uint16_t)(data[12]>>4)*4;
         if(header<TCP_HEADER_SIZE||header>ip.length)continue;
-        if(be16(data)!=tcp_state.remote_port||be16(data+2)!=tcp_state.local_port)continue;
+        if(ip.source!=tcp_state.address||be16(data)!=tcp_state.remote_port||be16(data+2)!=tcp_state.local_port){
+            tcp_server_dispatch(&ip,data);continue;
+        }
         if(tcp_checksum(ip.source,ip.destination,data,ip.length)!=0)continue;
         uint16_t payload_length=ip.length-header;
         if(payload_length>capacity)return -1;
@@ -539,6 +692,23 @@ int net_tcp_accept(uint16_t port)
     for(uint32_t wait=0;wait<100000000u;wait++){
         net_poll();
         if(interrupt_pending){tcp_state.connected=0;return -1;}
+        if(tcp_server_port==port){
+            while(net_ipv4_receive(&ip,data,sizeof(data))==1)tcp_server_dispatch(&ip,data);
+            uint64_t now=scheduler_ticks();
+            for(unsigned int i=0;i<TCP_SERVER_BACKLOG;i++){
+                tcp_backlog_entry_t *item=&tcp_backlog[i];
+                if(item->phase&&now-item->last_activity>TCP_SERVER_IDLE_TICKS)item->phase=0;
+                /* Select only a complete request, so a slow sender cannot block others. */
+                if(item->phase==2&&(item->tcp.pending_fin||
+                   (item->tcp.pending_length&&(!tcp_server_ready||
+                    tcp_server_ready(item->tcp.pending,item->tcp.pending_length))))){
+                    tcp_state=item->tcp;item->phase=5;tcp_server_active=(int)i;
+                    item->tx_length=0;return 1;
+                }
+            }
+            tcp_server_progress();
+            continue;
+        }
         while(net_ipv4_receive(&ip,data,sizeof(data))==1){
             if(ip.protocol!=6||ip.length<TCP_HEADER_SIZE)continue;
             uint16_t header=(uint16_t)(data[12]>>4)*4;
@@ -602,7 +772,7 @@ static int tcp_wait_ack(uint32_t expected)
         while((next=tcp_next_segment(&flags,&sequence,&acknowledgment,payload,sizeof(payload),&length))!=0){
             if(next<0){tcp_send_error=NET_TCP_SEND_ERROR_BAD_ACK_DATA;continue;}
             if(flags&0x04){tcp_send_error=NET_TCP_SEND_ERROR_RESET;return -1;}
-            if((flags&0x08)&&acknowledgment==expected){
+            if((flags&0x10)&&acknowledgment==expected){
                 if(length||(flags&0x01)){
                     if(!tcp_store_received(flags,sequence,payload,length)){tcp_send_error=NET_TCP_SEND_ERROR_BAD_ACK_DATA;return -1;}
                 }
@@ -657,6 +827,13 @@ int net_tcp_send(const uint8_t *data,uint16_t length)
 {
     tcp_send_error=NET_TCP_SEND_ERROR_NONE;
     if(!tcp_state.connected||!data||!length||length>TCP_MSS)return 0;
+    if(tcp_server_port&&tcp_server_active>=0){
+        tcp_backlog_entry_t *slot=&tcp_backlog[tcp_server_active];
+        if(slot->tx_length+length>TCP_SERVER_RESPONSE_MAX)return 0;
+        bytes_copy(slot->response+slot->tx_length,data,length);
+        slot->tx_length+=length;
+        return 1;
+    }
     if(!tcp_send_segment(0x18,data,length)){tcp_send_error=NET_TCP_SEND_ERROR_FRAME;return 0;}
     /* The TLS byte-stream writer completes when the NIC accepted the frame;
        peer ACKs and incoming data are handled by the receive path. */
@@ -693,6 +870,14 @@ int net_tcp_receive(uint8_t *data,uint16_t capacity,uint16_t *length)
 int net_tcp_close(void)
 {
     if(!tcp_state.connected)return 0;
+    if(tcp_server_port&&tcp_server_active>=0){
+        tcp_backlog_entry_t *slot=&tcp_backlog[tcp_server_active];
+        slot->tcp=tcp_state;slot->tx_base=tcp_state.send_sequence;
+        slot->tx_sent=slot->tx_acked=0;slot->phase=3;slot->retries=0;
+        slot->last_activity=slot->sent_at=scheduler_ticks();
+        tcp_server_active=-1;tcp_state.connected=0;
+        return 1;
+    }
     if(!tcp_send_segment(0x11,0,0)){tcp_state.connected=0;return 0;}
     tcp_state.send_sequence++;int result=tcp_wait_ack(tcp_state.send_sequence);
     tcp_state.connected=0;return result==1;
