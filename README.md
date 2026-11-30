@@ -172,7 +172,10 @@ Para execução em segundo plano, use `python server.py &` e encerre com
 Com `make run`, o QEMU encaminha `127.0.0.1:8070` do host para o maiOs. Acesse
 `http://127.0.0.1:8070/`. O callback recebe método, caminho e corpo como `bytes`
 e deve retornar `str` ou `bytes`. O corpo é lido conforme `Content-Length`, até
-16 KiB. O servidor atende uma conexão por vez e limita a resposta a 16 KiB.
+16 KiB. O servidor mantém até oito conexões, recebendo requisições e enviando
+respostas sem aguardar uma conexão lenta antes de avançar as outras. O callback
+Python continua processando uma requisição por vez; enquanto ele estiver em
+execução, a rede não avança. A resposta do callback é limitada a 16 KiB.
 Respostas usam HTTP 200; requisições malformadas e erros do callback recebem
 400 e 500, respectivamente.
 
@@ -196,9 +199,17 @@ de `site/`, use `django-admin runserver &`. Ele serve a aplicação WSGI na port
 encerrá-lo. Sem `&`, o servidor ocupa o terminal até receber Ctrl+C. Enquanto
 estiver em segundo plano, o CPython e os comandos de rede ficam indisponíveis
 para outras tarefas.
+Após `django-admin runserver &`, execute `django-perf` para consultar as etapas
+de inicialização e o tempo total, inclusive enquanto ela estiver em andamento.
+Se a inicialização falhar em segundo plano, o comando também mostra o trecho
+final da saída Python. Os tempos usam o relógio do escalonador (resolução de
+10 ms) e podem divergir do relógio real sob emulação.
 O comando usa os templates oficiais empacotados com o wheel Django e grava os
 arquivos no ext4. O `runserver` do maiOs usa o servidor WSGI do kernel porque o
-port não oferece sockets POSIX gerais.
+port não oferece sockets POSIX gerais. Arquivos estáticos gerados do admin e do
+Django REST Framework são mantidos em um cache de até 2 MiB durante a execução
+do servidor. Reinicie o servidor para atualizar esses arquivos; arquivos
+estáticos próprios são relidos do disco.
 O CPython do maiOs compila o módulo `array`, usado por `sqlite3` durante a
 inicialização de `django.contrib.auth` e `django.contrib.admin`. Para usar o
 admin, mantenha os apps e middlewares padrão do projeto, rode
@@ -208,6 +219,8 @@ admin, mantenha os apps e middlewares padrão do projeto, rode
 O driver suporta até 256 grupos ext4 com blocos de 1024 bytes. Ele não suporta
 journal, extents, checksums ou partições. A navegação por diretórios é limitada
 a 16 níveis. A imagem criada pelo Makefile desativa journal, extents e checksums.
+O driver usa um cache de leitura de 256 KiB; gravações vão ao disco e invalidam
+o bloco correspondente no cache.
 Sem journal, uma queda de energia durante a gravação pode corromper metadados.
 Evite montar a imagem simultaneamente no Linux e no QEMU.
 
@@ -282,11 +295,18 @@ make
 make run
 ```
 
+O QEMU tenta usar KVM para acelerar a CPU e volta à emulação TCG se KVM não
+estiver disponível. Para forçar a emulação, execute `make run QEMU_ACCEL=tcg`.
+O acesso a `/dev/kvm` e a virtualização habilitada no host são necessários
+para usar KVM.
+
 O terminal aparece na tela do emulador. Para sair do QEMU, use `Ctrl+C` no
 terminal ou `Ctrl+Alt+G` para liberar o mouse e depois feche a janela.
 
-Use `date` ou `time` no terminal para consultar a data e a hora do relógio RTC
-do sistema, exibidas como `DD/MM/AAAA HH:MM:SS`.
+Use `date` ou `time` no terminal para consultar a data e a hora local de São
+Paulo (UTC−3), exibidas como `DD/MM/AAAA HH:MM:SS`. O relógio interno da VM
+continua em UTC; a exibição usa um deslocamento fixo, sem ajuste automático de
+horário de verão.
 
 Se sua instalação do QEMU não aceitar um ELF Multiboot diretamente com
 `-kernel`, será necessário empacotar o mesmo `kernel.elf` em uma imagem de
@@ -316,6 +336,17 @@ um menu iniciar, cursor controlado pelo mouse, janelas de terminal, arquivos e
 informações do sistema. O terminal da janela aceita os comandos do maiOS. O
 desktop requer o framebuffer oferecido pelo GRUB; `run-pvh` continua iniciando
 no console de texto.
+No terminal gráfico, pressione Tab para completar comandos e caminhos; quando
+houver várias opções, elas são listadas no terminal.
+
+Em **Arquivos**, use as setas e Enter para navegar e abrir um arquivo de texto,
+ou F4 para criar um arquivo na pasta atual. No editor, Ctrl+S salva e Esc volta;
+se houver alterações não salvas, pressione Esc novamente para descartá-las.
+O editor aceita arquivos de até 8192 bytes e sua tela usa caracteres ASCII.
+No terminal gráfico, `edit ARQUIVO` abre o arquivo indicado ou prepara um novo;
+caminhos relativos partem do diretório atual do terminal. No editor, F2
+maximiza ou restaura a janela e F3 minimiza ou restaura; também é possível
+usar os botões da janela e da barra de tarefas.
 
 O alvo `grub-iso` gera `maios-grub.iso`; `run-grub` inicia essa ISO no QEMU e
 anexa a imagem ext4 do maiOS.
