@@ -12,6 +12,7 @@
 #define MAX_FILE_BLOCKS (12u + 256u + 65536u + 16777216u)
 #define MAX_PATH_DEPTH 16u
 #define ROOT_INODE 2u
+#define BLOCK_CACHE_ENTRIES 256u
 
 static uint8_t mounted;
 static uint8_t super[BLOCK_SIZE];
@@ -26,6 +27,12 @@ static uint32_t cwd_stack[MAX_PATH_DEPTH + 1];
 static char cwd_names[MAX_PATH_DEPTH][64];
 static uint32_t cwd_depth, cwd_inode;
 static int mount_error;
+typedef struct {
+    uint32_t block;
+    uint8_t valid;
+    uint8_t data[BLOCK_SIZE];
+} block_cache_entry_t;
+static block_cache_entry_t block_cache[BLOCK_CACHE_ENTRIES];
 
 static uint16_t rd16(const uint8_t *p) { return p[0] | (uint16_t)p[1]<<8; }
 static uint32_t rd32(const uint8_t *p) { return rd16(p) | (uint32_t)rd16(p+2)<<16; }
@@ -35,8 +42,22 @@ static void zero(uint8_t *p,size_t n) { for(size_t i=0;i<n;i++) p[i]=0; }
 static void copy(uint8_t *d,const uint8_t *s,size_t n) { for(size_t i=0;i<n;i++) d[i]=s[i]; }
 static int same(const char *a,const char *b) { while(*a&&*a==*b){a++;b++;}return *a==*b; }
 
-static int block_read(uint32_t b,uint8_t *p){return b<blocks_count&&virtio_blk_read_sector(b*2,p)&&virtio_blk_read_sector(b*2+1,p+512);}
-static int block_write(uint32_t b,const uint8_t *p){return b<blocks_count&&virtio_blk_write_sector(b*2,p)&&virtio_blk_write_sector(b*2+1,p+512);}
+static int block_read(uint32_t b,uint8_t *p){
+    if(b>=blocks_count)return 0;
+    block_cache_entry_t *entry=&block_cache[b%BLOCK_CACHE_ENTRIES];
+    if(entry->valid&&entry->block==b){copy(p,entry->data,BLOCK_SIZE);return 1;}
+    entry->valid=0;
+    if(!virtio_blk_read_block(b*2,p))return 0;
+    copy(entry->data,p,BLOCK_SIZE);entry->block=b;entry->valid=1;
+    return 1;
+}
+static int block_write(uint32_t b,const uint8_t *p){
+    if(b>=blocks_count)return 0;
+    block_cache_entry_t *entry=&block_cache[b%BLOCK_CACHE_ENTRIES];
+    /* Invalidate first: a failed or timed-out write may have changed the disk. */
+    if(entry->valid&&entry->block==b)entry->valid=0;
+    return virtio_blk_write_block(b*2,p);
+}
 static uint8_t *group_desc(uint32_t group) { return group_descs[group]; }
 static int group_desc_write(uint32_t group) {
     uint8_t table[BLOCK_SIZE];
@@ -236,6 +257,7 @@ triple_indirect:
 
 static int ext4_mount_impl(void){
     uint8_t sec[512]; mounted=0; mount_error=0;
+    for(size_t i=0;i<BLOCK_CACHE_ENTRIES;++i)block_cache[i].valid=0;
     if(!virtio_blk_init()){mount_error=1;return 0;}
     if(!virtio_blk_read_sector(2,sec)){mount_error=2;return 0;}
     copy(super,sec,512);
