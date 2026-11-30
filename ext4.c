@@ -23,9 +23,39 @@ static uint32_t active_inode;
 static uint8_t active_inode_data[128];
 static uint32_t read_inode;
 static uint8_t read_inode_data[128];
-static uint32_t cwd_stack[MAX_PATH_DEPTH + 1];
-static char cwd_names[MAX_PATH_DEPTH][64];
-static uint32_t cwd_depth, cwd_inode;
+typedef struct {
+    uint32_t stack[MAX_PATH_DEPTH + 1];
+    char names[MAX_PATH_DEPTH][64];
+    uint32_t depth, inode;
+} ext4_directory_t;
+static ext4_directory_t default_directory, background_directory;
+static unsigned int background_directory_task;
+
+static ext4_directory_t *current_directory(void)
+{
+    return background_directory_task && task_current_id() == background_directory_task
+        ? &background_directory : &default_directory;
+}
+
+void ext4_capture_background_directory(void)
+{
+    background_directory = *current_directory();
+}
+
+void ext4_use_background_directory(void)
+{
+    background_directory_task = task_current_id();
+}
+
+void ext4_release_background_directory(void)
+{
+    background_directory_task = 0;
+}
+
+#define cwd_stack (current_directory()->stack)
+#define cwd_names (current_directory()->names)
+#define cwd_depth (current_directory()->depth)
+#define cwd_inode (current_directory()->inode)
 static int mount_error;
 typedef struct {
     uint32_t block;

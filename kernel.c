@@ -14,6 +14,11 @@
 #include "cpython_port.h"
 #include "scheduler.h"
 
+extern const uint8_t _binary_ssh_server_start[];
+extern const uint8_t _binary_ssh_server_end[];
+extern const uint8_t _binary_maios_ssh_shell_start[];
+extern const uint8_t _binary_maios_ssh_shell_end[];
+
 int maios_sqlite_shell(const char *filename);
 
 #define VGA_MEMORY ((volatile uint16_t *)0xB8000)
@@ -40,6 +45,7 @@ static size_t linux_primary_scroll_top, linux_primary_scroll_bottom = VGA_HEIGHT
 static uint8_t linux_primary_cursor_visible = 1, linux_alt_screen_active;
 static int disk_ready;
 static uint32_t *gui_fb;
+static uint8_t gui_desktop_active;
 static uint32_t gui_pitch, gui_width, gui_height;
 static int gui_mouse_x, gui_mouse_y, gui_mouse_buttons;
 static uint8_t gui_mouse_packet[3], gui_mouse_packet_pos;
@@ -63,6 +69,7 @@ static volatile uint8_t background_python_state;
 static volatile int background_python_result;
 static volatile uint8_t background_python_stop;
 static volatile uint8_t background_python_kind;
+static uint8_t background_django_from_ssh;
 static char background_python_filename[64];
 static char background_django_arguments[INPUT_SIZE];
 static uint8_t interactive_write_buffer[64u * 1024u];
@@ -135,6 +142,12 @@ int maios_background_server_active(void)
 static void background_python_worker(void *argument)
 {
     (void)argument;
+    int from_ssh = background_django_from_ssh;
+    if (from_ssh) {
+        ext4_use_background_directory();
+        net_background_http_begin();
+        if (background_python_stop) net_background_http_interrupt();
+    }
     int result = maios_cpython_initialize();
     if (background_python_kind == 1 && django_perf_running && result == 0)
         maios_django_perf_stage(1);
@@ -153,12 +166,52 @@ static void background_python_worker(void *argument)
     } else if (result == 0) {
         result = maios_cpython_run_file(background_python_filename);
     }
+    if (from_ssh) {
+        net_tcp_server_end();
+        net_background_http_end();
+        maios_cpython_finalize();
+        ext4_release_background_directory();
+    }
+    background_django_from_ssh = 0;
     background_python_result = result;
     if (background_python_kind == 1 && django_perf_running) {
         django_perf_end = scheduler_ticks();
         django_perf_running = 0;
     }
     background_python_state = 2;
+}
+
+int maios_ssh_django_runserver(void)
+{
+    if (background_python_state == 1) return -16;
+    if (!disk_ready || !network_stack_ready) return -19;
+    if (!net_background_http_port_available(8070)) return -98;
+
+    const char command[] = "runserver";
+    for (size_t i = 0; i < sizeof(command); ++i)
+        background_django_arguments[i] = command[i];
+    ext4_capture_background_directory();
+    django_perf_begin();
+    background_django_from_ssh = 1;
+    background_python_kind = 1;
+    background_python_stop = 0;
+    background_python_state = 1;
+    if (task_create(background_python_worker, 0) >= 0) return 0;
+
+    background_django_from_ssh = 0;
+    background_python_kind = 0;
+    background_python_state = 0;
+    django_perf_end = scheduler_ticks();
+    django_perf_running = 0;
+    return -11;
+}
+
+int maios_ssh_django_stop(void)
+{
+    if (background_python_state != 1 || !background_django_from_ssh) return -2;
+    background_python_stop = 1;
+    net_background_http_interrupt();
+    return 0;
 }
 
 static void reap_background_python(void)
@@ -356,6 +409,89 @@ static int parse_port(const char *text,uint16_t *port)
     }
     if(!digits||!value||*text)return 0;
     *port=(uint16_t)value;return 1;
+}
+
+static int ensure_directory_path(const char *path)
+{
+    char previous[512];
+    if (!ext4_pwd(previous, sizeof(previous)) || !ext4_chdir("/")) return 0;
+    while (*path == '/') ++path;
+    while (*path) {
+        char component[64];
+        size_t length = 0;
+        while (path[length] && path[length] != '/') {
+            if (length >= sizeof(component) - 1) { (void)ext4_chdir(previous); return 0; }
+            component[length] = path[length];
+            ++length;
+        }
+        component[length] = '\0';
+        int type = ext4_entry_type(component);
+        if (!type) {
+            if (!ext4_mkdir(component)) { (void)ext4_chdir(previous); return 0; }
+            type = ext4_entry_type(component);
+        }
+        if (type != 2 || !ext4_chdir(component)) { (void)ext4_chdir(previous); return 0; }
+        path += length;
+        while (*path == '/') ++path;
+    }
+    (void)ext4_chdir(previous);
+    return 1;
+}
+
+static int ensure_ssh_filesystem(void)
+{
+    static const uint8_t root_account[] = "root:x:0:0:root:/root:/bin/sh\n";
+    char previous[512];
+    if (!ensure_directory_path("/etc") ||
+        !ensure_directory_path("/etc/dropbear") ||
+        !ensure_directory_path("/root/.ssh") ||
+        !ensure_directory_path("/bin") ||
+        !ext4_pwd(previous, sizeof(previous))) return 0;
+
+    if (!ext4_chdir("/etc")) return 0;
+    int passwd_type = ext4_entry_type("passwd");
+    int passwd_ok = passwd_type == 1 ||
+        (!passwd_type && ext4_write("passwd", root_account, sizeof(root_account) - 1));
+    if (!ext4_chdir("/bin")) { (void)ext4_chdir(previous); return 0; }
+    int shell_ok = ext4_write("sh", _binary_maios_ssh_shell_start,
+        (size_t)(_binary_maios_ssh_shell_end - _binary_maios_ssh_shell_start));
+    (void)ext4_chdir(previous);
+    return passwd_ok && shell_ok;
+}
+
+static void start_ssh_server(const char *port_text)
+{
+    uint16_t port = 22;
+    if (port_text && *port_text && !parse_port(port_text, &port)) {
+        print("Uso: ssh-server [PORTA 1-65535]\n");
+        return;
+    }
+    if (!network_stack_ready) { print("Rede indisponivel.\n"); return; }
+    if (!disk_ready) { print("Disco indisponivel.\n"); return; }
+    if (!ensure_ssh_filesystem()) {
+        print("Nao foi possivel preparar /etc/passwd, /etc/dropbear, /root/.ssh e /bin/sh no ext4.\n");
+        return;
+    }
+
+    char port_buffer[6];
+    uint16_t value = port;
+    size_t digits = 0;
+    do { port_buffer[digits++] = (char)('0' + value % 10); value /= 10; } while (value);
+    for (size_t i = 0; i < digits / 2; ++i) {
+        char swap = port_buffer[i];
+        port_buffer[i] = port_buffer[digits - i - 1];
+        port_buffer[digits - i - 1] = swap;
+    }
+    port_buffer[digits] = '\0';
+    /* Password auth is disabled at compile time; -E/-s are not built options. */
+    const char *arguments[] = {"dropbear", "-F", "-R", "-p", port_buffer};
+    print("Servidor SSH ativo na porta "); print(port_buffer);
+    print(". Autenticacao somente por chave; Ctrl+C encerra.\n");
+    int status = linux_elf_run(_binary_ssh_server_start,
+                               (size_t)(_binary_ssh_server_end - _binary_ssh_server_start),
+                               arguments, sizeof(arguments) / sizeof(arguments[0]));
+    if (status < 0) print("Falha ao iniciar o servidor SSH (ELF ou recurso incompativel).\n");
+    else { print("Servidor SSH encerrado com codigo "); print_u32((uint32_t)status); put_char('\n'); }
 }
 
 static inline uint8_t inb(uint16_t port)
@@ -853,7 +989,9 @@ static void gui_draw(int menu,int window){
  gui_cursor_draw();
 }
 static void win_desktop(void){
+ if(gui_desktop_active)return;
  if(!gui_fb||gui_width<640||gui_height<480){print("Framebuffer grafico indisponivel; inicie pelo alvo run-grub.\n");return;}
+ gui_desktop_active=1;
  gui_mouse_x=(int)gui_width/2;gui_mouse_y=(int)gui_height/2;gui_mouse_init();int menu=0,window=0;gui_draw(menu,window);
  char command[INPUT_SIZE];size_t command_length=0;int old_x=gui_mouse_x,old_y=gui_mouse_y;
  for(;;){
@@ -963,7 +1101,7 @@ static void win_desktop(void){
   __asm__ volatile("hlt");
  }
  gui_terminal_active=0;gui_terminal_minimized=0;
- gui_fb=0;clear_screen();print("Desktop encerrado.\n");
+ gui_desktop_active=0;clear_screen();print("Desktop encerrado.\n");
 }
 
 static void ansi_clear_line(size_t from, size_t to)
@@ -1899,6 +2037,7 @@ static void show_help(void)
         "  write NOME TEXTO grava uma linha; sem TEXTO inicia escrita longa",
         "  cat NOME   mostra um arquivo do disco",
         "  run NOME [ARGS...] executa um ELF64 Linux do ext4",
+        "  ssh-server [PORTA] inicia Dropbear; acesso somente por chave",
         "  halt       para a CPU",
         "  reboot     reinicia a maquina"
     };
@@ -2151,7 +2290,14 @@ static void execute_command(char *command)
         return;
     }
 
-    if (streq(command, "win")) {
+    if (streq(command, "ssh-server")) {
+        start_ssh_server(0);
+    } else if (starts_with(command, "ssh-server ")) {
+        char *cursor = command + 11;
+        char *port = next_argument(&cursor);
+        if (!port || next_argument(&cursor)) print("Uso: ssh-server [PORTA 1-65535]\n");
+        else start_ssh_server(port);
+    } else if (streq(command, "win")) {
         win_desktop();
     } else if (streq(command, "vi") || starts_with(command, "vi ")) {
         if (!disk_ready) print("Disco indisponivel.\n");
@@ -2250,7 +2396,8 @@ static void execute_command(char *command)
     } else if (streq(command, "python-stop")) {
         if (background_python_state == 1) {
             background_python_stop = 1;
-            net_request_interrupt();
+            if (background_django_from_ssh) net_background_http_interrupt();
+            else net_request_interrupt();
             print("Solicitado o encerramento do servidor Python.\n");
         } else {
             print("Nenhum script Python em segundo plano ativo.\n");
@@ -2731,7 +2878,7 @@ static char read_key(void)
     static uint8_t left_shift, right_shift, left_control, right_control, left_alt, altgr, caps_lock, extended;
     static uint8_t serial_pending[4], serial_pending_offset, serial_pending_length;
     for (;;) {
-        if (gui_fb && (inb(0x64) & 0x21) == 0x21) return 0;
+        if (gui_desktop_active && (inb(0x64) & 0x21) == 0x21) return 0;
         if (network_stack_ready && !maios_background_server_active()) net_poll();
         /* run-grub connects COM1 to the host terminal; pass its typed bytes
            through directly so Linux programs can read from the visible console. */
@@ -2780,17 +2927,17 @@ static char read_key(void)
             extended = 0;
             uint8_t released = (scan & 0x80) != 0;
             uint8_t code = scan & 0x7F;
-            if (!is_extended && code == 0x2A) { left_shift = !released; if(gui_fb)return 0; continue; }
-            if (!is_extended && code == 0x36) { right_shift = !released; if(gui_fb)return 0; continue; }
-            if (!is_extended && code == 0x1D) { left_control = !released; if(gui_fb)return 0; continue; }
-            if (is_extended && code == 0x1D) { right_control = !released; if(gui_fb)return 0; continue; }
-            if (!is_extended && code == 0x38) { left_alt = !released; if(gui_fb)return 0; continue; }
-            if (is_extended && code == 0x38) { altgr = !released; if(gui_fb)return 0; continue; }
-            if (!is_extended && code == 0x3A && !released) { caps_lock = !caps_lock; if(gui_fb)return 0; continue; }
-            if (released) { if(gui_fb)return 0; continue; }
-            if (!is_extended && code == 0x3c && gui_fb) return (char)0x8b; /* F2 */
-            if (!is_extended && code == 0x3d && gui_fb) return (char)0x8c; /* F3 */
-            if (!is_extended && code == 0x3e && gui_fb) return (char)0x8d; /* F4 */
+            if (!is_extended && code == 0x2A) { left_shift = !released; if(gui_desktop_active)return 0; continue; }
+            if (!is_extended && code == 0x36) { right_shift = !released; if(gui_desktop_active)return 0; continue; }
+            if (!is_extended && code == 0x1D) { left_control = !released; if(gui_desktop_active)return 0; continue; }
+            if (is_extended && code == 0x1D) { right_control = !released; if(gui_desktop_active)return 0; continue; }
+            if (!is_extended && code == 0x38) { left_alt = !released; if(gui_desktop_active)return 0; continue; }
+            if (is_extended && code == 0x38) { altgr = !released; if(gui_desktop_active)return 0; continue; }
+            if (!is_extended && code == 0x3A && !released) { caps_lock = !caps_lock; if(gui_desktop_active)return 0; continue; }
+            if (released) { if(gui_desktop_active)return 0; continue; }
+            if (!is_extended && code == 0x3c && gui_desktop_active) return (char)0x8b; /* F2 */
+            if (!is_extended && code == 0x3d && gui_desktop_active) return (char)0x8c; /* F3 */
+            if (!is_extended && code == 0x3e && gui_desktop_active) return (char)0x8d; /* F4 */
             if (is_extended) {
                 if (code == 0x48) return (char)0x80;
                 if (code == 0x50) return (char)0x81;
@@ -3009,6 +3156,7 @@ void kernel_main(uint32_t boot_magic_value, uint32_t boot_info_address)
     }
     scheduler_init();
     print("Escalonador de tarefas ativo (timer 100 Hz).\n");
+    if (gui_fb) win_desktop();
     prompt();
 
     for (;;) {

@@ -199,6 +199,13 @@ de `site/`, use `django-admin runserver &`. Ele serve a aplicação WSGI na port
 encerrá-lo. Sem `&`, o servidor ocupa o terminal até receber Ctrl+C. Enquanto
 estiver em segundo plano, o CPython e os comandos de rede ficam indisponíveis
 para outras tarefas.
+
+O shell interativo por SSH também aceita `django-admin runserver &`. No
+console do maiOs, inicie o SSH com `ssh-server`. Na sessão SSH, entre na pasta
+do projeto e execute o comando. O prompt volta enquanto o Django inicia na
+porta 8070. O servidor continua ativo após a desconexão do SSH. Use
+`python-stop` no shell SSH ou no console do maiOs para encerrá-lo.
+
 Após `django-admin runserver &`, execute `django-perf` para consultar as etapas
 de inicialização e o tempo total, inclusive enquanto ela estiver em andamento.
 Se a inicialização falhar em segundo plano, o comando também mostra o trecho
@@ -331,11 +338,12 @@ Depois execute:
 make run-grub
 ```
 
-No terminal do maiOS, execute `win` para abrir o desktop gráfico. Ele oferece
-um menu iniciar, cursor controlado pelo mouse, janelas de terminal, arquivos e
-informações do sistema. O terminal da janela aceita os comandos do maiOS. O
-desktop requer o framebuffer oferecido pelo GRUB; `run-pvh` continua iniciando
-no console de texto.
+O maiOS abre o desktop gráfico automaticamente após inicializar, quando o GRUB
+fornece um framebuffer compatível. Ele oferece um menu iniciar, cursor
+controlado pelo mouse e janelas de terminal, arquivos e informações do sistema.
+O terminal da janela aceita os comandos do maiOS. Pressione Esc no desktop, com
+as janelas fechadas, para voltar ao console. Digite `win` para reabrir o desktop.
+O alvo `run-pvh` inicia no console de texto.
 No terminal gráfico, pressione Tab para completar comandos e caminhos; quando
 houver várias opções, elas são listadas no terminal.
 

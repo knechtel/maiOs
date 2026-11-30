@@ -1,6 +1,8 @@
 #include <stdint.h>
 #include "scheduler.h"
 #include "linux_compat.h"
+#include "memory.h"
+
 
 #define MAX_TASKS 8
 #define STACK_SIZE 1048576
@@ -8,6 +10,7 @@
 #define TASK_READY 1
 #define TASK_RUNNING 2
 #define TASK_BLOCKED 3
+#define TASK_EXITED 4
 #define TASK_MAIN 0
 
 typedef struct {
@@ -16,7 +19,7 @@ typedef struct {
     void *argument;
     uint8_t state;
     uint8_t linux_user;
-    uint64_t wait_key, fs_base, gs_base, kernel_gs_base, kernel_stack_top;
+    uint64_t wait_key, fs_base, gs_base, kernel_gs_base, kernel_stack_top, address_space;
     uint8_t fpu_state[512] __attribute__((aligned(16)));
     uint64_t storage[STACK_SIZE / sizeof(uint64_t)];
 } task_t;
@@ -117,6 +120,7 @@ void scheduler_init(void)
     outb(0x40, 11932 >> 8);
     tasks[TASK_MAIN].state = TASK_RUNNING;
     tasks[TASK_MAIN].kernel_stack_top = (uint64_t)(uintptr_t)kernel_stack_top;
+    tasks[TASK_MAIN].address_space = memory_current_address_space();
     tasks[TASK_MAIN].fs_base = read_msr(MSR_FS_BASE);
     tasks[TASK_MAIN].gs_base = read_msr(MSR_GS_BASE);
     tasks[TASK_MAIN].kernel_gs_base = read_msr(MSR_KERNEL_GS_BASE);
@@ -148,6 +152,7 @@ int task_create(task_entry_t entry, void *argument)
             task->wait_key = 0;
             task->fs_base = task->gs_base = task->kernel_gs_base = 0;
             task->kernel_stack_top = (uint64_t)(uintptr_t)kernel_stack_top;
+            task->address_space = memory_kernel_address_space();
             for (unsigned int n = 0; n < sizeof(initial_fpu_state); ++n)
                 task->fpu_state[n] = initial_fpu_state[n];
             task->state = TASK_READY;
@@ -162,9 +167,10 @@ int task_create(task_entry_t entry, void *argument)
 int task_create_linux_user(const uint64_t registers[15], uint64_t rip,
                            uint64_t rsp, uint64_t rflags,
                            uint64_t fs_base, uint64_t gs_base,
-                           uint64_t kernel_gs_base, uint64_t linux_kernel_stack)
+                           uint64_t kernel_gs_base, uint64_t linux_kernel_stack,
+                           uint64_t address_space)
 {
-    if (!registers || !linux_kernel_stack) return -1;
+    if (!registers || !linux_kernel_stack || !address_space) return -1;
     uint64_t flags;
     __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
     int id = -1;
@@ -182,6 +188,7 @@ int task_create_linux_user(const uint64_t registers[15], uint64_t rip,
         task->gs_base = gs_base;
         task->kernel_gs_base = kernel_gs_base;
         task->kernel_stack_top = linux_kernel_stack;
+        task->address_space = address_space;
         __asm__ volatile("fxsave %0" : "=m"(tasks[current_task].fpu_state));
         for (unsigned int n = 0; n < sizeof(initial_fpu_state); ++n)
             task->fpu_state[n] = tasks[current_task].fpu_state[n];
@@ -197,6 +204,10 @@ unsigned int task_current_id(void) { return current_task; }
 void task_set_current_kernel_stack(uint64_t top)
 {
     if (top) tasks[current_task].kernel_stack_top = top;
+}
+void task_set_current_address_space(uint64_t address_space)
+{
+    if (address_space) tasks[current_task].address_space = address_space;
 }
 void task_set_current_cpu_context(uint64_t fs_base, uint64_t gs_base,
                                  uint64_t kernel_gs_base)
@@ -219,6 +230,23 @@ void task_block_on(uint64_t key)
     task_yield();
 }
 
+int task_block_on_if_unchanged(uint64_t key, volatile uint64_t *generation,
+                               uint64_t observed_generation)
+{
+    if (!key || !generation) return 0;
+    uint64_t flags;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
+    if (*generation != observed_generation) {
+        if (flags & 0x200) __asm__ volatile("sti" : : : "memory");
+        return 0;
+    }
+    tasks[current_task].wait_key = key;
+    tasks[current_task].state = TASK_BLOCKED;
+    if (flags & 0x200) __asm__ volatile("sti" : : : "memory");
+    task_yield();
+    return 1;
+}
+
 unsigned int task_wake_key(uint64_t key, unsigned int maximum)
 {
     unsigned int woke = 0;
@@ -239,6 +267,23 @@ void task_exit_current(void)
     tasks[current_task].linux_user = 0;
     task_yield();
     for (;;) __asm__ volatile("cli; hlt");
+}
+
+void task_exit_current_waitable(void)
+{
+    tasks[current_task].state = TASK_EXITED;
+    tasks[current_task].wait_key = 0;
+    task_yield();
+    for (;;) __asm__ volatile("cli; hlt");
+}
+
+void task_reap(unsigned int id)
+{
+    if (id == TASK_MAIN || id >= MAX_TASKS || tasks[id].state != TASK_EXITED) return;
+    tasks[id].state = TASK_UNUSED;
+    tasks[id].linux_user = 0;
+    tasks[id].wait_key = 0;
+    tasks[id].address_space = 0;
 }
 
 void task_kill_linux_threads(void)
@@ -309,6 +354,7 @@ uint64_t *scheduler_tick(uint64_t *saved_stack, uint64_t hardware_irq)
         if (tasks[candidate].state == TASK_READY) {
             current_task = candidate;
             tasks[candidate].state = TASK_RUNNING;
+            memory_switch_address_space(tasks[candidate].address_space);
             __asm__ volatile("fxrstor %0" : : "m"(tasks[candidate].fpu_state));
             linux_scheduler_set_context(tasks[candidate].fs_base,
                 tasks[candidate].gs_base, tasks[candidate].kernel_gs_base,
@@ -318,6 +364,7 @@ uint64_t *scheduler_tick(uint64_t *saved_stack, uint64_t hardware_irq)
     }
     current_task = TASK_MAIN;
     tasks[TASK_MAIN].state = TASK_RUNNING;
+    memory_switch_address_space(tasks[TASK_MAIN].address_space);
     __asm__ volatile("fxrstor %0" : : "m"(tasks[TASK_MAIN].fpu_state));
     linux_scheduler_set_context(tasks[TASK_MAIN].fs_base,
         tasks[TASK_MAIN].gs_base, tasks[TASK_MAIN].kernel_gs_base,

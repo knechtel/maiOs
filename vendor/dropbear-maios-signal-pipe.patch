@@ -1,0 +1,46 @@
+--- dropbear-2026.94/src/common-session.c
++++ dropbear-2026.94/src/common-session.c
+@@ -88,6 +88,9 @@
+ 	ses.last_packet_time_any_sent = 0;
+ 	ses.last_packet_time_keepalive_sent = 0;
+ 	
++#if DEBUG_NOFORK
++	ses.signal_pipe[0] = ses.signal_pipe[1] = -1;
++#else
+ #if DROPBEAR_FUZZ
+ 	if (!fuzz.fuzzing)
+ #endif
+@@ -102,6 +105,7 @@
+ 	ses.maxfd = MAX(ses.maxfd, ses.signal_pipe[1]);
+ 	}
++#endif
+ 	
+ 	ses.writepayload = buf_new(TRANS_MAX_PAYLOAD_LEN);
+ 	ses.transseq = 0;
+@@ -177,10 +181,12 @@
+ 		/* We get woken up when signal handlers write to this pipe.
+ 		   SIGCHLD in svr-chansession is the only one currently. */
++#if !DEBUG_NOFORK
+ #if DROPBEAR_FUZZ
+ 		if (!fuzz.fuzzing) 
+ #endif
+ 		{
+ 		dropbear_fd_set(ses.signal_pipe[0], &readfd);
+ 		}
++#endif
+ 
+ 		/* set up for channels which can be read/written */
+@@ -231,11 +237,13 @@
+ 		 * any thing with the data, since the pipe's purpose is purely to
+ 		 * wake up the select() above. */
+ 		ses.channel_signal_pending = 0;
++#if !DEBUG_NOFORK
+ 		if (FD_ISSET(ses.signal_pipe[0], &readfd)) {
+ 			char x;
+ 			TRACE(("signal pipe set"))
+ 			while (read(ses.signal_pipe[0], &x, 1) > 0) {}
+ 			ses.channel_signal_pending = 1;
+ 		}
++#endif
+ 
+ 		/* check for auth timeout, rekeying required etc */

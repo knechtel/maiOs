@@ -4,8 +4,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <stddef.h>
+#include <stdint.h>
+
 /* Runs an x86_64 Linux ELF image, including a PT_INTERP interpreter if present. */
 int linux_elf_run(const void *image, size_t image_size,
                   const char *const arguments[], size_t argument_count);
+int64_t linux_elf_execve(uint64_t path, uint64_t argv, uint64_t envp,
+                         uint64_t *saved_registers);
 
 #endif

@@ -3,7 +3,32 @@
 
 extern int maios_poll_keyboard_interrupt(void);
 extern void maios_clear_keyboard_interrupt(void);
-static volatile int interrupt_pending;
+/* The SSH-launched HTTP worker owns a separate listener and packet queue. */
+static unsigned int background_http_task;
+static volatile int primary_interrupt, background_http_interrupt;
+
+static int is_background_http_task(void)
+{
+    return background_http_task && task_current_id() == background_http_task;
+}
+
+#define interrupt_pending (*(is_background_http_task() ? &background_http_interrupt : &primary_interrupt))
+
+void net_background_http_begin(void)
+{
+    background_http_interrupt = 0;
+    background_http_task = task_current_id();
+}
+
+void net_background_http_end(void)
+{
+    background_http_task = 0;
+}
+
+void net_background_http_interrupt(void)
+{
+    background_http_interrupt = 1;
+}
 
 int net_interrupt_pending(void) { return interrupt_pending; }
 void net_clear_interrupt(void)
@@ -49,8 +74,11 @@ static uint32_t dns_ip = 0x0A000203u; /* 10.0.2.3 */
 static arp_entry_t arp_cache[ARP_CACHE_SIZE];
 static uint8_t arp_replace;
 static uint16_t ipv4_id;
-static ipv4_queue_entry_t ipv4_queue[IPV4_QUEUE_SIZE];
-static uint8_t queue_head, queue_tail, queue_count;
+typedef struct {
+    ipv4_queue_entry_t entries[IPV4_QUEUE_SIZE];
+    uint8_t head, tail, count;
+} ipv4_queue_t;
+static ipv4_queue_t primary_queue, background_http_queue;
 static uint16_t icmp_sequence;
 static uint16_t dns_id, udp_port_seed;
 typedef struct {
@@ -64,7 +92,6 @@ typedef struct {
     uint8_t pending_fin;
     uint8_t pending[TCP_SERVER_REQUEST_MAX];
 } tcp_state_t;
-static tcp_state_t tcp_state;
 #define TCP_SERVER_BACKLOG 8u
 #define TCP_SERVER_IDLE_TICKS 3000u
 typedef struct {
@@ -78,15 +105,40 @@ typedef struct {
     uint8_t fin_acked, peer_fin;
     uint8_t response[TCP_SERVER_RESPONSE_MAX];
 } tcp_backlog_entry_t;
-static tcp_backlog_entry_t tcp_backlog[TCP_SERVER_BACKLOG];
-static uint16_t tcp_server_port;
-static int tcp_server_active=-1;
-static net_tcp_server_request_ready_fn tcp_server_ready;
+typedef struct {
+    tcp_state_t connection;
+    tcp_backlog_entry_t backlog[TCP_SERVER_BACKLOG];
+    uint16_t port;
+    int active;
+    net_tcp_server_request_ready_fn ready;
+    int stream_mode;
+    int send_error, connect_error, read_error;
+} tcp_context_t;
+
+static tcp_context_t primary_tcp = {.active = -1};
+static tcp_context_t background_http_tcp = {.active = -1};
+int net_background_http_port_available(uint16_t port)
+{
+    return primary_tcp.port != port;
+}
+
 static uint16_t tcp_port_seed=49152;
 static uint32_t tcp_sequence_seed=0x4D41494Fu;
-static int tcp_send_error;
-static int tcp_connect_error;
-static int tcp_read_error;
+
+static tcp_context_t *tcp_context(void)
+{
+    return is_background_http_task() ? &background_http_tcp : &primary_tcp;
+}
+
+#define tcp_state (tcp_context()->connection)
+#define tcp_backlog (tcp_context()->backlog)
+#define tcp_server_port (tcp_context()->port)
+#define tcp_server_active (tcp_context()->active)
+#define tcp_server_ready (tcp_context()->ready)
+#define tcp_server_stream_mode (tcp_context()->stream_mode)
+#define tcp_send_error (tcp_context()->send_error)
+#define tcp_connect_error (tcp_context()->connect_error)
+#define tcp_read_error (tcp_context()->read_error)
 
 int net_tcp_last_send_error(void){return tcp_send_error;}
 int net_tcp_last_connect_error(void){return tcp_connect_error;}
@@ -122,11 +174,14 @@ static uint16_t udp_checksum(uint32_t source,uint32_t destination,const uint8_t 
 
 static int send_ethernet(const uint8_t destination[6],uint16_t type,const uint8_t *data,uint16_t length)
 {
-    static uint8_t frame[ETH_FRAME_MAX];
+    uint8_t frame[ETH_FRAME_MAX];
     if(length>ETH_FRAME_MAX-14)return 0;
     bytes_copy(frame,destination,6);bytes_copy(frame+6,local_mac,6);put_be16(frame+12,type);
     bytes_copy(frame+14,data,length);
-    return e1000_send(frame,(uint16_t)(length+14))==1;
+    scheduler_critical_enter();
+    int sent = e1000_send(frame,(uint16_t)(length+14))==1;
+    scheduler_critical_leave();
+    return sent;
 }
 
 static void arp_learn(uint32_t ip,const uint8_t mac[6])
@@ -198,18 +253,22 @@ static void handle_ipv4(const uint8_t *frame,uint16_t length)
     int dhcp_unicast=ip[9]==17&&total>=ihl+8&&be16(ip+ihl+2)==68;
     if(destination!=local_ip&&destination!=0xFFFFFFFFu&&destination!=(local_ip|~subnet_mask)&&!dhcp_unicast)return;
     uint16_t payload_length=total-ihl;
-    if(payload_length>IPV4_PAYLOAD_MAX||queue_count==IPV4_QUEUE_SIZE)return;
-    ipv4_queue_entry_t *entry=&ipv4_queue[queue_tail];
+    ipv4_queue_t *queue = &primary_queue;
+    if (background_http_tcp.port && ip[9] == 6 && payload_length >= 4 &&
+        be16(ip + ihl + 2) == background_http_tcp.port)
+        queue = &background_http_queue;
+    if(payload_length>IPV4_PAYLOAD_MAX||queue->count==IPV4_QUEUE_SIZE)return;
+    ipv4_queue_entry_t *entry=&queue->entries[queue->tail];
     entry->source=be32(ip+12);entry->destination=destination;entry->protocol=ip[9];entry->length=payload_length;
     bytes_copy(entry->data,ip+ihl,payload_length);
-    queue_tail=(uint8_t)((queue_tail+1)%IPV4_QUEUE_SIZE);queue_count++;
+    queue->tail=(uint8_t)((queue->tail+1)%IPV4_QUEUE_SIZE);queue->count++;
 }
 
 void net_init(const uint8_t mac[6])
 {
     bytes_copy(local_mac,mac,6);
     for(uint8_t i=0;i<ARP_CACHE_SIZE;i++)arp_cache[i].valid=0;
-    queue_head=queue_tail=queue_count=arp_replace=0;ipv4_id=0;icmp_sequence=0;
+    primary_queue.head=primary_queue.tail=primary_queue.count=arp_replace=0;ipv4_id=0;icmp_sequence=0;
     dns_id=0;udp_port_seed=53000;tcp_port_seed=49152;tcp_sequence_seed=0x4D41494Fu;
     tcp_state.connected=0;
     tcp_server_port=0;
@@ -222,6 +281,7 @@ void net_poll(void)
     /* Network waits can call net_poll millions of times per second. Sampling
        the keyboard every 32 polls keeps Ctrl+C responsive without adding a
        port-I/O operation to every network iteration. */
+    scheduler_critical_enter();
     static uint8_t keyboard_poll_divider;
     if (!interrupt_pending && ++keyboard_poll_divider == 32) {
         keyboard_poll_divider = 0;
@@ -230,12 +290,13 @@ void net_poll(void)
     uint8_t frame[ETH_FRAME_MAX];
     for(uint8_t i=0;i<8;i++){
         int length=e1000_receive(frame,sizeof(frame));
-        if(length==0)return;
+        if(length==0)break;
         if(length<0)continue;
         uint16_t type=be16(frame+12);
         if(type==ETH_TYPE_ARP)handle_arp(frame,(uint16_t)length);
         else if(type==ETH_TYPE_IPV4)handle_ipv4(frame,(uint16_t)length);
     }
+    scheduler_critical_leave();
 }
 
 static int ipv4_send_from(uint32_t source,uint32_t destination,uint8_t protocol,const uint8_t *payload,uint16_t length)
@@ -275,13 +336,22 @@ int net_udp_send(uint32_t source,uint32_t destination,uint16_t source_port,uint1
 
 int net_ipv4_receive(ipv4_packet_t *packet,uint8_t *payload,uint16_t capacity)
 {
-    if(!packet||!payload||!queue_count)return 0;
-    ipv4_queue_entry_t *entry=&ipv4_queue[queue_head];
-    if(entry->length>capacity)return -1;
-    packet->source=entry->source;packet->destination=entry->destination;packet->protocol=entry->protocol;packet->length=entry->length;
-    bytes_copy(payload,entry->data,entry->length);
-    queue_head=(uint8_t)((queue_head+1)%IPV4_QUEUE_SIZE);queue_count--;
-    return 1;
+    if (!packet || !payload) return 0;
+    ipv4_queue_t *queue = is_background_http_task() ? &background_http_queue : &primary_queue;
+    scheduler_critical_enter();
+    int result = 0;
+    if (queue->count) {
+        ipv4_queue_entry_t *entry = &queue->entries[queue->head];
+        result = -1;
+        if (entry->length <= capacity) {
+            packet->source=entry->source;packet->destination=entry->destination;packet->protocol=entry->protocol;packet->length=entry->length;
+            bytes_copy(payload,entry->data,entry->length);
+            queue->head=(uint8_t)((queue->head+1)%IPV4_QUEUE_SIZE);queue->count--;
+            result = 1;
+        }
+    }
+    scheduler_critical_leave();
+    return result;
 }
 
 int net_udp_receive(udp_packet_t *packet,uint8_t *payload,uint16_t capacity)
@@ -539,21 +609,38 @@ static int tcp_store_received(uint8_t flags,uint32_t sequence,const uint8_t *pay
 
 void net_tcp_server_begin(uint16_t port,net_tcp_server_request_ready_fn ready)
 {
+    if (is_background_http_task()) {
+        background_http_queue.head = background_http_queue.tail = background_http_queue.count = 0;
+        tcp_state.connected = 0;
+    }
     tcp_server_port=port;
     tcp_server_ready=ready;
+    tcp_server_stream_mode=0;
     tcp_server_active=-1;
     for(unsigned int i=0;i<TCP_SERVER_BACKLOG;i++)tcp_backlog[i].phase=0;
 }
+
+void net_tcp_stream_server_begin(uint16_t port)
+{
+    tcp_server_port=port;
+    tcp_server_ready=0;
+    tcp_server_stream_mode=1;
+    tcp_server_active=-1;
+    for(unsigned int i=0;i<TCP_SERVER_BACKLOG;i++)tcp_backlog[i].phase=0;
+}
+
+int net_tcp_server_busy(void) { return tcp_server_port != 0; }
 
 void net_tcp_server_end(void)
 {
     tcp_server_port=0;
     tcp_server_ready=0;
+    tcp_server_stream_mode=0;
     tcp_server_active=-1;
     for(unsigned int i=0;i<TCP_SERVER_BACKLOG;i++)tcp_backlog[i].phase=0;
 }
 
-/* Service other handshakes and buffer their data while one request is active. */
+/* Service pending handshakes and buffer peers while one request is active. */
 static void tcp_server_dispatch(const ipv4_packet_t *ip,const uint8_t *data)
 {
     if(!tcp_server_port||ip->protocol!=6||ip->length<TCP_HEADER_SIZE)return;
@@ -698,8 +785,9 @@ int net_tcp_accept(uint16_t port)
             for(unsigned int i=0;i<TCP_SERVER_BACKLOG;i++){
                 tcp_backlog_entry_t *item=&tcp_backlog[i];
                 if(item->phase&&now-item->last_activity>TCP_SERVER_IDLE_TICKS)item->phase=0;
-                /* Select only a complete request, so a slow sender cannot block others. */
-                if(item->phase==2&&(item->tcp.pending_fin||
+                /* Stream services accept after the handshake. HTTP services
+                   wait for a complete request so a slow sender cannot block others. */
+                if(item->phase==2&&(tcp_server_stream_mode||item->tcp.pending_fin||
                    (item->tcp.pending_length&&(!tcp_server_ready||
                     tcp_server_ready(item->tcp.pending,item->tcp.pending_length))))){
                     tcp_state=item->tcp;item->phase=5;tcp_server_active=(int)i;
@@ -828,6 +916,20 @@ int net_tcp_send(const uint8_t *data,uint16_t length)
     tcp_send_error=NET_TCP_SEND_ERROR_NONE;
     if(!tcp_state.connected||!data||!length||length>TCP_MSS)return 0;
     if(tcp_server_port&&tcp_server_active>=0){
+        if(tcp_server_stream_mode){
+            if(!tcp_send_segment(0x18,data,length)){
+                tcp_send_error=NET_TCP_SEND_ERROR_FRAME;
+                return 0;
+            }
+            uint32_t expected=tcp_state.send_sequence+length;
+            tcp_state.send_sequence=expected;
+            if(tcp_wait_ack(expected)!=1){
+                if(tcp_send_error==NET_TCP_SEND_ERROR_NONE)
+                    tcp_send_error=NET_TCP_SEND_ERROR_ACK_TIMEOUT;
+                return 0;
+            }
+            return 1;
+        }
         tcp_backlog_entry_t *slot=&tcp_backlog[tcp_server_active];
         if(slot->tx_length+length>TCP_SERVER_RESPONSE_MAX)return 0;
         bytes_copy(slot->response+slot->tx_length,data,length);
@@ -841,14 +943,15 @@ int net_tcp_send(const uint8_t *data,uint16_t length)
     return 1;
 }
 
-int net_tcp_receive(uint8_t *data,uint16_t capacity,uint16_t *length)
+static int tcp_receive(uint8_t *data,uint16_t capacity,uint16_t *length,
+                       uint32_t poll_limit)
 {
     tcp_read_error=NET_TCP_READ_ERROR_NONE;
     if(!tcp_state.connected||!data||!capacity||!length){tcp_read_error=NET_TCP_READ_ERROR_RESET;return -1;}
     int pending=tcp_take_pending(data,capacity,length);
     if(pending){if(pending==2)tcp_read_error=NET_TCP_READ_ERROR_FIN;return pending==1?1:0;}
     uint8_t flags,payload[TCP_MSS];uint16_t received;uint32_t sequence,acknowledgment;
-    for(uint32_t wait=0;wait<10000000;wait++){
+    for(uint32_t wait=0;wait<poll_limit;wait++){
         net_poll();
         if(interrupt_pending){tcp_read_error=NET_TCP_READ_ERROR_TIMEOUT;return -2;}
         int next;
@@ -867,11 +970,33 @@ int net_tcp_receive(uint8_t *data,uint16_t capacity,uint16_t *length)
     return 0;
 }
 
+int net_tcp_receive(uint8_t *data,uint16_t capacity,uint16_t *length)
+{
+    return tcp_receive(data,capacity,length,10000000);
+}
+
+int net_tcp_receive_nowait(uint8_t *data,uint16_t capacity,uint16_t *length)
+{
+    int result=tcp_receive(data,capacity,length,1);
+    return result==0 && tcp_read_error==NET_TCP_READ_ERROR_FIN ? 2 : result;
+}
+
 int net_tcp_close(void)
 {
     if(!tcp_state.connected)return 0;
     if(tcp_server_port&&tcp_server_active>=0){
         tcp_backlog_entry_t *slot=&tcp_backlog[tcp_server_active];
+        if(tcp_server_stream_mode){
+            int sent=tcp_send_segment(0x11,0,0);
+            if(sent){
+                tcp_state.send_sequence++;
+                sent=tcp_wait_ack(tcp_state.send_sequence)==1;
+            }
+            slot->phase=0;
+            tcp_server_active=-1;
+            tcp_state.connected=0;
+            return sent;
+        }
         slot->tcp=tcp_state;slot->tx_base=tcp_state.send_sequence;
         slot->tx_sent=slot->tx_acked=0;slot->phase=3;slot->retries=0;
         slot->last_activity=slot->sent_at=scheduler_ticks();
@@ -881,4 +1006,10 @@ int net_tcp_close(void)
     if(!tcp_send_segment(0x11,0,0)){tcp_state.connected=0;return 0;}
     tcp_state.send_sequence++;int result=tcp_wait_ack(tcp_state.send_sequence);
     tcp_state.connected=0;return result==1;
+}
+
+void net_tcp_peer(uint32_t *address,uint16_t *port)
+{
+    if(address)*address=tcp_state.address;
+    if(port)*port=tcp_state.remote_port;
 }

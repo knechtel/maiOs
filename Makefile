@@ -4,6 +4,9 @@ LD = ld
 AR = ar
 CFLAGS = -m64 -march=x86-64 -mno-red-zone -std=c11 -ffreestanding -fno-pie -fno-stack-protector \
          -fno-asynchronous-unwind-tables -Wall -Wextra -O2
+# Keep compiler temporaries on the project filesystem instead of the often
+# quota-limited system /tmp (GCC and the assembler honor TMPDIR).
+export TMPDIR := $(CURDIR)/build/tmp
 BEARSSL_CFLAGS = -m64 -march=x86-64 -mno-red-zone -std=c99 -ffreestanding -fno-pie \
                  -fno-stack-protector -fno-builtin -Os -Ithird_party/bearssl/port \
                  -Ithird_party/bearssl/inc \
@@ -35,6 +38,14 @@ PYTHON_STDLIB_ZIP = build/python311.zip
 PYTHON311 ?= python3.11
 PYTHON_WHEELS := $(wildcard third_party/django_wheels/*.whl)
 KERNEL_IMAGE ?= kernel-cpython.elf
+DROPBEAR_VERSION = 2026.94
+DROPBEAR_ARCHIVE = vendor/dropbear-$(DROPBEAR_VERSION).tar.bz2
+DROPBEAR_SOURCE = $(CURDIR)/build/dropbear-$(DROPBEAR_VERSION)
+DROPBEAR_BUILD = $(CURDIR)/build/dropbear-build
+DROPBEAR_BINARY = $(DROPBEAR_BUILD)/ssh-server
+DROPBEAR_OBJECT = $(DROPBEAR_BUILD)/ssh_server.o
+SSH_SHELL_BINARY = $(CURDIR)/build/maios-ssh-shell
+SSH_SHELL_OBJECT = $(CURDIR)/build/maios_ssh_shell.o
 MAIOS_DISK ?= ext4-2g.recuperada.img
 GRUB_ISO = maios-grub.iso
 GRUB_ISO_ROOT = build/grub/iso
@@ -49,15 +60,19 @@ QEMU_DISPLAY_FLAGS ?= -display gtk,zoom-to-fit=off
 
 all: $(KERNEL_IMAGE)
 
-$(ARCH_STAMP):
+$(TMPDIR)/.ready:
 	@mkdir -p $(dir $@)
 	@touch $@
 
-$(KERNEL_IMAGE) kernel.elf: boot.o scheduler.o linux_compat.o linux_elf.o linux_fs.o memory.o archpkg.o archrepo.o zstd.o $(CPYTHON_KERNEL_OBJECT) pacman.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a $(CPYTHON_ARCHIVE) $(CPYTHON_RUNTIME) $(CPYTHON_ADAPTER) linker.ld
-	$(LD) $(LDFLAGS) -o $@ boot.o scheduler.o linux_compat.o linux_elf.o linux_fs.o memory.o archpkg.o archrepo.o zstd.o $(CPYTHON_KERNEL_OBJECT) pacman.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a $(CPYTHON_ADAPTER) $(CPYTHON_ARCHIVE) $(CPYTHON_RUNTIME) $(CPYTHON_LIBGCC)
+$(ARCH_STAMP): $(TMPDIR)/.ready
+	@mkdir -p $(dir $@) $(TMPDIR)
+	@touch $@
 
-kernel-pvh.elf: boot.o scheduler.o linux_compat.o linux_elf.o linux_fs.o memory.o archpkg.o archrepo.o zstd.o $(CPYTHON_KERNEL_OBJECT) pacman.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a $(CPYTHON_ARCHIVE) $(CPYTHON_RUNTIME) $(CPYTHON_ADAPTER) linker-pvh.ld
-	$(LD) -m elf_x86_64 -T linker-pvh.ld -o $@ boot.o scheduler.o linux_compat.o linux_elf.o linux_fs.o memory.o archpkg.o archrepo.o zstd.o $(CPYTHON_KERNEL_OBJECT) pacman.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a $(CPYTHON_ADAPTER) $(CPYTHON_ARCHIVE) $(CPYTHON_RUNTIME) $(CPYTHON_LIBGCC)
+$(KERNEL_IMAGE) kernel.elf: boot.o scheduler.o linux_compat.o linux_socket.o linux_pty.o linux_elf.o linux_fs.o memory.o archpkg.o archrepo.o zstd.o $(CPYTHON_KERNEL_OBJECT) $(DROPBEAR_OBJECT) $(SSH_SHELL_OBJECT) pacman.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a $(CPYTHON_ARCHIVE) $(CPYTHON_RUNTIME) $(CPYTHON_ADAPTER) linker.ld
+	$(LD) $(LDFLAGS) -o $@ boot.o scheduler.o linux_compat.o linux_socket.o linux_pty.o linux_elf.o linux_fs.o memory.o archpkg.o archrepo.o zstd.o $(CPYTHON_KERNEL_OBJECT) $(DROPBEAR_OBJECT) $(SSH_SHELL_OBJECT) pacman.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a $(CPYTHON_ADAPTER) $(CPYTHON_ARCHIVE) $(CPYTHON_RUNTIME) $(CPYTHON_LIBGCC)
+
+kernel-pvh.elf: boot.o scheduler.o linux_compat.o linux_socket.o linux_pty.o linux_elf.o linux_fs.o memory.o archpkg.o archrepo.o zstd.o $(CPYTHON_KERNEL_OBJECT) $(DROPBEAR_OBJECT) $(SSH_SHELL_OBJECT) pacman.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a $(CPYTHON_ARCHIVE) $(CPYTHON_RUNTIME) $(CPYTHON_ADAPTER) linker-pvh.ld
+	$(LD) -m elf_x86_64 -T linker-pvh.ld -o $@ boot.o scheduler.o linux_compat.o linux_socket.o linux_pty.o linux_elf.o linux_fs.o memory.o archpkg.o archrepo.o zstd.o $(CPYTHON_KERNEL_OBJECT) $(DROPBEAR_OBJECT) $(SSH_SHELL_OBJECT) pacman.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a $(CPYTHON_ADAPTER) $(CPYTHON_ARCHIVE) $(CPYTHON_RUNTIME) $(CPYTHON_LIBGCC)
 
 virtio_blk.o: virtio_blk.c virtio_blk.h $(ARCH_STAMP)
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -74,19 +89,56 @@ zstd.o: third_party/zstd/zstddeclib.c third_party/zstd/zstd.h third_party/zstd/z
 boot.o: boot.s $(ARCH_STAMP)
 	$(AS) $(ASFLAGS) -c $< -o $@
 
-scheduler.o: scheduler.c scheduler.h linux_compat.h $(ARCH_STAMP)
+scheduler.o: scheduler.c scheduler.h linux_compat.h memory.h $(ARCH_STAMP)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 pacman.o: pacman.c pacman.h archpkg.h ext4.h $(ARCH_STAMP)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-linux_compat.o: linux_compat.c linux_compat.h linux_fs.h $(ARCH_STAMP)
+linux_compat.o: linux_compat.c linux_compat.h linux_fs.h linux_socket.h linux_pty.h $(ARCH_STAMP)
 	$(CC) $(CFLAGS) -c $< -o $@
+
+linux_socket.o: linux_socket.c linux_socket.h memory.h net.h scheduler.h $(ARCH_STAMP)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+linux_pty.o: linux_pty.c linux_pty.h memory.h scheduler.h $(ARCH_STAMP)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(DROPBEAR_SOURCE)/.ready: $(DROPBEAR_ARCHIVE)
+	@mkdir -p build
+	tar -xjf $(DROPBEAR_ARCHIVE) -C build
+	@touch $@
+
+$(DROPBEAR_SOURCE)/.maios-patched: $(DROPBEAR_SOURCE)/.ready vendor/patch_dropbear_maios.py
+	python3 vendor/patch_dropbear_maios.py $(DROPBEAR_SOURCE)/src
+	@touch $@
+
+$(DROPBEAR_BUILD)/.configured: $(DROPBEAR_SOURCE)/.maios-patched vendor/dropbear-maios-options.h
+	@mkdir -p $(DROPBEAR_BUILD)
+	cp vendor/dropbear-maios-options.h $(DROPBEAR_BUILD)/localoptions.h
+	cd $(DROPBEAR_BUILD) && ac_cv_func_crypt=no ac_cv_lib_crypt_crypt=no $(DROPBEAR_SOURCE)/configure --enable-static --disable-zlib --disable-syslog --disable-lastlog --disable-utmp --disable-utmpx --disable-wtmp --disable-wtmpx --disable-shadow --disable-pam
+	@touch $@
+
+$(DROPBEAR_BUILD)/dropbear: $(DROPBEAR_BUILD)/.configured Makefile
+	$(MAKE) -C $(DROPBEAR_BUILD) PROGRAMS=dropbear LDFLAGS=-static-pie
+
+$(DROPBEAR_BINARY): $(DROPBEAR_BUILD)/dropbear
+	cp $< $@
+
+$(DROPBEAR_OBJECT): $(DROPBEAR_BINARY)
+	cd $(DROPBEAR_BUILD) && objcopy -I binary -O elf64-x86-64 -B i386:x86-64 ssh-server ssh_server.o
+
+$(SSH_SHELL_BINARY): maios_ssh_shell.c linux_compat.h
+	@mkdir -p $(dir $@)
+	$(CC) -m64 -march=x86-64 -mcmodel=large -mno-red-zone -Os -ffreestanding -fno-pie -fno-stack-protector -nostdlib -static -no-pie -Wl,-Ttext-segment=0x4000400000 -Wl,-e,_start -Wl,--build-id=none -o $@ $<
+
+$(SSH_SHELL_OBJECT): $(SSH_SHELL_BINARY)
+	cd build && objcopy -I binary -O elf64-x86-64 -B i386:x86-64 maios-ssh-shell maios_ssh_shell.o
 
 linux_elf.o: linux_elf.c linux_elf.h linux_compat.h memory.h ext4.h $(ARCH_STAMP)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-linux_fs.o: linux_fs.c linux_fs.h ext4.h memory.h $(ARCH_STAMP)
+linux_fs.o: linux_fs.c linux_fs.h linux_pty.h ext4.h memory.h $(ARCH_STAMP)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 memory.o: memory.c memory.h $(ARCH_STAMP)
@@ -140,7 +192,7 @@ ext4.o: ext4.c ext4.h scheduler.h $(ARCH_STAMP)
 e1000.o: e1000.c e1000.h $(ARCH_STAMP)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-net.o: net.c net.h e1000.h $(ARCH_STAMP)
+net.o: net.c net.h e1000.h scheduler.h $(ARCH_STAMP)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 https.o: https.c net.h third_party/bearssl/inc/bearssl.h $(ARCH_STAMP)
@@ -172,7 +224,7 @@ install-python-stdlib: ext4-2g.img $(PYTHON_STDLIB_ZIP)
 run: run-grub
 
 run-pvh: kernel-pvh.elf $(MAIOS_DISK)
-	qemu-system-x86_64 $(QEMU_ACCEL_FLAGS) $(QEMU_DISPLAY_FLAGS) -m 4096M -cpu max -k pt-br -kernel kernel-pvh.elf -drive if=none,id=maiosdisk,file=$(MAIOS_DISK),format=raw -device virtio-blk-pci,drive=maiosdisk,disable-modern=on -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8070-:8070 -serial stdio -no-reboot
+	qemu-system-x86_64 $(QEMU_ACCEL_FLAGS) $(QEMU_DISPLAY_FLAGS) -m 4096M -cpu max -k pt-br -kernel kernel-pvh.elf -drive if=none,id=maiosdisk,file=$(MAIOS_DISK),format=raw -device virtio-blk-pci,drive=maiosdisk,disable-modern=on -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8070-:8070,hostfwd=tcp:127.0.0.1:2222-:22 -serial stdio -no-reboot
 
 grub-iso: $(KERNEL_IMAGE) grub/grub.cfg
 	command -v grub-mkrescue >/dev/null || { echo "Falta grub-mkrescue. No Arch: sudo pacman -S grub xorriso mtools; no Debian/Ubuntu: sudo apt install grub-pc-bin grub-common xorriso mtools."; exit 1; }
@@ -186,10 +238,10 @@ grub-iso: $(KERNEL_IMAGE) grub/grub.cfg
 	grub-mkrescue -o $(GRUB_ISO) $(GRUB_ISO_ROOT)
 
 run-grub: grub-iso $(MAIOS_DISK)
-	qemu-system-x86_64 $(QEMU_ACCEL_FLAGS) $(QEMU_DISPLAY_FLAGS) -m 4096M -cpu max -k pt-br -cdrom $(GRUB_ISO) -boot d -drive if=none,id=maiosdisk,file=$(MAIOS_DISK),format=raw -device virtio-blk-pci,drive=maiosdisk,disable-modern=on -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8070-:8070 -serial stdio -no-reboot
+	qemu-system-x86_64 $(QEMU_ACCEL_FLAGS) $(QEMU_DISPLAY_FLAGS) -m 4096M -cpu max -k pt-br -cdrom $(GRUB_ISO) -boot d -drive if=none,id=maiosdisk,file=$(MAIOS_DISK),format=raw -device virtio-blk-pci,drive=maiosdisk,disable-modern=on -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8070-:8070,hostfwd=tcp:127.0.0.1:2222-:22 -serial stdio -no-reboot
 
 clean:
-	rm -f boot.o scheduler.o kernel.o pacman.o archpkg.o archrepo.o zstd.o linux_compat.o linux_elf.o linux_fs.o memory.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a kernel.elf kernel-cpython.elf kernel-pvh.elf $(GRUB_ISO)
+	rm -f boot.o scheduler.o kernel.o pacman.o archpkg.o archrepo.o zstd.o linux_compat.o linux_socket.o linux_pty.o linux_elf.o linux_fs.o memory.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a kernel.elf kernel-cpython.elf kernel-pvh.elf $(GRUB_ISO)
 	rm -rf build/bearssl
 	rm -f $(ARCH_STAMP)
 	rm -rf $(CPYTHON_BUILD)

@@ -1,0 +1,19 @@
+#ifndef MAIOS_LINUX_SOCKET_H
+#define MAIOS_LINUX_SOCKET_H
+
+#include <stdint.h>
+
+void linux_socket_process_reset(void);
+void linux_socket_process_fork(unsigned int parent_task, unsigned int child_task);
+void linux_socket_process_exit(unsigned int task);
+int linux_socket_fd_valid(uint64_t fd);
+int64_t linux_socket_close(uint64_t fd);
+int64_t linux_socket_dup_min(uint64_t fd, uint64_t minimum);
+int64_t linux_socket_dup_to(uint64_t fd, uint64_t target);
+int64_t linux_socket_read(uint64_t fd, uint64_t buffer, uint64_t count);
+int64_t linux_socket_write(uint64_t fd, uint64_t buffer, uint64_t count);
+int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
+                             uint64_t a3, uint64_t a4, uint64_t a5,
+                             uint64_t a6);
+
+#endif

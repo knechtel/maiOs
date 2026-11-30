@@ -1,6 +1,10 @@
 #ifndef MAIOS_LINUX_COMPAT_H
 #define MAIOS_LINUX_COMPAT_H
 
+/* maiOs extensions used by the built-in SSH shell. */
+#define MAIOS_SYS_DJANGO_RUNSERVER 0x10000
+#define MAIOS_SYS_DJANGO_STOP 0x10001
+
 #include <stdint.h>
 
 void linux_compat_init(void);
@@ -9,6 +13,8 @@ int linux_enter_user(uint64_t entry, uint64_t user_stack, uint64_t kernel_stack)
 void linux_set_kernel_stack(uint64_t stack_top);
 void linux_set_program_break(uint64_t address);
 void linux_process_reset(void);
+void linux_process_set_address_space(uint64_t address_space);
+void linux_exec_set_state(uint64_t user_stack);
 void linux_report_user_exception(uint64_t vector, uint64_t error, uint64_t rip, uint64_t address);
 void linux_report_kernel_exception(uint64_t vector, uint64_t error, uint64_t rip, uint64_t address);
 

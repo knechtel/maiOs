@@ -1,0 +1,22 @@
+--- dropbear-2026.94/src/svr-main.c
++++ dropbear-2026.94/src/svr-main.c
+@@ -302,15 +302,16 @@
+ 			}
+ 
+ 			seedrandom();
+ 
++#if DEBUG_NOFORK
++			childpipe[0] = childpipe[1] = -1;
++			fork_ret = 0;
++#else
+ 			if (pipe(childpipe) < 0) {
+ 				TRACE(("error creating child pipe"))
+ 				goto out;
+ 			}
+ 
+-#if DEBUG_NOFORK
+-			fork_ret = 0;
+-#else
+ 			fork_ret = fork();
+ #endif
+ 			if (fork_ret < 0) {

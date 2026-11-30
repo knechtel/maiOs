@@ -20,5 +20,11 @@ int memory_unmap_user(uint64_t address, size_t length);
 int memory_protect_user(uint64_t address, size_t length, int writable);
 int memory_copy_from_user(void *destination, uint64_t source, size_t length);
 int memory_copy_to_user(uint64_t destination, const void *source, size_t length);
+uint64_t memory_current_address_space(void);
+uint64_t memory_kernel_address_space(void);
+int memory_clone_address_space(uint64_t *address_space);
+void memory_switch_address_space(uint64_t address_space);
+void memory_clear_user_space(uint64_t address_space);
+void memory_destroy_address_space(uint64_t address_space);
 
 #endif

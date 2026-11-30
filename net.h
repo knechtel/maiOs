@@ -22,6 +22,10 @@ void net_poll(void);
 int net_interrupt_pending(void);
 void net_clear_interrupt(void);
 void net_request_interrupt(void);
+int net_background_http_port_available(uint16_t port);
+void net_background_http_begin(void);
+void net_background_http_end(void);
+void net_background_http_interrupt(void);
 int net_ping(uint32_t destination);
 int net_dhcp_configure(void);
 int net_dns_resolve(const char *name, uint32_t *address);
@@ -37,11 +41,17 @@ uint32_t net_get_dns(void);
 int net_tcp_connect(uint32_t destination, uint16_t port);
 typedef int (*net_tcp_server_request_ready_fn)(const uint8_t *data, uint16_t length);
 void net_tcp_server_begin(uint16_t port, net_tcp_server_request_ready_fn ready);
+/* Accept each TCP connection as a bidirectional byte stream instead of
+   buffering a complete request and response (the HTTP server mode). */
+void net_tcp_stream_server_begin(uint16_t port);
+int net_tcp_server_busy(void);
 void net_tcp_server_end(void);
 int net_tcp_accept(uint16_t port);
 int net_tcp_send(const uint8_t *data, uint16_t length);
 int net_tcp_receive(uint8_t *data, uint16_t capacity, uint16_t *length);
+int net_tcp_receive_nowait(uint8_t *data, uint16_t capacity, uint16_t *length);
 int net_tcp_close(void);
+void net_tcp_peer(uint32_t *address, uint16_t *port);
 enum {
     NET_TCP_SEND_ERROR_NONE = 0,
     NET_TCP_SEND_ERROR_FRAME,

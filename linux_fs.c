@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include "ext4.h"
 #include "linux_fs.h"
+#include "linux_pty.h"
 #include "memory.h"
 
 #define LINUX_EBADF 9
@@ -213,6 +214,8 @@ int64_t linux_fs_openat(uint64_t dirfd, uint64_t user_path, uint64_t flags, uint
     char path[128];
     int copied = copy_user_string(user_path, path, sizeof(path));
     if (copied) return copied;
+    int64_t pty_fd = linux_pty_open_path(path, flags);
+    if (pty_fd != -38) return pty_fd;
     char canonical[128];
     if (!ext4_resolve_path(path, canonical, sizeof(canonical), (flags & O_CREAT) != 0))
         return -LINUX_ENOENT;

@@ -10,8 +10,6 @@
 #define PHYSICAL_MEMORY_LIMIT 0x10000000ull
 #define FREE_PAGE_CAPACITY 8192u
 
-/* PML4 slots 1..255 are allocated on demand; slot 0 shares the identity PDPT. */
-static uint64_t user_pdpt_pages[256];
 static uint64_t next_free_page;
 static uint64_t free_pages[FREE_PAGE_CAPACITY];
 static uint32_t free_page_count;
@@ -19,6 +17,7 @@ static uint64_t first_free_page;
 extern uint64_t pml4_table[];
 extern uint64_t pdpt_table[];
 extern uint8_t _kernel_end[];
+static uint64_t *active_pml4;
 
 static uint64_t align_page(uint64_t address)
 {
@@ -34,9 +33,9 @@ int memory_init(void)
     pml4_table[0] |= PAGE_USER;
     for (unsigned int i = 1; i < 256; ++i) {
         pml4_table[i] = 0;
-        user_pdpt_pages[i] = 0;
     }
     for (unsigned int i = 256; i < 512; ++i) pdpt_table[i] = 0;
+    active_pml4 = pml4_table;
     uint64_t cr3;
     __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
     __asm__ volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
@@ -73,16 +72,146 @@ uint64_t memory_checkpoint(void)
 void memory_reset_user(uint64_t checkpoint)
 {
     if (!checkpoint || checkpoint > next_free_page) return;
-    for (unsigned int i = 1; i < 256; ++i) {
-        pml4_table[i] = 0;
-        user_pdpt_pages[i] = 0;
-    }
+    for (unsigned int i = 1; i < 256; ++i) active_pml4[i] = 0;
     free_page_count = 0;
-    for (unsigned int i = 256; i < 512; ++i) pdpt_table[i] = 0;
+    uint64_t *active_pdpt = (uint64_t *)(uintptr_t)(active_pml4[0] & PAGE_ADDRESS);
+    for (unsigned int i = 256; i < 512; ++i) active_pdpt[i] = 0;
     next_free_page = checkpoint;
     uint64_t cr3;
     __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
     __asm__ volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
+}
+
+uint64_t memory_current_address_space(void)
+{
+    uint64_t cr3;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+    return cr3 & PAGE_ADDRESS;
+}
+
+uint64_t memory_kernel_address_space(void)
+{
+    return (uint64_t)(uintptr_t)pml4_table;
+}
+
+void memory_switch_address_space(uint64_t address_space)
+{
+    if (!address_space || (address_space & (PAGE_SIZE - 1))) return;
+    active_pml4 = (uint64_t *)(uintptr_t)address_space;
+    __asm__ volatile("mov %0, %%cr3" : : "r"(address_space) : "memory");
+}
+
+static void copy_physical_page(uint64_t destination, uint64_t source)
+{
+    uint64_t *to = (uint64_t *)(uintptr_t)destination;
+    const uint64_t *from = (const uint64_t *)(uintptr_t)source;
+    for (size_t i = 0; i < PAGE_SIZE / sizeof(uint64_t); ++i) to[i] = from[i];
+}
+
+void memory_clear_user_space(uint64_t address_space)
+{
+    if (!address_space) return;
+    uint64_t *root = (uint64_t *)(uintptr_t)address_space;
+    for (unsigned int i = 0; i < 256; ++i) {
+        if (!(root[i] & PAGE_PRESENT)) continue;
+        uint64_t pdpt_page = root[i] & PAGE_ADDRESS;
+        uint64_t *pdpt = (uint64_t *)(uintptr_t)pdpt_page;
+        unsigned int first = i == 0 ? 256u : 0u;
+        for (unsigned int j = first; j < 512; ++j) {
+            if (!(pdpt[j] & PAGE_PRESENT) || (pdpt[j] & 0x80u)) continue;
+            uint64_t pd_page = pdpt[j] & PAGE_ADDRESS;
+            uint64_t *pd = (uint64_t *)(uintptr_t)pd_page;
+            for (unsigned int k = 0; k < 512; ++k) {
+                if (!(pd[k] & PAGE_PRESENT) || (pd[k] & 0x80u)) continue;
+                uint64_t pt_page = pd[k] & PAGE_ADDRESS;
+                uint64_t *pt = (uint64_t *)(uintptr_t)pt_page;
+                for (unsigned int m = 0; m < 512; ++m)
+                    if ((pt[m] & (PAGE_PRESENT | PAGE_USER)) == (PAGE_PRESENT | PAGE_USER))
+                        memory_free_page(pt[m] & PAGE_ADDRESS);
+                memory_free_page(pt_page);
+            }
+            memory_free_page(pd_page);
+            pdpt[j] = 0;
+        }
+        if (i != 0) {
+            memory_free_page(pdpt_page);
+            root[i] = 0;
+        }
+    }
+    if (address_space == memory_current_address_space()) {
+        __asm__ volatile("mov %0, %%cr3" : : "r"(address_space) : "memory");
+    }
+}
+
+void memory_destroy_address_space(uint64_t address_space)
+{
+    if (!address_space || address_space == memory_current_address_space()) return;
+    memory_clear_user_space(address_space);
+    memory_free_page(address_space);
+}
+
+int memory_clone_address_space(uint64_t *address_space)
+{
+    if (!address_space) return 0;
+    *address_space = 0;
+    uint64_t source_root = memory_current_address_space();
+    uint64_t root_page = memory_alloc_page();
+    if (!root_page) return 0;
+    copy_physical_page(root_page, source_root);
+    uint64_t *source = (uint64_t *)(uintptr_t)source_root;
+    uint64_t *target = (uint64_t *)(uintptr_t)root_page;
+    target[0] = 0;
+    for (unsigned int i = 1; i < 256; ++i) target[i] = 0;
+
+    for (unsigned int i = 0; i < 256; ++i) {
+        if (!(source[i] & PAGE_PRESENT)) continue;
+        uint64_t source_pdpt_page = source[i] & PAGE_ADDRESS;
+        uint64_t target_pdpt_page = memory_alloc_page();
+        if (!target_pdpt_page) goto fail;
+        target[i] = target_pdpt_page | (source[i] & ~PAGE_ADDRESS);
+        copy_physical_page(target_pdpt_page, source_pdpt_page);
+        uint64_t *source_pdpt = (uint64_t *)(uintptr_t)source_pdpt_page;
+        uint64_t *target_pdpt = (uint64_t *)(uintptr_t)target_pdpt_page;
+        unsigned int first = i == 0 ? 256u : 0u;
+        for (unsigned int j = first; j < 512; ++j) target_pdpt[j] = 0;
+        for (unsigned int j = first; j < 512; ++j) {
+            if (!(source_pdpt[j] & PAGE_PRESENT) || (source_pdpt[j] & 0x80u)) continue;
+            uint64_t source_pd_page = source_pdpt[j] & PAGE_ADDRESS;
+            uint64_t target_pd_page = memory_alloc_page();
+            if (!target_pd_page) goto fail;
+            target_pdpt[j] = target_pd_page | (source_pdpt[j] & ~PAGE_ADDRESS);
+            copy_physical_page(target_pd_page, source_pd_page);
+            uint64_t *source_pd = (uint64_t *)(uintptr_t)source_pd_page;
+            uint64_t *target_pd = (uint64_t *)(uintptr_t)target_pd_page;
+            for (unsigned int k = 0; k < 512; ++k) target_pd[k] = 0;
+            for (unsigned int k = 0; k < 512; ++k) {
+                if (!(source_pd[k] & PAGE_PRESENT) || (source_pd[k] & 0x80u)) continue;
+                uint64_t source_pt_page = source_pd[k] & PAGE_ADDRESS;
+                uint64_t target_pt_page = memory_alloc_page();
+                if (!target_pt_page) goto fail;
+                target_pd[k] = target_pt_page | (source_pd[k] & ~PAGE_ADDRESS);
+                uint64_t *source_pt = (uint64_t *)(uintptr_t)source_pt_page;
+                uint64_t *target_pt = (uint64_t *)(uintptr_t)target_pt_page;
+                for (unsigned int m = 0; m < 512; ++m) {
+                    uint64_t entry = source_pt[m];
+                    if ((entry & (PAGE_PRESENT | PAGE_USER)) != (PAGE_PRESENT | PAGE_USER)) {
+                        target_pt[m] = entry;
+                        continue;
+                    }
+                    uint64_t data_page = memory_alloc_page();
+                    if (!data_page) goto fail;
+                    copy_physical_page(data_page, entry & PAGE_ADDRESS);
+                    target_pt[m] = data_page | (entry & ~PAGE_ADDRESS);
+                }
+            }
+        }
+    }
+    *address_space = root_page;
+    return 1;
+
+fail:
+    memory_destroy_address_space(root_page);
+    return 0;
 }
 
 static uint64_t *user_pte(uint64_t virtual_address, int create)
@@ -95,20 +224,16 @@ static uint64_t *user_pte(uint64_t virtual_address, int create)
     unsigned int pt_index = (unsigned int)((virtual_address >> 12) & 0x1ffu);
     if (pml4_index >= 256) return 0;
 
-    uint64_t *pdpt;
-    if (!pml4_index) {
-        pdpt = pdpt_table;
-    } else {
-        uint64_t page = user_pdpt_pages[pml4_index];
-        if (!page) {
-            if (!create) return 0;
-            page = memory_alloc_page();
-            if (!page) return 0;
-            user_pdpt_pages[pml4_index] = page;
-            pml4_table[pml4_index] = page | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
-        }
-        pdpt = (uint64_t *)(uintptr_t)page;
+    if (!active_pml4) active_pml4 = pml4_table;
+    uint64_t pml4_entry = active_pml4[pml4_index];
+    if (!(pml4_entry & PAGE_PRESENT)) {
+        if (!create) return 0;
+        uint64_t page = memory_alloc_page();
+        if (!page) return 0;
+        active_pml4[pml4_index] = page | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
+        pml4_entry = active_pml4[pml4_index];
     }
+    uint64_t *pdpt = (uint64_t *)(uintptr_t)(pml4_entry & PAGE_ADDRESS);
 
     uint64_t pdpt_entry = pdpt[pdpt_index];
     if (!(pdpt_entry & PAGE_PRESENT)) {

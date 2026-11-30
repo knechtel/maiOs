@@ -12,6 +12,9 @@ typedef struct {
 int ext4_mount(void);
 int ext4_mount_last_error(void);
 int ext4_list(ext4_entry_t *entries, size_t capacity);
+void ext4_capture_background_directory(void);
+void ext4_use_background_directory(void);
+void ext4_release_background_directory(void);
 int ext4_chdir(const char *path);
 int ext4_pwd(char *buffer, size_t capacity);
 int ext4_resolve_path(const char *path, char *resolved, size_t capacity,

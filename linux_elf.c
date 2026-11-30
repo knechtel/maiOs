@@ -4,6 +4,7 @@
 #include "linux_compat.h"
 #include "linux_elf.h"
 #include "memory.h"
+#include "scheduler.h"
 
 extern void maios_linux_console_process_active(int active);
 
@@ -43,6 +44,7 @@ typedef struct {
 } loaded_image_t;
 
 static uint8_t syscall_stack[64u * 1024u] __attribute__((aligned(16)));
+static uint8_t exec_image[MAX_ELF_IMAGE];
 
 static int range_inside(uint64_t offset, uint64_t length, size_t total)
 {
@@ -70,6 +72,43 @@ static int parse_elf(const void *image, size_t image_size,
     *header_out = header;
     *programs_out = (const elf64_program_header_t *)
                     ((const uint8_t *)image + header->phoff);
+    return 1;
+}
+
+static int exec_is_prebased(const elf64_header_t *header,
+                            const elf64_program_header_t *programs)
+{
+    for (uint16_t i = 0; i < header->phnum; ++i)
+        if (programs[i].type == 1u && programs[i].vaddr < MAIOS_USER_BASE)
+            return 0;
+    return 1;
+}
+
+static int rebase_fixed_executable(const void **image, size_t image_size)
+{
+    const elf64_header_t *source_header;
+    const elf64_program_header_t *source_programs;
+    if (!parse_elf(*image, image_size, &source_header, &source_programs)) return 0;
+    if (source_header->type != ELF_ET_EXEC ||
+        exec_is_prebased(source_header, source_programs)) return 1;
+    if (image_size > sizeof(exec_image)) return 0;
+    const uint8_t *source = *image;
+    for (size_t i = 0; i < image_size; ++i) exec_image[i] = source[i];
+
+    elf64_header_t *header = (elf64_header_t *)exec_image;
+    elf64_program_header_t *programs =
+        (elf64_program_header_t *)(exec_image + header->phoff);
+    if (header->entry > UINT64_MAX - MAIOS_USER_BASE) return 0;
+    header->entry += MAIOS_USER_BASE;
+    for (uint16_t i = 0; i < header->phnum; ++i) {
+        elf64_program_header_t *ph = &programs[i];
+        if (ph->type == ELF_PT_INTERP || !ph->vaddr) continue;
+        if (ph->vaddr > UINT64_MAX - MAIOS_USER_BASE ||
+            ph->paddr > UINT64_MAX - MAIOS_USER_BASE) return 0;
+        ph->vaddr += MAIOS_USER_BASE;
+        ph->paddr += MAIOS_USER_BASE;
+    }
+    *image = exec_image;
     return 1;
 }
 
@@ -179,10 +218,12 @@ int linux_elf_run(const void *image, size_t image_size,
                   const char *const arguments[], size_t argument_count)
 {
     uint64_t checkpoint = memory_checkpoint();
+    uint64_t original_address_space = memory_current_address_space();
     int result = -1;
     linux_process_reset();
     const elf64_header_t *header;
     const elf64_program_header_t *programs;
+    if (!rebase_fixed_executable(&image, image_size)) goto done;
     if (!parse_elf(image, image_size, &header, &programs)) goto done;
 
     char interpreter_path[128];
@@ -200,11 +241,13 @@ int linux_elf_run(const void *image, size_t image_size,
         break;
     }
 
-    uint64_t main_bias = header->type == ELF_ET_EXEC ? MAIOS_USER_BASE :
+    uint64_t main_bias = header->type == ELF_ET_EXEC ?
+                         (exec_is_prebased(header, programs) ? 0 : MAIOS_USER_BASE) :
                          MAIOS_USER_BASE + MAIN_PIE_OFFSET;
     loaded_image_t main_image;
     if (!load_segments(image, image_size, main_bias, &main_image)) goto done;
-    if (!interpreter_path[0] && main_image.has_dynamic) goto done;
+    if (!interpreter_path[0] && main_image.has_dynamic &&
+        header->type != ELF_ET_DYN) goto done;
 
     uint64_t launch_entry = main_image.entry;
     uint64_t interpreter_base = 0;
@@ -297,6 +340,211 @@ int linux_elf_run(const void *image, size_t image_size,
 
 done:
     linux_process_reset();
+    uint64_t final_address_space = memory_current_address_space();
+    if (final_address_space != original_address_space) {
+        memory_switch_address_space(original_address_space);
+        task_set_current_address_space(original_address_space);
+        if (final_address_space != memory_kernel_address_space())
+            memory_destroy_address_space(final_address_space);
+    }
     memory_reset_user(checkpoint);
     return result;
+}
+
+static int user_string_copy(uint64_t source, char *destination, size_t capacity)
+{
+    if (!source || !capacity) return 0;
+    for (size_t i = 0; i < capacity; ++i) {
+        if (!memory_copy_from_user(&destination[i], source + i, 1)) return 0;
+        if (!destination[i]) return (int)i + 1;
+    }
+    return 0;
+}
+
+static int user_vector_copy(uint64_t source, char strings[16][128],
+                            uint64_t pointers[16], size_t *count)
+{
+    *count = 0;
+    if (!source) return 1;
+    for (size_t i = 0; i < 16; ++i) {
+        if (!memory_copy_from_user(&pointers[i], source + i * sizeof(uint64_t),
+                                   sizeof(uint64_t))) return 0;
+        if (!pointers[i]) { *count = i; return 1; }
+        if (!user_string_copy(pointers[i], strings[i], sizeof(strings[i]))) return 0;
+    }
+    return 0;
+}
+
+static int exec_load_file(const char *path, uint32_t *size)
+{
+    if (!ext4_read_start(path, size) || !*size || *size > MAX_ELF_IMAGE) {
+        ext4_read_end();
+        return 0;
+    }
+    uint8_t block[1024];
+    uint32_t offset = 0;
+    for (uint32_t index = 0; offset < *size; ++index) {
+        if (!ext4_read_block(index, block)) { ext4_read_end(); return 0; }
+        uint32_t count = *size - offset;
+        if (count > sizeof(block)) count = sizeof(block);
+        for (uint32_t i = 0; i < count; ++i) exec_image[offset + i] = block[i];
+        offset += count;
+    }
+    ext4_read_end();
+    return 1;
+}
+
+int64_t linux_elf_execve(uint64_t user_path, uint64_t user_argv,
+                         uint64_t user_envp, uint64_t *saved_registers)
+{
+    if (!saved_registers) return -14;
+    char path[128], arguments[16][128], environment[16][128];
+    uint64_t argument_ptrs[16], environment_ptrs[16];
+    size_t argument_count, environment_count;
+    if (!user_string_copy(user_path, path, sizeof(path))) return -36;
+    if (!user_vector_copy(user_argv, arguments, argument_ptrs, &argument_count) ||
+        !user_vector_copy(user_envp, environment, environment_ptrs, &environment_count))
+        return -7;
+
+    scheduler_critical_enter();
+    uint32_t image_size = 0;
+    if (!exec_load_file(path, &image_size)) {
+        scheduler_critical_leave();
+        return -2;
+    }
+    const elf64_header_t *header;
+    const elf64_program_header_t *programs;
+    if (!parse_elf(exec_image, image_size, &header, &programs)) {
+        scheduler_critical_leave();
+        return -8;
+    }
+    char interpreter_path[128] = {0};
+    for (uint16_t i = 0; i < header->phnum; ++i) {
+        if (programs[i].type != ELF_PT_INTERP) continue;
+        if (!programs[i].filesz || programs[i].filesz > sizeof(interpreter_path) ||
+            !range_inside(programs[i].offset, programs[i].filesz, image_size)) {
+            scheduler_critical_leave(); return -8;
+        }
+        const char *name = (const char *)exec_image + programs[i].offset;
+        size_t n = 0;
+        while (n < programs[i].filesz && name[n]) { interpreter_path[n] = name[n]; ++n; }
+        if (n == programs[i].filesz || !n) { scheduler_critical_leave(); return -8; }
+        interpreter_path[n] = 0;
+        break;
+    }
+
+    uint64_t original_space = memory_current_address_space(), staged_space = 0;
+    if (!memory_clone_address_space(&staged_space)) {
+        scheduler_critical_leave(); return -12;
+    }
+    memory_switch_address_space(staged_space);
+    memory_clear_user_space(staged_space);
+    uint64_t bias = header->type == ELF_ET_EXEC ?
+                    (exec_is_prebased(header, programs) ? 0 : MAIOS_USER_BASE) :
+                    MAIOS_USER_BASE + MAIN_PIE_OFFSET;
+    loaded_image_t main_image;
+    uint64_t launch_entry = 0, interpreter_base = 0, highest_address = 0;
+    uint64_t interpreter_page = 0;
+    uint32_t interpreter_size = 0;
+    int ok = load_segments(exec_image, image_size, bias, &main_image);
+    if (!ok || (!interpreter_path[0] && main_image.has_dynamic &&
+                header->type != ELF_ET_DYN)) goto exec_failed;
+
+    launch_entry = main_image.entry;
+    highest_address = main_image.highest_address;
+    if (interpreter_path[0]) {
+        if (!load_interpreter(interpreter_path, &interpreter_page, &interpreter_size))
+            goto exec_failed;
+        const elf64_header_t *interpreter_header;
+        const elf64_program_header_t *interpreter_programs;
+        if (!parse_elf((const void *)(uintptr_t)interpreter_page, interpreter_size,
+                       &interpreter_header, &interpreter_programs) ||
+            interpreter_header->type != ELF_ET_DYN) goto exec_failed;
+        for (uint16_t i = 0; i < interpreter_header->phnum; ++i)
+            if (interpreter_programs[i].type == ELF_PT_INTERP) goto exec_failed;
+        interpreter_base = MAIOS_USER_BASE + INTERP_PIE_OFFSET;
+        loaded_image_t interpreter_image;
+        if (!load_segments((const void *)(uintptr_t)interpreter_page, interpreter_size,
+                           interpreter_base, &interpreter_image)) goto exec_failed;
+        launch_entry = interpreter_image.entry;
+        if (interpreter_image.highest_address > highest_address)
+            highest_address = interpreter_image.highest_address;
+        for (uint32_t i = 0; i < (interpreter_size + PAGE_SIZE - 1u) / PAGE_SIZE; ++i)
+            memory_free_page(interpreter_page + (uint64_t)i * PAGE_SIZE);
+        interpreter_page = 0;
+    }
+
+    uint64_t stack_top = MAIOS_USER_LIMIT - PAGE_SIZE;
+    uint64_t stack_bottom = stack_top - ELF_STACK_PAGES * PAGE_SIZE;
+    for (uint64_t address = stack_bottom; address < stack_top; address += PAGE_SIZE) {
+        uint64_t physical = memory_alloc_page();
+        if (!physical || !memory_map_user_page(address, physical, 1)) goto exec_failed;
+    }
+    uint64_t user_stack = stack_top;
+    uint64_t argv_addresses[16], env_addresses[16];
+    for (size_t i = argument_count; i > 0; --i) {
+        size_t length = 0; while (arguments[i - 1][length]) ++length;
+        argv_addresses[i - 1] = push_user_string(&user_stack, arguments[i - 1], length + 1);
+        if (!argv_addresses[i - 1]) goto exec_failed;
+    }
+    for (size_t i = environment_count; i > 0; --i) {
+        size_t length = 0; while (environment[i - 1][length]) ++length;
+        env_addresses[i - 1] = push_user_string(&user_stack, environment[i - 1], length + 1);
+        if (!env_addresses[i - 1]) goto exec_failed;
+    }
+    size_t path_length = 0; while (path[path_length]) ++path_length;
+    uint64_t execfn = push_user_string(&user_stack, path, path_length + 1);
+    if (!execfn) goto exec_failed;
+    uint64_t random_values[2];
+    uint32_t random_low, random_high;
+    __asm__ volatile("rdtsc" : "=a"(random_low), "=d"(random_high));
+    random_values[0] = ((uint64_t)random_high << 32) | random_low;
+    random_values[1] = random_values[0] ^ (uint64_t)(uintptr_t)exec_image ^ header->entry;
+    user_stack -= sizeof(random_values);
+    uint64_t random_ptr = user_stack;
+    if (!memory_load_to_user(random_ptr, random_values, sizeof(random_values))) goto exec_failed;
+
+    uint64_t words[128]; size_t word_count = 0;
+#define EXEC_PUSH(value) do { words[word_count++] = (uint64_t)(value); } while (0)
+    EXEC_PUSH(argument_count);
+    for (size_t i = 0; i < argument_count; ++i) EXEC_PUSH(argv_addresses[i]);
+    EXEC_PUSH(0);
+    for (size_t i = 0; i < environment_count; ++i) EXEC_PUSH(env_addresses[i]);
+    EXEC_PUSH(0);
+    EXEC_PUSH(3); EXEC_PUSH(main_image.phdr);
+    EXEC_PUSH(4); EXEC_PUSH(main_image.phent);
+    EXEC_PUSH(5); EXEC_PUSH(main_image.phnum);
+    EXEC_PUSH(6); EXEC_PUSH(PAGE_SIZE);
+    EXEC_PUSH(7); EXEC_PUSH(interpreter_base);
+    EXEC_PUSH(9); EXEC_PUSH(main_image.entry);
+    EXEC_PUSH(25); EXEC_PUSH(random_ptr);
+    EXEC_PUSH(31); EXEC_PUSH(execfn);
+    EXEC_PUSH(0); EXEC_PUSH(0);
+#undef EXEC_PUSH
+    user_stack = (user_stack - word_count * sizeof(uint64_t)) & ~0xfull;
+    if (!memory_load_to_user(user_stack, words, word_count * sizeof(uint64_t))) goto exec_failed;
+
+    memory_switch_address_space(staged_space);
+    task_set_current_address_space(staged_space);
+    linux_process_set_address_space(staged_space);
+    if (original_space == memory_kernel_address_space())
+        memory_clear_user_space(original_space);
+    else
+        memory_destroy_address_space(original_space);
+    linux_set_program_break(highest_address);
+    linux_exec_set_state(user_stack);
+    for (unsigned int i = 0; i < 15; ++i) saved_registers[i] = 0;
+    saved_registers[12] = launch_entry;
+    saved_registers[4] = 0x202;
+    scheduler_critical_leave();
+    return 0;
+
+exec_failed:
+    if (interpreter_page)
+        for (uint32_t i = 0; i < (interpreter_size + PAGE_SIZE - 1u) / PAGE_SIZE; ++i)
+            memory_free_page(interpreter_page + (uint64_t)i * PAGE_SIZE);
+    memory_switch_address_space(original_space);
+    memory_destroy_address_space(staged_space);
+    scheduler_critical_leave();
+    return -8;
 }
