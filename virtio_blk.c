@@ -31,7 +31,7 @@ static uint16_t *avail_ring;
 static volatile uint16_t *used_index;
 static uint16_t queue_size;
 static virtio_blk_request_t request;
-static uint8_t request_data[512] __attribute__((aligned(16)));
+static uint8_t request_data[1024] __attribute__((aligned(16)));
 static volatile uint8_t request_status;
 static uint16_t io_base;
 static uint8_t ready;
@@ -92,18 +92,18 @@ static int find_device(uint8_t *bus_out, uint8_t *device_out, uint8_t *function_
 static uint32_t dma_address(const void *pointer)
 { return (uint32_t)(uintptr_t)pointer; }
 
-static int transfer(uint32_t sector, uint8_t *data, int write)
+static int transfer(uint32_t sector, uint8_t *data, uint32_t length, int write)
 {
-    if (!ready) return 0;
+    if (!ready || (length != 512 && length != 1024)) return 0;
     last_error = 0;
     request.type = write ? 1u : 0u;
     request.reserved = 0;
     request.sector = sector;
     request_status = 0xFF;
-    if (write) for (uint32_t i = 0; i < 512; ++i) request_data[i] = data[i];
+    if (write) for (uint32_t i = 0; i < length; ++i) request_data[i] = data[i];
 
     queue_desc[0] = (virtq_desc_t){ dma_address(&request), sizeof(request), DESC_NEXT, 1 };
-    queue_desc[1] = (virtq_desc_t){ dma_address(request_data), 512,
+    queue_desc[1] = (virtq_desc_t){ dma_address(request_data), length,
                                     (uint16_t)(DESC_NEXT | (write ? 0 : DESC_WRITE)), 2 };
     queue_desc[2] = (virtq_desc_t){ dma_address((const void *)&request_status), 1, DESC_WRITE, 0 };
     /* Capture completion before publishing the request: the device can finish
@@ -120,7 +120,7 @@ static int transfer(uint32_t sector, uint8_t *data, int write)
         __asm__ volatile("" : : : "memory");
         if (*used_index != previous) {
             if (request_status != 0) { last_error = 5; return 0; }
-            if (!write) for (uint32_t i = 0; i < 512; ++i) data[i] = request_data[i];
+            if (!write) for (uint32_t i = 0; i < length; ++i) data[i] = request_data[i];
             return 1;
         }
     }
@@ -164,7 +164,7 @@ int virtio_blk_init(void)
 int virtio_blk_read_sector(uint32_t sector, uint8_t data[512])
 {
     for (uint8_t attempt = 0; attempt < 3; ++attempt) {
-        if (transfer(sector, data, 0)) return 1;
+        if (transfer(sector, data, 512, 0)) return 1;
         /* A completed I/O error is safe to retry; a timeout leaves ownership
            of the descriptors uncertain, so do not submit them again. */
         if (last_error == 6) break;
@@ -174,7 +174,23 @@ int virtio_blk_read_sector(uint32_t sector, uint8_t data[512])
 int virtio_blk_write_sector(uint32_t sector, const uint8_t data[512])
 {
     for (uint8_t attempt = 0; attempt < 3; ++attempt) {
-        if (transfer(sector, (uint8_t *)data, 1)) return 1;
+        if (transfer(sector, (uint8_t *)data, 512, 1)) return 1;
+        if (last_error == 6) break;
+    }
+    return 0;
+}
+int virtio_blk_read_block(uint32_t first_sector, uint8_t data[1024])
+{
+    for (uint8_t attempt = 0; attempt < 3; ++attempt) {
+        if (transfer(first_sector, data, 1024, 0)) return 1;
+        if (last_error == 6) break;
+    }
+    return 0;
+}
+int virtio_blk_write_block(uint32_t first_sector, const uint8_t data[1024])
+{
+    for (uint8_t attempt = 0; attempt < 3; ++attempt) {
+        if (transfer(first_sector, (uint8_t *)data, 1024, 1)) return 1;
         if (last_error == 6) break;
     }
     return 0;
