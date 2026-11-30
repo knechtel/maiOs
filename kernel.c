@@ -45,8 +45,9 @@ static int gui_mouse_x, gui_mouse_y, gui_mouse_buttons;
 static uint8_t gui_mouse_packet[3], gui_mouse_packet_pos;
 static int gui_mouse_available;
 static int gui_menu_selection;
-static uint32_t gui_cursor_saved[3 * 14];
+static uint32_t gui_cursor_saved[24 * 40];
 static int gui_cursor_saved_x, gui_cursor_saved_y, gui_cursor_is_drawn;
+static int gui_cursor_saved_scale;
 static uint8_t gui_terminal_active;
 static int gui_terminal_x, gui_terminal_y;
 static int gui_terminal_maximized, gui_terminal_minimized;
@@ -479,8 +480,37 @@ static const uint8_t gui_font[36][5] = {
 };
 static void gui_pixel(int x,int y,uint32_t c){if(gui_fb&&x>=0&&y>=0&&(uint32_t)x<gui_width&&(uint32_t)y<gui_height)*(volatile uint32_t*)((uintptr_t)gui_fb+(uint32_t)y*gui_pitch+(uint32_t)x*4)=c;}
 static void gui_rect(int x,int y,int w,int h,uint32_t c){for(int j=0;j<h;j++)for(int i=0;i<w;i++)gui_pixel(x+i,y+j,c);}
-static void gui_cursor_restore(void){if(!gui_cursor_is_drawn)return;for(int y=0;y<14;y++)for(int x=0;x<3;x++)gui_pixel(gui_cursor_saved_x+x,gui_cursor_saved_y+y,gui_cursor_saved[y*3+x]);gui_cursor_is_drawn=0;}
-static void gui_cursor_draw(void){if(!gui_fb)return;gui_cursor_saved_x=gui_mouse_x;gui_cursor_saved_y=gui_mouse_y;for(int y=0;y<14;y++)for(int x=0;x<3;x++){int px=gui_mouse_x+x,py=gui_mouse_y+y;gui_cursor_saved[y*3+x]=(px>=0&&py>=0&&(uint32_t)px<gui_width&&(uint32_t)py<gui_height)?*(volatile uint32_t*)((uintptr_t)gui_fb+(uint32_t)py*gui_pitch+(uint32_t)px*4):0;}gui_cursor_is_drawn=1;gui_rect(gui_mouse_x,gui_mouse_y,3,14,0x00000000);gui_rect(gui_mouse_x,gui_mouse_y,2,11,0x00ffffff);}
+static void gui_cursor_restore(void)
+{
+ if(!gui_cursor_is_drawn)return;
+ int scale=gui_cursor_saved_scale,width=12*scale,height=20*scale;
+ for(int y=0;y<height;y++)for(int x=0;x<width;x++)
+  gui_pixel(gui_cursor_saved_x+x,gui_cursor_saved_y+y,gui_cursor_saved[y*24+x]);
+ gui_cursor_is_drawn=0;
+}
+static void gui_cursor_draw(void)
+{
+ static const char shape[20][13]={
+  "#...........","##..........","#W#.........","#WW#........",
+  "#WWW#.......","#WWWW#......","#WWWWW#.....","#WWWWWW#....",
+  "#WWWWWWW#...","#WWWWWWWW#..","#WWWWWWWWW#.","#WWWWWWWWWW#",
+  "......#W#...","......#W#...","......#W#...","......#W#...",
+  "......#W#...",".....##W##..",".....#...#..","............"
+ };
+ if(!gui_fb)return;
+ int scale=gui_width>=1600?2:1,width=12*scale,height=20*scale;
+ gui_cursor_saved_x=gui_mouse_x;gui_cursor_saved_y=gui_mouse_y;gui_cursor_saved_scale=scale;
+ for(int y=0;y<height;y++)for(int x=0;x<width;x++){
+  int px=gui_mouse_x+x,py=gui_mouse_y+y;
+  gui_cursor_saved[y*24+x]=(px>=0&&py>=0&&(uint32_t)px<gui_width&&(uint32_t)py<gui_height)?
+   *(volatile uint32_t*)((uintptr_t)gui_fb+(uint32_t)py*gui_pitch+(uint32_t)px*4):0;
+ }
+ gui_cursor_is_drawn=1;
+ for(int row=0;row<20;row++)for(int col=0;col<12;col++){
+  char pixel=shape[row][col];
+  if(pixel=='#'||pixel=='W')gui_rect(gui_mouse_x+col*scale,gui_mouse_y+row*scale,scale,scale,pixel=='#'?0x00000000:0x00ffffff);
+ }
+}
 static void gui_char(int x,int y,char ch,uint32_t c,int scale){
  static const uint8_t lower[26][5]={
  {0x20,0x54,0x54,0x54,0x78},{0x7f,0x48,0x44,0x44,0x38},{0x38,0x44,0x44,0x44,0x20},{0x38,0x44,0x44,0x48,0x7f},
@@ -490,11 +520,12 @@ static void gui_char(int x,int y,char ch,uint32_t c,int scale){
  {0x08,0x14,0x14,0x18,0x7c},{0x7c,0x08,0x04,0x04,0x08},{0x48,0x54,0x54,0x54,0x20},{0x04,0x3f,0x44,0x40,0x20},
  {0x3c,0x40,0x40,0x20,0x7c},{0x1c,0x20,0x40,0x20,0x1c},{0x3c,0x40,0x30,0x40,0x3c},{0x44,0x28,0x10,0x28,0x44},
  {0x0c,0x50,0x50,0x50,0x3c},{0x44,0x64,0x54,0x4c,0x44}};
+ if(ch=='/'){for(int row=0;row<7;++row)gui_rect(x+(4-(row*4)/6)*scale,y+row*scale,scale,scale,c);return;}
  if(ch>='a'&&ch<='z'){const uint8_t *g=lower[ch-'a'];for(int a=0;a<5;a++)for(int b=0;b<7;b++)if(g[a]&(1u<<b))gui_rect(x+a*scale,y+b*scale,scale,scale,c);return;}
 
- int n=ch>='A'&&ch<='Z'?ch-'A':ch>='0'&&ch<='9'?26+ch-'0':ch==':'?36:ch=='-'?37:ch=='/'?38:ch=='.'?39:ch=='_'?40:ch=='&'?41:ch=='='?42:ch=='+'?43:ch=='('?44:ch==')'?45:ch==','?46:ch=='#'?47:ch=='\"'?48:ch=='\''?49:ch=='['?50:ch==']'?51:ch=='*'?52:ch=='!'?53:ch=='?'?54:-1;
+ int n=ch>='A'&&ch<='Z'?ch-'A':ch>='0'&&ch<='9'?26+ch-'0':ch==':'?36:ch=='-'?37:ch=='/'?38:ch=='.'?39:ch=='_'?40:ch=='&'?41:ch=='='?42:ch=='+'?43:ch=='('?44:ch==')'?45:ch==','?46:ch=='#'?47:ch=='\"'?48:ch=='\''?49:ch=='['?50:ch==']'?51:ch=='*'?52:ch=='!'?53:ch=='?'?54:ch=='@'?55:-1;
  if(n<0)return;
- static const uint8_t extra[19][5]={{0,0x36,0x36,0,0},{8,8,8,8,8},{0x60,0x10,8,4,3},{0,0x60,0x60,0,0},{0x40,0x40,0x40,0x40,0},{0x30,0x4a,0x45,0x22,0x50},{0x14,0x14,0x14,0x14,0x14},{8,8,0x3e,8,8},{0,0x1c,0x22,0x41,0},{0,0x41,0x22,0x1c,0},{0,0x40,0x30,0,0},{0x14,0x7f,0x14,0x7f,0x14},{0,7,0,7,0},{0,0,7,0,0},{0,0x7f,0x41,0x41,0},{0,0x41,0x41,0x7f,0},{0x14,8,0x3e,8,0x14},{0,0,0x5f,0,0},{2,1,0x51,9,6}};const uint8_t *g=n<36?gui_font[n]:extra[n-36];
+ static const uint8_t extra[20][5]={{0,0x36,0x36,0,0},{8,8,8,8,8},{0x60,0x10,8,4,3},{0,0x60,0x60,0,0},{0x40,0x40,0x40,0x40,0},{0x30,0x4a,0x45,0x22,0x50},{0x14,0x14,0x14,0x14,0x14},{8,8,0x3e,8,8},{0,0x1c,0x22,0x41,0},{0,0x41,0x22,0x1c,0},{0,0x40,0x30,0,0},{0x14,0x7f,0x14,0x7f,0x14},{0,7,0,7,0},{0,0,7,0,0},{0,0x7f,0x41,0x41,0},{0,0x41,0x41,0x7f,0},{0x14,8,0x3e,8,0x14},{0,0,0x5f,0,0},{2,1,0x51,9,6},{0x3e,0x41,0x5d,0x55,0x1e}};const uint8_t *g=n<36?gui_font[n]:extra[n-36];
  for(int a=0;a<5;a++)for(int b=0;b<7;b++)if(g[a]&(1u<<b))gui_rect(x+a*scale,y+b*scale,scale,scale,c);
 }
 static void gui_text(int x,int y,const char*s,uint32_t c,int z){while(*s){gui_char(x,y,*s++,c,z);x+=6*z;}}
@@ -785,7 +816,10 @@ static int gui_mouse_poll(void){
    if(!(flags&0xc0)){
     int dx=(int)gui_mouse_packet[1]-(flags&0x10?256:0);
     int dy=(int)gui_mouse_packet[2]-(flags&0x20?256:0);
-    gui_mouse_x+=dx;gui_mouse_y-=dy;
+    int gain=(int)((gui_width+1023u)/1024u);
+    if(gain<1)gain=1;
+    if(gain>3)gain=3;
+    gui_mouse_x+=dx*gain;gui_mouse_y-=dy*gain;
     if(gui_mouse_x<0)gui_mouse_x=0;
     if(gui_mouse_y<0)gui_mouse_y=0;
     if(gui_mouse_x>=(int)gui_width)gui_mouse_x=gui_width-1;
@@ -799,7 +833,7 @@ static int gui_mouse_poll(void){
 static void gui_window(int x,int y,int w,int h,const char*title,int terminal){gui_rect(x,y,w,h,0x00e6edf7);gui_rect(x,y,w,28,0x00263d66);gui_text(x+10,y+7,title,0x00ffffff,2);gui_rect(x+w-30,y+4,24,20,0x00b83b3b);gui_char(x+w-24,y+8,'X',0x00ffffff,1);if(terminal){gui_rect(x+w-58,y+4,24,20,0x004b6d9d);gui_rect(x+w-53,y+8,14,12,0x00ffffff);gui_rect(x+w-51,y+10,10,8,0x004b6d9d);gui_rect(x+w-86,y+4,24,20,0x004b6d9d);gui_rect(x+w-81,y+17,14,2,0x00ffffff);}gui_rect(x+4,y+32,w-8,h-36,0x00ffffff);}
 static void gui_draw(int menu,int window){
  gui_rect(0,0,gui_width,gui_height,0x003a76b4);for(int y=40;y<(int)gui_height-50;y+=48)for(int x=40;x<(int)gui_width-40;x+=48)gui_rect(x,y,2,2,0x004681ba);
- if(window){int wx=(int)gui_width/2-250,wy=(int)gui_height/2-170,ww=500,wh=340;if(window==1)gui_terminal_bounds(&wx,&wy,&ww,&wh);else if(window==4)gui_editor_bounds(&wx,&wy,&ww,&wh);gui_window(wx,wy,ww,wh,window==1?"TERMINAL":window==2?"ARQUIVOS":window==4?"EDITOR DE TEXTO":"SOBRE O MAIOS",(window==1||window==4));if(window==1){gui_text(wx+30,wy+55,"F2 MAXIMIZA  F3 MINIMIZA",0x00263d66,2);gui_terminal_x=0;gui_terminal_y=0;for(size_t i=0;i<gui_terminal_history_length;++i)gui_console_render_char(gui_terminal_history[i]);}else if(window==2){gui_files_draw(wx,wy);}else if(window==4){gui_editor_draw(wx,wy,ww,wh);}else{gui_text((int)gui_width/2-220,(int)gui_height/2-115,"MAIOS - SISTEMA OPERACIONAL EXPERIMENTAL",0x00263d66,2);gui_text((int)gui_width/2-220,(int)gui_height/2-75,"AMBIENTE GRAFICO INICIAL",0x00263d66,2);}}
+ if(window){int wx=(int)gui_width/2-250,wy=(int)gui_height/2-170,ww=500,wh=340;if(window==1)gui_terminal_bounds(&wx,&wy,&ww,&wh);else if(window==4)gui_editor_bounds(&wx,&wy,&ww,&wh);gui_window(wx,wy,ww,wh,window==1?"TERMINAL":window==2?"ARQUIVOS":window==4?"EDITOR DE TEXTO":"SOBRE O MAIOS",(window==1||window==4));if(window==1){gui_rect(wx+30,wy+49,44,22,0x004b6d9d);gui_char(wx+45,wy+53,'/',0x00ffffff,2);gui_text(wx+90,wy+55,"F2 MAXIMIZA  F3 MINIMIZA",0x00263d66,2);gui_terminal_x=0;gui_terminal_y=0;for(size_t i=0;i<gui_terminal_history_length;++i)gui_console_render_char(gui_terminal_history[i]);}else if(window==2){gui_files_draw(wx,wy);}else if(window==4){gui_editor_draw(wx,wy,ww,wh);}else{gui_text((int)gui_width/2-220,(int)gui_height/2-115,"MAIOS - SISTEMA OPERACIONAL EXPERIMENTAL",0x00263d66,2);gui_text((int)gui_width/2-220,(int)gui_height/2-75,"AMBIENTE GRAFICO INICIAL",0x00263d66,2);}}
  gui_rect(0,(int)gui_height-44,gui_width,44,0x00152136);gui_rect(8,(int)gui_height-39,122,34,0x002b5797);gui_text(24,(int)gui_height-29,"INICIAR",0x00ffffff,2);if(window==1||gui_terminal_minimized){gui_rect(140,(int)gui_height-39,132,34,gui_terminal_minimized?0x004b6d9d:0x006388bb);gui_text(150,(int)gui_height-29,"TERMINAL",0x00ffffff,2);}if(window==4||gui_editor_minimized){gui_rect(280,(int)gui_height-39,116,34,gui_editor_minimized?0x004b6d9d:0x006388bb);gui_text(292,(int)gui_height-29,"EDITOR",0x00ffffff,2);}gui_clock_draw();
  if(menu){int top=(int)gui_height-250;gui_rect(8,top,220,205,0x00e6edf7);gui_rect(8,top,220,30,0x00263d66);gui_text(20,top+9,"MENU INICIAR",0x00ffffff,2);gui_rect(14,top+37+gui_menu_selection*35,208,31,0x00c4d8f0);gui_text(24,(int)gui_height-200,"TERMINAL",0x00263d66,2);gui_text(24,(int)gui_height-165,"ARQUIVOS",0x00263d66,2);gui_text(24,(int)gui_height-130,"SOBRE",0x00263d66,2);gui_text(24,(int)gui_height-95,"FECHAR JANELA",0x00263d66,2);}
  gui_cursor_draw();
@@ -820,6 +854,7 @@ static void win_desktop(void){
    else if(window==2&&x>=wx+4&&x<wx+129&&y>=wy+62&&y<wy+93){gui_files_refresh("/");}
    else if(window==2&&x>=wx+4&&x<wx+129&&y>=wy+93&&y<wy+123){gui_files_refresh("..");}
    else if(window==2&&x>=wx+135&&x<wx+487&&y>=wy+70&&y<wy+70+GUI_FILES_ROWS*27){int index=gui_files_scroll+(y-wy-70)/27;if(index<gui_files_count){if(index==gui_files_selected){if(gui_files_entries[index].directory)gui_files_open_selected();else if(!gui_editor_minimized&&gui_editor_open(0,gui_files_path,gui_files_entries[gui_files_selected].name)){gui_editor_return_window=2;window=4;}}else gui_files_selected=index;}}
+   else if(window==1&&gui_terminal_active&&x>=wx+30&&x<wx+74&&y>=wy+49&&y<wy+71){if(command_length<sizeof(command)-1){command[command_length++]='/';put_char('/');}}
    else if(window==1&&x>=wx+ww-58&&x<wx+ww-30&&y>=wy&&y<wy+28){gui_terminal_maximized=!gui_terminal_maximized;}
    else if(y>=(int)gui_height-44&&x>=280&&x<396&&(window==4||gui_editor_minimized)){if(window==4){window=0;gui_editor_minimized=1;}else{if(gui_terminal_active){gui_terminal_active=0;gui_terminal_minimized=1;}window=4;gui_editor_minimized=0;}menu=0;}
    else if(y>=(int)gui_height-44&&x>=140&&x<272&&(window==1||gui_terminal_minimized)){if(window==4)gui_editor_minimized=1;if(gui_terminal_minimized){window=1;gui_terminal_active=1;gui_terminal_minimized=0;}else{window=0;gui_terminal_active=0;gui_terminal_minimized=1;}menu=0;}
@@ -2642,7 +2677,7 @@ static const char keymap[128] = {
     [0x25]='k',[0x26]='l',[0x27]=0x87,[0x28]='~',[0x29]='-',
     [0x2B]=']',[0x2C]='z',[0x2D]='x',[0x2E]='c',[0x2F]='v',
     [0x30]='b',[0x31]='n',[0x32]='m',[0x33]=',',[0x34]='.',
-    [0x35]=';',[0x39]=' ',[0x56]='\\'
+    [0x35]='/',[0x39]=' ',[0x56]='\\'
 };
 
 static const char shift_keymap[128] = {
@@ -2660,7 +2695,7 @@ static const char altgr_keymap[128] = {
 
 static char read_key(void)
 {
-    static uint8_t left_shift, right_shift, left_control, right_control, altgr, caps_lock, extended;
+    static uint8_t left_shift, right_shift, left_control, right_control, left_alt, altgr, caps_lock, extended;
     static uint8_t serial_pending[4], serial_pending_offset, serial_pending_length;
     for (;;) {
         if (gui_fb && (inb(0x64) & 0x21) == 0x21) return 0;
@@ -2716,6 +2751,7 @@ static char read_key(void)
             if (!is_extended && code == 0x36) { right_shift = !released; if(gui_fb)return 0; continue; }
             if (!is_extended && code == 0x1D) { left_control = !released; if(gui_fb)return 0; continue; }
             if (is_extended && code == 0x1D) { right_control = !released; if(gui_fb)return 0; continue; }
+            if (!is_extended && code == 0x38) { left_alt = !released; if(gui_fb)return 0; continue; }
             if (is_extended && code == 0x38) { altgr = !released; if(gui_fb)return 0; continue; }
             if (!is_extended && code == 0x3A && !released) { caps_lock = !caps_lock; if(gui_fb)return 0; continue; }
             if (released) { if(gui_fb)return 0; continue; }
@@ -2737,7 +2773,7 @@ static char read_key(void)
             }
             char value = keymap[code];
             uint8_t shifted = left_shift || right_shift;
-            if (altgr && altgr_keymap[code]) value = altgr_keymap[code];
+            if ((altgr || left_alt) && altgr_keymap[code]) value = altgr_keymap[code];
             else if (value >= 'a' && value <= 'z') {
                 if (shifted != caps_lock) value -= 'a' - 'A';
             } else if (shifted && shift_keymap[code]) value = shift_keymap[code];
