@@ -21,6 +21,8 @@ int maios_sqlite_shell(const char *filename);
 #define VGA_HEIGHT 25
 #define VGA_COLOR 0x0Fu
 #define INPUT_SIZE 1100
+/* The RTC is UTC; show local time for Sao Paulo without changing system time. */
+#define LOCAL_UTC_OFFSET_HOURS (-3)
 static size_t cursor_x;
 static size_t cursor_y;
 static uint8_t color = VGA_COLOR;
@@ -47,6 +49,9 @@ static uint32_t gui_cursor_saved[3 * 14];
 static int gui_cursor_saved_x, gui_cursor_saved_y, gui_cursor_is_drawn;
 static uint8_t gui_terminal_active;
 static int gui_terminal_x, gui_terminal_y;
+static int gui_terminal_maximized, gui_terminal_minimized;
+static char gui_terminal_history[16384];
+static size_t gui_terminal_history_length;
 static int network_stack_ready;
 static volatile unsigned int parallel_finished;
 static volatile uint8_t background_python_state;
@@ -56,6 +61,12 @@ static volatile uint8_t background_python_kind;
 static char background_python_filename[64];
 static char background_django_arguments[INPUT_SIZE];
 static uint8_t interactive_write_buffer[64u * 1024u];
+static uint64_t django_perf_ticks[9];
+static uint64_t django_perf_end;
+static volatile unsigned int django_perf_stage;
+static volatile uint8_t django_perf_started, django_perf_running;
+static char django_perf_output[4096];
+static size_t django_perf_output_next, django_perf_output_size;
 
 static int streq(const char *left, const char *right);
 static int starts_with(const char *text, const char *prefix);
@@ -70,6 +81,11 @@ static void win_desktop(void);
 static void gui_console_char(char c);
 static uint8_t rtc_read_register(uint8_t reg);
 static void execute_command(char *command);
+static void django_perf_begin(void);
+static void django_perf_report(void);
+void maios_django_perf_stage(unsigned int stage);
+static size_t autocomplete_command(char *input, size_t length);
+static size_t autocomplete_argument(char *input, size_t length);
 
 static volatile uint8_t keyboard_ctrl_down;
 static volatile uint8_t keyboard_interrupt;
@@ -79,7 +95,7 @@ static volatile uint8_t linux_process_active;
 int maios_poll_keyboard_interrupt(void)
 {
     if (background_python_state == 1 || linux_process_active) return 0;
-    while (inb(0x64) & 1) {
+    while ((inb(0x64) & 0x21) == 1) {
         uint8_t scan = inb(0x60);
         if (scan == 0xE0) continue;
         uint8_t released = (scan & 0x80) != 0;
@@ -115,6 +131,8 @@ static void background_python_worker(void *argument)
 {
     (void)argument;
     int result = maios_cpython_initialize();
+    if (background_python_kind == 1 && django_perf_running && result == 0)
+        maios_django_perf_stage(1);
     if (result == 0 && background_python_kind == 1) {
         char *arguments[16];
         int count = 1;
@@ -131,6 +149,10 @@ static void background_python_worker(void *argument)
         result = maios_cpython_run_file(background_python_filename);
     }
     background_python_result = result;
+    if (background_python_kind == 1 && django_perf_running) {
+        django_perf_end = scheduler_ticks();
+        django_perf_running = 0;
+    }
     background_python_state = 2;
 }
 
@@ -181,6 +203,72 @@ static void print_u32(uint32_t value)
     char digits[10];uint8_t count=0;
     do{digits[count++]=(char)('0'+value%10);value/=10;}while(value);
     while(count)put_char(digits[--count]);
+}
+
+static void django_perf_begin(void)
+{
+    scheduler_critical_enter();
+    for (unsigned int i = 0; i < 9; ++i) django_perf_ticks[i] = 0;
+    django_perf_ticks[0] = scheduler_ticks();
+    django_perf_output_next = django_perf_output_size = 0;
+    django_perf_stage = 0;
+    django_perf_started = django_perf_running = 1;
+    scheduler_critical_leave();
+}
+
+void maios_django_perf_stage(unsigned int stage)
+{
+    scheduler_critical_enter();
+    if (django_perf_running && stage == django_perf_stage + 1 && stage < 9) {
+        django_perf_ticks[stage] = scheduler_ticks();
+        django_perf_stage = stage;
+    }
+    scheduler_critical_leave();
+}
+
+static void django_perf_duration(uint64_t ticks)
+{
+    print_u32((uint32_t)(ticks / 100));
+    put_char('.');
+    put_char((char)('0' + (ticks % 100) / 10));
+    put_char((char)('0' + ticks % 10));
+    print(" s");
+}
+
+static void django_perf_report(void)
+{
+    static const char *const labels[] = {
+        "CPython", "Carregar adaptador", "Importar Django",
+        "Configuracoes do projeto", "Preparar recursos", "Inicializar aplicacao WSGI",
+        "Carregar servidor WSGI", "Iniciar servidor HTTP"
+    };
+    uint64_t times[9], now;
+    unsigned int stage;
+    uint8_t started, running;
+    scheduler_critical_enter();
+    started = django_perf_started; running = django_perf_running;
+    stage = django_perf_stage; now = running ? scheduler_ticks() : django_perf_end;
+    for (unsigned int i = 0; i < 9; ++i) times[i] = django_perf_ticks[i];
+    scheduler_critical_leave();
+    if (!started) { print("Nenhuma inicializacao Django medida.\n"); return; }
+    for (unsigned int i = 1; i <= stage; ++i) {
+        print("  "); print(labels[i - 1]); print(": ");
+        django_perf_duration(times[i] - times[i - 1]); put_char('\n');
+    }
+    if (stage < 8) {
+        print(running ? "  Em andamento: " : "  Interrompido em: ");
+        print(labels[stage]); print(" (");
+        django_perf_duration(now - times[stage]); print(")\n");
+    }
+    print("  Total"); if (stage < 8) print(" ate agora"); print(": ");
+    django_perf_duration((stage == 8 ? times[8] : now) - times[0]); put_char('\n');
+    if (!running && stage < 8 && django_perf_output_size) {
+        print("  Saida Python (trecho final):\n");
+        size_t first = (django_perf_output_next + sizeof(django_perf_output) - django_perf_output_size) % sizeof(django_perf_output);
+        for (size_t i = 0; i < django_perf_output_size; ++i)
+            put_char(django_perf_output[(first + i) % sizeof(django_perf_output)]);
+        put_char('\n');
+    }
 }
 
 static void print_https_failure(void)
@@ -337,7 +425,7 @@ static void put_char(char c)
         while (!(inb(0x3FD) & 0x20) && --spins) { }
         if (spins) outb(0x3F8, (uint8_t)c);
     }
-    if (gui_terminal_active) gui_console_char(c);
+    if (gui_terminal_active || gui_terminal_minimized) gui_console_char(c);
     if (c == '\n') {
         cursor_x = 0;
         ++cursor_y;
@@ -394,10 +482,19 @@ static void gui_rect(int x,int y,int w,int h,uint32_t c){for(int j=0;j<h;j++)for
 static void gui_cursor_restore(void){if(!gui_cursor_is_drawn)return;for(int y=0;y<14;y++)for(int x=0;x<3;x++)gui_pixel(gui_cursor_saved_x+x,gui_cursor_saved_y+y,gui_cursor_saved[y*3+x]);gui_cursor_is_drawn=0;}
 static void gui_cursor_draw(void){if(!gui_fb)return;gui_cursor_saved_x=gui_mouse_x;gui_cursor_saved_y=gui_mouse_y;for(int y=0;y<14;y++)for(int x=0;x<3;x++){int px=gui_mouse_x+x,py=gui_mouse_y+y;gui_cursor_saved[y*3+x]=(px>=0&&py>=0&&(uint32_t)px<gui_width&&(uint32_t)py<gui_height)?*(volatile uint32_t*)((uintptr_t)gui_fb+(uint32_t)py*gui_pitch+(uint32_t)px*4):0;}gui_cursor_is_drawn=1;gui_rect(gui_mouse_x,gui_mouse_y,3,14,0x00000000);gui_rect(gui_mouse_x,gui_mouse_y,2,11,0x00ffffff);}
 static void gui_char(int x,int y,char ch,uint32_t c,int scale){
- if(ch>='a'&&ch<='z')ch=(char)(ch-'a'+'A');
- int n=ch>='A'&&ch<='Z'?ch-'A':ch>='0'&&ch<='9'?26+ch-'0':ch==':'?36:ch=='-'?37:ch=='/'?38:ch=='.'?39:ch=='_'?40:ch=='&'?41:-1;
+ static const uint8_t lower[26][5]={
+ {0x20,0x54,0x54,0x54,0x78},{0x7f,0x48,0x44,0x44,0x38},{0x38,0x44,0x44,0x44,0x20},{0x38,0x44,0x44,0x48,0x7f},
+ {0x38,0x54,0x54,0x54,0x18},{0x08,0x7e,0x09,0x01,0x02},{0x0c,0x52,0x52,0x52,0x3e},{0x7f,0x08,0x04,0x04,0x78},
+ {0,0x44,0x7d,0x40,0},{0x20,0x40,0x44,0x3d,0},{0x7f,0x10,0x28,0x44,0},{0,0x41,0x7f,0x40,0},
+ {0x7c,0x04,0x18,0x04,0x78},{0x7c,0x08,0x04,0x04,0x78},{0x38,0x44,0x44,0x44,0x38},{0x7c,0x14,0x14,0x14,0x08},
+ {0x08,0x14,0x14,0x18,0x7c},{0x7c,0x08,0x04,0x04,0x08},{0x48,0x54,0x54,0x54,0x20},{0x04,0x3f,0x44,0x40,0x20},
+ {0x3c,0x40,0x40,0x20,0x7c},{0x1c,0x20,0x40,0x20,0x1c},{0x3c,0x40,0x30,0x40,0x3c},{0x44,0x28,0x10,0x28,0x44},
+ {0x0c,0x50,0x50,0x50,0x3c},{0x44,0x64,0x54,0x4c,0x44}};
+ if(ch>='a'&&ch<='z'){const uint8_t *g=lower[ch-'a'];for(int a=0;a<5;a++)for(int b=0;b<7;b++)if(g[a]&(1u<<b))gui_rect(x+a*scale,y+b*scale,scale,scale,c);return;}
+
+ int n=ch>='A'&&ch<='Z'?ch-'A':ch>='0'&&ch<='9'?26+ch-'0':ch==':'?36:ch=='-'?37:ch=='/'?38:ch=='.'?39:ch=='_'?40:ch=='&'?41:ch=='='?42:ch=='+'?43:ch=='('?44:ch==')'?45:ch==','?46:ch=='#'?47:ch=='\"'?48:ch=='\''?49:ch=='['?50:ch==']'?51:ch=='*'?52:ch=='!'?53:ch=='?'?54:-1;
  if(n<0)return;
- static const uint8_t extra[6][5]={{0,0x36,0x36,0,0},{8,8,8,8,8},{0x60,0x10,8,4,3},{0,0x60,0x60,0,0},{0x40,0x40,0x40,0x40,0},{0x30,0x4a,0x45,0x22,0x50}};const uint8_t *g=n<36?gui_font[n]:extra[n-36];
+ static const uint8_t extra[19][5]={{0,0x36,0x36,0,0},{8,8,8,8,8},{0x60,0x10,8,4,3},{0,0x60,0x60,0,0},{0x40,0x40,0x40,0x40,0},{0x30,0x4a,0x45,0x22,0x50},{0x14,0x14,0x14,0x14,0x14},{8,8,0x3e,8,8},{0,0x1c,0x22,0x41,0},{0,0x41,0x22,0x1c,0},{0,0x40,0x30,0,0},{0x14,0x7f,0x14,0x7f,0x14},{0,7,0,7,0},{0,0,7,0,0},{0,0x7f,0x41,0x41,0},{0,0x41,0x41,0x7f,0},{0x14,8,0x3e,8,0x14},{0,0,0x5f,0,0},{2,1,0x51,9,6}};const uint8_t *g=n<36?gui_font[n]:extra[n-36];
  for(int a=0;a<5;a++)for(int b=0;b<7;b++)if(g[a]&(1u<<b))gui_rect(x+a*scale,y+b*scale,scale,scale,c);
 }
 static void gui_text(int x,int y,const char*s,uint32_t c,int z){while(*s){gui_char(x,y,*s++,c,z);x+=6*z;}}
@@ -421,6 +518,7 @@ static void gui_clock_draw(void)
    }
    if (!(status & 0x02)) { hour %= 12; if (pm) hour += 12; }
    if (hour > 23 || minute > 59) break;
+   hour = (uint8_t)((hour + 24 + LOCAL_UTC_OFFSET_HOURS) % 24);
    clock_text[0] = (char)('0' + hour / 10);
    clock_text[1] = (char)('0' + hour % 10);
    clock_text[2] = ':';
@@ -434,22 +532,275 @@ static void gui_clock_draw(void)
  gui_rect(x - 2, (int)gui_height - 36, 64, 24, 0x00152136);
  gui_text(x, y, clock_text, 0x00ffffff, 2);
 }
-static void gui_console_char(char c){
- const int left=(int)gui_width/2-220, top=(int)gui_height/2-95, bottom=(int)gui_height/2+145;
+static void gui_terminal_bounds(int *x, int *y, int *w, int *h)
+{
+ if (gui_terminal_maximized) { *x=0; *y=0; *w=(int)gui_width; *h=(int)gui_height-44; }
+ else { *x=(int)gui_width/2-250; *y=(int)gui_height/2-170; *w=500; *h=340; }
+}
+static void gui_console_render_char(char c){
+ int x,y,w,h; gui_terminal_bounds(&x,&y,&w,&h);
+ int left=x+30, top=y+75, width=w-60, height=h-85, columns=width/12;
  if(c=='\n'){gui_terminal_x=0;gui_terminal_y+=18;}
  else if(c=='\r')gui_terminal_x=0;
- else if(c=='\b'){if(gui_terminal_x){gui_terminal_x-=1;gui_rect(left+gui_terminal_x*12,top+gui_terminal_y,12,16,0x00ffffff);}}
- else if((uint8_t)c>=0x20&&c<0x7f){gui_char(left+gui_terminal_x*12,top+gui_terminal_y,c,0x00263d66,2);if(++gui_terminal_x>=35){gui_terminal_x=0;gui_terminal_y+=18;}}
- if(gui_terminal_y>bottom-top){gui_rect(left,top,420,245,0x00ffffff);gui_terminal_y=0;gui_terminal_x=0;}
+ else if(c=='\b'){if(gui_terminal_x){--gui_terminal_x;gui_rect(left+gui_terminal_x*12,top+gui_terminal_y,12,16,0x00ffffff);}}
+ else if((uint8_t)c>=0x20&&c<0x7f){gui_char(left+gui_terminal_x*12,top+gui_terminal_y,c,0x00263d66,2);if(++gui_terminal_x>=columns){gui_terminal_x=0;gui_terminal_y+=18;}}
+ if(gui_terminal_y+16>height){gui_rect(left,top,width,height,0x00ffffff);gui_terminal_y=0;gui_terminal_x=0;}
+}
+static void gui_console_char(char c){
+ if(gui_terminal_history_length == sizeof(gui_terminal_history)) {
+  size_t drop=sizeof(gui_terminal_history)/2;
+  for(size_t i=drop;i<gui_terminal_history_length;++i)gui_terminal_history[i-drop]=gui_terminal_history[i];
+  gui_terminal_history_length-=drop;
+ }
+ gui_terminal_history[gui_terminal_history_length++]=c;
+ if(gui_terminal_active)gui_console_render_char(c);
+}
+static void gui_terminal_prompt(void){
+ const char *p="MAIOS:/#"; while(*p)gui_console_char(*p++);
 }
 
-static void gui_mouse_init(void){unsigned int t=100000;while((inb(0x64)&2)&&--t){}outb(0x64,0xA8);t=100000;while((inb(0x64)&2)&&--t){}outb(0x64,0x20);t=100000;while(!(inb(0x64)&1)&&--t){}if(!t)return;uint8_t cfg=inb(0x60)|2; t=100000;while((inb(0x64)&2)&&--t){}outb(0x64,0x60);t=100000;while((inb(0x64)&2)&&--t){}outb(0x60,cfg);t=100000;while((inb(0x64)&2)&&--t){}outb(0x64,0xD4);t=100000;while((inb(0x64)&2)&&--t){}outb(0x60,0xF4);t=100000;while(!(inb(0x64)&1)&&--t){}if(t)(void)inb(0x60);gui_mouse_available=t!=0;}
-static int gui_mouse_poll(void){int clicked=0;while(inb(0x64)&1){uint8_t status=inb(0x64);if(!(status&0x20))break;uint8_t v=inb(0x60);gui_mouse_packet[gui_mouse_packet_pos++]=v;if(gui_mouse_packet_pos==3){gui_mouse_packet_pos=0;int old=gui_mouse_buttons;gui_mouse_buttons=gui_mouse_packet[0]&7;int dx=(int8_t)gui_mouse_packet[1],dy=(int8_t)gui_mouse_packet[2];gui_mouse_x+=dx;gui_mouse_y-=dy;if(gui_mouse_x<0)gui_mouse_x=0;if(gui_mouse_y<0)gui_mouse_y=0;if(gui_mouse_x>=(int)gui_width)gui_mouse_x=gui_width-1;if(gui_mouse_y>=(int)gui_height)gui_mouse_y=gui_height-1;if((gui_mouse_buttons&1)&&!(old&1))clicked=1;}}return clicked;}
-static void gui_window(int x,int y,int w,int h,const char*title){gui_rect(x,y,w,h,0x00e6edf7);gui_rect(x,y,w,28,0x00263d66);gui_text(x+10,y+7,title,0x00ffffff,2);gui_rect(x+w-30,y+4,24,20,0x00b83b3b);gui_char(x+w-24,y+8,'X',0x00ffffff,1);gui_rect(x+4,y+32,w-8,h-36,0x00ffffff);}
+static int gui_ps2_write_ready(void){
+ for(unsigned int i=0;i<1000000;++i)if(!(inb(0x64)&2))return 1;
+ return 0;
+}
+static int gui_ps2_read(uint8_t *value,int auxiliary){
+ for(unsigned int i=0;i<1000000;++i){uint8_t status=inb(0x64);if((status&1)&&!!(status&0x20)==auxiliary){*value=inb(0x60);return 1;}}
+ return 0;
+}
+static int gui_mouse_command(uint8_t command){
+ uint8_t response;
+ for(int attempt=0;attempt<3;++attempt){
+  if(!gui_ps2_write_ready())return 0;
+  outb(0x64,0xd4);
+  if(!gui_ps2_write_ready())return 0;
+  outb(0x60,command);
+  if(!gui_ps2_read(&response,1))return 0;
+  if(response==0xfa)return 1;
+  if(response!=0xfe)return 0;
+ }
+ return 0;
+}
+#define GUI_FILES_CAPACITY 128
+#define GUI_FILES_ROWS 8
+static ext4_entry_t gui_files_entries[GUI_FILES_CAPACITY];
+static char gui_files_path[512]="/";
+static int gui_files_count,gui_files_total,gui_files_selected,gui_files_scroll,gui_files_error;
+static void gui_files_refresh(const char *destination){
+ char previous[512];
+ if(!disk_ready){gui_files_error=1;return;}
+ scheduler_critical_enter();
+ if(!ext4_pwd(previous,sizeof(previous))){gui_files_error=1;scheduler_critical_leave();return;}
+ if(!ext4_chdir(gui_files_path)||!ext4_chdir(destination))gui_files_error=1;
+ else if(!ext4_pwd(gui_files_path,sizeof(gui_files_path)))gui_files_error=1;
+ else {
+  int count=ext4_list(gui_files_entries,GUI_FILES_CAPACITY);
+  gui_files_error=count<0;
+  gui_files_total=count<0?0:count;
+  gui_files_count=gui_files_total>GUI_FILES_CAPACITY?GUI_FILES_CAPACITY:gui_files_total;
+  for(int i=1;i<gui_files_count;++i){ext4_entry_t item=gui_files_entries[i];int j=i;
+   while(j>0&&item.directory&&!gui_files_entries[j-1].directory){gui_files_entries[j]=gui_files_entries[j-1];--j;}
+   gui_files_entries[j]=item;
+  }
+  gui_files_selected=0;gui_files_scroll=0;
+ }
+ (void)ext4_chdir(previous);
+ scheduler_critical_leave();
+}
+static void gui_files_select(int delta){
+ if(gui_files_count==0)return;
+ gui_files_selected+=delta;
+ if(gui_files_selected<0)gui_files_selected=0;
+ if(gui_files_selected>=gui_files_count)gui_files_selected=gui_files_count-1;
+ if(gui_files_selected<gui_files_scroll)gui_files_scroll=gui_files_selected;
+ if(gui_files_selected>=gui_files_scroll+GUI_FILES_ROWS)gui_files_scroll=gui_files_selected-GUI_FILES_ROWS+1;
+}
+static void gui_files_open_selected(void){
+ if(gui_files_count>0&&gui_files_entries[gui_files_selected].directory){
+  char name[64];for(int i=0;i<64;++i)name[i]=gui_files_entries[gui_files_selected].name[i];
+  gui_files_refresh(name);
+ }
+}
+#define GUI_EDITOR_CAPACITY 8192
+static char gui_editor_text[GUI_EDITOR_CAPACITY],gui_editor_name[64],gui_editor_path[512];
+static size_t gui_editor_length,gui_editor_cursor,gui_editor_scroll;
+static int gui_editor_dirty,gui_editor_new,gui_editor_ask_close,gui_editor_existing;
+static int gui_editor_maximized,gui_editor_minimized,gui_editor_return_window=2;
+static void gui_editor_bounds(int *x,int *y,int *w,int *h){if(gui_editor_maximized){*x=0;*y=0;*w=(int)gui_width;*h=(int)gui_height-44;}else{*x=(int)gui_width/2-250;*y=(int)gui_height/2-170;*w=500;*h=340;}}
+static int gui_editor_columns(void){int x,y,w,h;gui_editor_bounds(&x,&y,&w,&h);return (w-36)/12;}
+static const char *gui_editor_status;
+static int gui_editor_enter_directory(char previous[512]){
+ return ext4_pwd(previous,512)&&ext4_chdir(gui_editor_path);
+}
+static int gui_editor_open(int create,const char *path,const char *name){
+ char previous[512];uint32_t size=0;uint8_t block[1024];int ok=1;
+ for(int i=0;i<512;++i){gui_editor_path[i]=path[i];if(!path[i])break;}
+ gui_editor_length=gui_editor_cursor=gui_editor_scroll=0;gui_editor_dirty=gui_editor_ask_close=0;gui_editor_new=create;gui_editor_existing=!create;
+ gui_editor_status=create?"DIGITE O NOME E PRESSIONE ENTER":"CTRL S SALVA   ESC VOLTA";
+ if(create){gui_editor_name[0]=0;return 1;}
+ for(int i=0;i<64;++i){gui_editor_name[i]=name[i];if(!name[i])break;}
+ scheduler_critical_enter();
+ if(!gui_editor_enter_directory(previous)){scheduler_critical_leave();return 0;}
+ if(ext4_entry_type(gui_editor_name)!=1||!ext4_read_start(gui_editor_name,&size))ok=0;
+ else {
+  if(size>GUI_EDITOR_CAPACITY)ok=0;
+  for(uint32_t offset=0;ok&&offset<size;offset+=1024){
+   if(!ext4_read_block(offset/1024,block)){ok=0;break;}
+   uint32_t n=size-offset;if(n>1024)n=1024;
+   for(uint32_t i=0;i<n;++i){uint8_t c=block[i];if(c==0||(c<32&&c!='\n'&&c!='\r'&&c!='\t')){ok=0;break;}gui_editor_text[offset+i]=(char)c;}
+  }
+  ext4_read_end();
+ }
+ (void)ext4_chdir(previous);scheduler_critical_leave();
+ if(ok)gui_editor_length=size;
+ return ok;
+}
+static void gui_editor_save(void){
+ char previous[512];int ok=0;
+ if(gui_editor_new){gui_editor_status="INFORME O NOME DO ARQUIVO";return;}
+ scheduler_critical_enter();
+ if(gui_editor_enter_directory(previous)){
+  int type=ext4_entry_type(gui_editor_name);
+  if((gui_editor_existing&&type==1)||(!gui_editor_existing&&type==0))
+   ok=ext4_write(gui_editor_name,(const uint8_t*)gui_editor_text,gui_editor_length);
+  (void)ext4_chdir(previous);
+ }
+ scheduler_critical_leave();
+ if(ok){gui_editor_existing=1;gui_editor_dirty=0;gui_editor_ask_close=0;gui_editor_status="ARQUIVO SALVO";}
+ else gui_editor_status="ERRO AO SALVAR";
+}
+static int gui_editor_close(void){
+ if(gui_editor_dirty&&!gui_editor_ask_close){gui_editor_ask_close=1;gui_editor_status="NAO SALVO: ESC NOVAMENTE DESCARTA";return 0;}
+ gui_editor_ask_close=0;gui_editor_minimized=0;gui_editor_maximized=0;if(gui_editor_return_window==2)gui_files_refresh(".");return 1;
+}
+static void gui_editor_draw(int x,int y,int w,int h){
+ int columns=(w-36)/12,rows=(h-96)/18;
+ gui_text(x+15,y+41,gui_editor_new?"NOVO ARQUIVO:":"ARQUIVO:",0x00647890,1);
+ gui_text(x+105,y+41,gui_editor_name,0x00263d66,1);
+ gui_text(x+15,y+h-19,gui_editor_status,0x00647890,1);
+ if(gui_editor_new)return;
+ int row=0,col=0,cursor_row=0,cursor_col=0;
+ for(size_t i=0;i<=gui_editor_length;++i){
+  if(i==gui_editor_cursor){cursor_row=row;cursor_col=col;}
+  if(i==gui_editor_length)break;
+  unsigned char c=(unsigned char)gui_editor_text[i];
+  if(c=='\n'){++row;col=0;}else if(c!='\r'){if(++col>=columns){++row;col=0;}}
+ }
+ if(cursor_row<(int)gui_editor_scroll)gui_editor_scroll=(size_t)cursor_row;
+ if(cursor_row>=(int)gui_editor_scroll+rows)gui_editor_scroll=(size_t)(cursor_row-rows+1);
+ row=col=0;
+ for(size_t i=0;i<gui_editor_length;++i){unsigned char c=(unsigned char)gui_editor_text[i];
+  if(c=='\n'){++row;col=0;continue;}if(c=='\r')continue;
+  if(row>=(int)gui_editor_scroll&&row<(int)gui_editor_scroll+rows)gui_char(x+18+col*12,y+67+(row-(int)gui_editor_scroll)*18,(c>=32&&c<127)?(char)c:'?',0x00263d66,2);
+  if(++col>=columns){++row;col=0;}
+ }
+ gui_rect(x+18+cursor_col*12,y+67+(cursor_row-(int)gui_editor_scroll)*18,2,14,0x00263d66);
+}
+static void gui_editor_key(char key){
+ if(gui_editor_new){size_t n=0;while(gui_editor_name[n])++n;
+  if(key=='\b'&&n)gui_editor_name[n-1]=0;
+  else if(key=='\n'&&n&&!streq(gui_editor_name,".")&&!streq(gui_editor_name,"..")){
+   char previous[512];int exists=1;scheduler_critical_enter();
+   if(gui_editor_enter_directory(previous)){exists=ext4_entry_type(gui_editor_name);(void)ext4_chdir(previous);}scheduler_critical_leave();
+   if(exists)gui_editor_status="NOME JA EXISTE OU DISCO INDISPONIVEL";
+   else {gui_editor_new=0;gui_editor_dirty=1;gui_editor_status="CTRL S SALVA   ESC VOLTA";}
+  }else if((uint8_t)key>=32&&(uint8_t)key<127&&key!='/'&&n<63){gui_editor_name[n]=key;gui_editor_name[n+1]=0;}
+  return;
+ }
+ gui_editor_ask_close=0;
+ if(key==19){gui_editor_save();return;}
+ if((uint8_t)key==0x82){if(gui_editor_cursor)--gui_editor_cursor;return;}
+ if((uint8_t)key==0x83){if(gui_editor_cursor<gui_editor_length)++gui_editor_cursor;return;}
+ if((uint8_t)key==0x80||(uint8_t)key==0x81){
+  int columns=gui_editor_columns();
+  int row=0,col=0,target_row,target_col;size_t best=gui_editor_cursor;int best_distance=1000;
+  for(size_t i=0;i<gui_editor_cursor;++i){unsigned char c=(unsigned char)gui_editor_text[i];if(c=='\n'){++row;col=0;}else if(c!='\r'&&++col>=columns){++row;col=0;}}
+  target_row=row+((uint8_t)key==0x80?-1:1);target_col=col;row=col=0;
+  if(target_row<0)return;
+  for(size_t i=0;i<=gui_editor_length;++i){
+   if(row==target_row){int distance=col-target_col;if(distance<0)distance=-distance;if(distance<best_distance){best=i;best_distance=distance;}}
+   if(i==gui_editor_length||row>target_row)break;
+   unsigned char c=(unsigned char)gui_editor_text[i];if(c=='\n'){++row;col=0;}else if(c!='\r'&&++col>=columns){++row;col=0;}
+  }
+  gui_editor_cursor=best;return;
+ }
+ if(key=='\b'){if(!gui_editor_cursor)return;--gui_editor_cursor;for(size_t i=gui_editor_cursor;i+1<gui_editor_length;++i)gui_editor_text[i]=gui_editor_text[i+1];--gui_editor_length;}
+ else if((uint8_t)key==0x86){if(gui_editor_cursor==gui_editor_length)return;for(size_t i=gui_editor_cursor;i+1<gui_editor_length;++i)gui_editor_text[i]=gui_editor_text[i+1];--gui_editor_length;}
+ else if(key=='\n'||((uint8_t)key>=32&&(uint8_t)key<127)){
+  if(gui_editor_length==GUI_EDITOR_CAPACITY){gui_editor_status="LIMITE DE 8192 BYTES";return;}
+  for(size_t i=gui_editor_length;i>gui_editor_cursor;--i)gui_editor_text[i]=gui_editor_text[i-1];
+  gui_editor_text[gui_editor_cursor++]=key;++gui_editor_length;
+ }else return;
+ gui_editor_dirty=1;gui_editor_status="ALTERADO   CTRL S SALVA";
+}
+static void gui_files_draw(int x,int y){
+ gui_rect(x+4,y+32,125,304,0x00e9eff8);
+ gui_text(x+18,y+48,"LOCAIS",0x00647890,1);
+ gui_text(x+18,y+70,"INICIO",0x00263d66,2);
+ gui_text(x+18,y+100,"VOLTAR",0x00263d66,2);
+ gui_text(x+18,y+142,"SETAS",0x00647890,1);
+ gui_text(x+18,y+158,"ENTER ABRE",0x00647890,1);
+ gui_text(x+18,y+174,"BACKSPACE VOLTA",0x00647890,1);
+ gui_text(x+18,y+190,"F4 NOVO TEXTO",0x00647890,1);
+ gui_rect(x+129,y+32,367,33,0x00f3f6fb);
+ gui_text(x+141,y+42,"PASTA:",0x00647890,1);
+ char path[40];int n=0;while(gui_files_path[n]&&n<39){path[n]=gui_files_path[n];++n;}path[n]=0;
+ gui_text(x+187,y+42,path,0x00263d66,1);
+ if(gui_files_error){gui_text(x+145,y+84,"DISCO OU PASTA INDISPONIVEL",0x00b83b3b,1);return;}
+ if(!gui_files_count)gui_text(x+145,y+84,"PASTA VAZIA",0x00647890,1);
+ for(int row=0;row<GUI_FILES_ROWS;++row){int index=gui_files_scroll+row;if(index>=gui_files_count)break;
+  int ry=y+70+row*27;if(index==gui_files_selected)gui_rect(x+135,ry,352,25,0x00c4d8f0);
+  if(gui_files_entries[index].directory){gui_rect(x+144,ry+6,20,14,0x00d5a33f);gui_rect(x+145,ry+4,9,4,0x00d5a33f);}
+  else {gui_rect(x+147,ry+4,14,18,0x0092a5bd);gui_rect(x+149,ry+6,10,14,0x00ffffff);}
+  char name[38];int j=0;while(gui_files_entries[index].name[j]&&j<37){name[j]=gui_files_entries[index].name[j];++j;}name[j]=0;
+  gui_text(x+174,ry+8,name,0x00263d66,1);
+ }
+ if(gui_files_total>GUI_FILES_CAPACITY)gui_text(x+140,y+306,"LISTA LIMITADA A 128 ITENS",0x00b83b3b,1);
+}
+static void gui_mouse_init(void){
+ uint8_t cfg;
+ gui_mouse_available=0;gui_mouse_packet_pos=0;gui_mouse_buttons=0;
+ if(!gui_ps2_write_ready())return;
+ outb(0x64,0xa8);
+ if(!gui_ps2_write_ready())return;
+ outb(0x64,0x20);
+ if(!gui_ps2_read(&cfg,0))return;
+ cfg=(uint8_t)((cfg|2)&~0x20);
+ if(!gui_ps2_write_ready())return;
+ outb(0x64,0x60);
+ if(!gui_ps2_write_ready())return;
+ outb(0x60,cfg);
+ if(!gui_mouse_command(0xf6)||!gui_mouse_command(0xf4))return;
+ gui_mouse_available=1;
+}
+static int gui_mouse_poll(void){
+ int clicked=0;
+ while(inb(0x64)&1){
+  uint8_t status=inb(0x64);if(!(status&0x20))break;
+  uint8_t v=inb(0x60);
+  if(!gui_mouse_packet_pos&&!(v&8))continue;
+  gui_mouse_packet[gui_mouse_packet_pos++]=v;
+  if(gui_mouse_packet_pos==3){
+   gui_mouse_packet_pos=0;uint8_t flags=gui_mouse_packet[0];
+   int old=gui_mouse_buttons;gui_mouse_buttons=flags&7;
+   if(!(flags&0xc0)){
+    int dx=(int)gui_mouse_packet[1]-(flags&0x10?256:0);
+    int dy=(int)gui_mouse_packet[2]-(flags&0x20?256:0);
+    gui_mouse_x+=dx;gui_mouse_y-=dy;
+    if(gui_mouse_x<0)gui_mouse_x=0;
+    if(gui_mouse_y<0)gui_mouse_y=0;
+    if(gui_mouse_x>=(int)gui_width)gui_mouse_x=gui_width-1;
+    if(gui_mouse_y>=(int)gui_height)gui_mouse_y=gui_height-1;
+   }
+   if((gui_mouse_buttons&1)&&!(old&1))clicked=1;
+  }
+ }
+ return clicked;
+}
+static void gui_window(int x,int y,int w,int h,const char*title,int terminal){gui_rect(x,y,w,h,0x00e6edf7);gui_rect(x,y,w,28,0x00263d66);gui_text(x+10,y+7,title,0x00ffffff,2);gui_rect(x+w-30,y+4,24,20,0x00b83b3b);gui_char(x+w-24,y+8,'X',0x00ffffff,1);if(terminal){gui_rect(x+w-58,y+4,24,20,0x004b6d9d);gui_rect(x+w-53,y+8,14,12,0x00ffffff);gui_rect(x+w-51,y+10,10,8,0x004b6d9d);gui_rect(x+w-86,y+4,24,20,0x004b6d9d);gui_rect(x+w-81,y+17,14,2,0x00ffffff);}gui_rect(x+4,y+32,w-8,h-36,0x00ffffff);}
 static void gui_draw(int menu,int window){
  gui_rect(0,0,gui_width,gui_height,0x003a76b4);for(int y=40;y<(int)gui_height-50;y+=48)for(int x=40;x<(int)gui_width-40;x+=48)gui_rect(x,y,2,2,0x004681ba);
- if(window){gui_window((int)gui_width/2-250,(int)gui_height/2-170,500,340,window==1?"TERMINAL":window==2?"ARQUIVOS":"SOBRE O MAIOS");if(window==1){gui_text((int)gui_width/2-220,(int)gui_height/2-115,"DIGITE COMANDOS E PRESSIONE ENTER",0x00263d66,2);gui_terminal_x=0;gui_terminal_y=0;}else if(window==2){gui_text((int)gui_width/2-220,(int)gui_height/2-115,"NAVEGUE PELOS ARQUIVOS NO TERMINAL",0x00263d66,2);gui_text((int)gui_width/2-220,(int)gui_height/2-75,"USE LS, CD E CAT",0x00263d66,2);}else{gui_text((int)gui_width/2-220,(int)gui_height/2-115,"MAIOS - SISTEMA OPERACIONAL EXPERIMENTAL",0x00263d66,2);gui_text((int)gui_width/2-220,(int)gui_height/2-75,"AMBIENTE GRAFICO INICIAL",0x00263d66,2);}}
- gui_rect(0,(int)gui_height-44,gui_width,44,0x00152136);gui_rect(8,(int)gui_height-39,122,34,0x002b5797);gui_text(24,(int)gui_height-29,"INICIAR",0x00ffffff,2);gui_clock_draw();
+ if(window){int wx=(int)gui_width/2-250,wy=(int)gui_height/2-170,ww=500,wh=340;if(window==1)gui_terminal_bounds(&wx,&wy,&ww,&wh);else if(window==4)gui_editor_bounds(&wx,&wy,&ww,&wh);gui_window(wx,wy,ww,wh,window==1?"TERMINAL":window==2?"ARQUIVOS":window==4?"EDITOR DE TEXTO":"SOBRE O MAIOS",(window==1||window==4));if(window==1){gui_text(wx+30,wy+55,"F2 MAXIMIZA  F3 MINIMIZA",0x00263d66,2);gui_terminal_x=0;gui_terminal_y=0;for(size_t i=0;i<gui_terminal_history_length;++i)gui_console_render_char(gui_terminal_history[i]);}else if(window==2){gui_files_draw(wx,wy);}else if(window==4){gui_editor_draw(wx,wy,ww,wh);}else{gui_text((int)gui_width/2-220,(int)gui_height/2-115,"MAIOS - SISTEMA OPERACIONAL EXPERIMENTAL",0x00263d66,2);gui_text((int)gui_width/2-220,(int)gui_height/2-75,"AMBIENTE GRAFICO INICIAL",0x00263d66,2);}}
+ gui_rect(0,(int)gui_height-44,gui_width,44,0x00152136);gui_rect(8,(int)gui_height-39,122,34,0x002b5797);gui_text(24,(int)gui_height-29,"INICIAR",0x00ffffff,2);if(window==1||gui_terminal_minimized){gui_rect(140,(int)gui_height-39,132,34,gui_terminal_minimized?0x004b6d9d:0x006388bb);gui_text(150,(int)gui_height-29,"TERMINAL",0x00ffffff,2);}if(window==4||gui_editor_minimized){gui_rect(280,(int)gui_height-39,116,34,gui_editor_minimized?0x004b6d9d:0x006388bb);gui_text(292,(int)gui_height-29,"EDITOR",0x00ffffff,2);}gui_clock_draw();
  if(menu){int top=(int)gui_height-250;gui_rect(8,top,220,205,0x00e6edf7);gui_rect(8,top,220,30,0x00263d66);gui_text(20,top+9,"MENU INICIAR",0x00ffffff,2);gui_rect(14,top+37+gui_menu_selection*35,208,31,0x00c4d8f0);gui_text(24,(int)gui_height-200,"TERMINAL",0x00263d66,2);gui_text(24,(int)gui_height-165,"ARQUIVOS",0x00263d66,2);gui_text(24,(int)gui_height-130,"SOBRE",0x00263d66,2);gui_text(24,(int)gui_height-95,"FECHAR JANELA",0x00263d66,2);}
  gui_cursor_draw();
 }
@@ -459,27 +810,91 @@ static void win_desktop(void){
  char command[INPUT_SIZE];size_t command_length=0;int old_x=gui_mouse_x,old_y=gui_mouse_y;
  for(;;){
   int click=gui_mouse_poll();
-  if(click){int x=gui_mouse_x,y=gui_mouse_y;int wx=(int)gui_width/2-250,wy=(int)gui_height/2-170;if(window&&x>=wx+470&&y>=wy&&y<wy+28){window=0;menu=0;gui_terminal_active=0;command_length=0;}else if(y>=(int)gui_height-44&&x<140){menu=!menu;if(menu)gui_menu_selection=0;}else if(menu&&x<235&&y>(int)gui_height-225){if(y>(int)gui_height-112)gui_menu_selection=3;else if(y>(int)gui_height-147)gui_menu_selection=2;else if(y>(int)gui_height-182)gui_menu_selection=1;else gui_menu_selection=0;window=gui_menu_selection==0?1:gui_menu_selection==1?2:gui_menu_selection==2?3:0;menu=0;command_length=0;gui_terminal_active=window==1;}gui_cursor_restore();gui_draw(menu,window);if(gui_terminal_active){gui_text((int)gui_width/2-220,(int)gui_height/2-95,"MAIOS:/#",0x00263d66,2);gui_terminal_x=8;}old_x=gui_mouse_x;old_y=gui_mouse_y;}
+  if(click){
+   int x=gui_mouse_x,y=gui_mouse_y,wx=(int)gui_width/2-250,wy=(int)gui_height/2-170,ww=500,wh=340;
+   if(window==1)gui_terminal_bounds(&wx,&wy,&ww,&wh);else if(window==4)gui_editor_bounds(&wx,&wy,&ww,&wh);
+   if(window&&x>=wx+ww-30&&x<wx+ww&&y>=wy&&y<wy+28){if(window==4){if(gui_editor_close()){window=gui_editor_return_window;if(window==1){gui_terminal_active=1;gui_terminal_minimized=0;}}}else {if(window==1){command_length=0;gui_terminal_history_length=0;gui_terminal_maximized=0;gui_terminal_minimized=0;}window=0;menu=0;gui_terminal_active=0;}}
+   else if(window==4&&x>=wx+ww-86&&x<wx+ww-58&&y>=wy&&y<wy+28){window=0;gui_editor_minimized=1;}
+   else if(window==4&&x>=wx+ww-58&&x<wx+ww-30&&y>=wy&&y<wy+28){gui_editor_maximized=!gui_editor_maximized;}
+   else if(window==1&&x>=wx+ww-86&&x<wx+ww-58&&y>=wy&&y<wy+28){window=0;menu=0;gui_terminal_active=0;gui_terminal_minimized=1;}
+   else if(window==2&&x>=wx+4&&x<wx+129&&y>=wy+62&&y<wy+93){gui_files_refresh("/");}
+   else if(window==2&&x>=wx+4&&x<wx+129&&y>=wy+93&&y<wy+123){gui_files_refresh("..");}
+   else if(window==2&&x>=wx+135&&x<wx+487&&y>=wy+70&&y<wy+70+GUI_FILES_ROWS*27){int index=gui_files_scroll+(y-wy-70)/27;if(index<gui_files_count){if(index==gui_files_selected){if(gui_files_entries[index].directory)gui_files_open_selected();else if(!gui_editor_minimized&&gui_editor_open(0,gui_files_path,gui_files_entries[gui_files_selected].name)){gui_editor_return_window=2;window=4;}}else gui_files_selected=index;}}
+   else if(window==1&&x>=wx+ww-58&&x<wx+ww-30&&y>=wy&&y<wy+28){gui_terminal_maximized=!gui_terminal_maximized;}
+   else if(y>=(int)gui_height-44&&x>=280&&x<396&&(window==4||gui_editor_minimized)){if(window==4){window=0;gui_editor_minimized=1;}else{if(gui_terminal_active){gui_terminal_active=0;gui_terminal_minimized=1;}window=4;gui_editor_minimized=0;}menu=0;}
+   else if(y>=(int)gui_height-44&&x>=140&&x<272&&(window==1||gui_terminal_minimized)){if(window==4)gui_editor_minimized=1;if(gui_terminal_minimized){window=1;gui_terminal_active=1;gui_terminal_minimized=0;}else{window=0;gui_terminal_active=0;gui_terminal_minimized=1;}menu=0;}
+   else if(y>=(int)gui_height-44&&x<140){if(window==4){gui_editor_minimized=1;window=0;}menu=!menu;if(menu)gui_menu_selection=0;}
+   else if(menu&&x<235&&y>(int)gui_height-225){if(y>(int)gui_height-112)gui_menu_selection=3;else if(y>(int)gui_height-147)gui_menu_selection=2;else if(y>(int)gui_height-182)gui_menu_selection=1;else gui_menu_selection=0;window=gui_menu_selection==0?1:gui_menu_selection==1?2:gui_menu_selection==2?3:0;menu=0;if(!gui_terminal_minimized)command_length=0;gui_terminal_active=window==1;if(window==2)gui_files_refresh(".");if(gui_terminal_active)gui_terminal_minimized=0;if(gui_terminal_active&&!gui_terminal_history_length)gui_terminal_prompt();}
+   gui_cursor_restore();gui_draw(menu,window);old_x=gui_mouse_x;old_y=gui_mouse_y;
+  }
   if(old_x!=gui_mouse_x||old_y!=gui_mouse_y){gui_cursor_restore();old_x=gui_mouse_x;old_y=gui_mouse_y;gui_cursor_draw();}
   if ((scheduler_ticks() % 100) == 0) { gui_cursor_restore(); gui_clock_draw(); gui_cursor_draw(); }
   if((inb(0x64)&1)&&!(inb(0x64)&0x20)){
    char key=read_key();
-   if((uint8_t)key==0x1b){if(window){gui_terminal_active=0;window=0;gui_draw(menu,window);}else break;}
+   if((uint8_t)key==0x8b && window==4){gui_editor_maximized=!gui_editor_maximized;gui_cursor_restore();gui_draw(menu,window);}
+   else if((uint8_t)key==0x8c && window==4){window=0;gui_editor_minimized=1;gui_cursor_restore();gui_draw(menu,window);}
+   else if((uint8_t)key==0x8c && window==0 && gui_editor_minimized){window=4;gui_editor_minimized=0;gui_cursor_restore();gui_draw(menu,window);}
+   else if((uint8_t)key==0x8c && window!=4 && (gui_terminal_active||gui_terminal_minimized)){if(gui_terminal_minimized){window=1;gui_terminal_active=1;gui_terminal_minimized=0;}else{window=0;gui_terminal_active=0;gui_terminal_minimized=1;}menu=0;gui_cursor_restore();gui_draw(menu,window);}
+   else if((uint8_t)key==0x8b && gui_terminal_active){gui_terminal_maximized=!gui_terminal_maximized;gui_cursor_restore();gui_draw(menu,window);}
+   else if((uint8_t)key==0x1b && window==4){if(gui_editor_close()){window=gui_editor_return_window;if(window==1){gui_terminal_active=1;gui_terminal_minimized=0;}}gui_cursor_restore();gui_draw(menu,window);}
+   else if((uint8_t)key==0x1b && !window && gui_editor_minimized){window=4;gui_editor_minimized=0;gui_cursor_restore();gui_draw(menu,window);}
+   else if((uint8_t)key==0x1b){if(window){if(window==1){gui_terminal_history_length=0;gui_terminal_maximized=0;command_length=0;}gui_terminal_active=0;window=0;gui_draw(menu,window);}else break;}
+   else if(window==4&&!menu){gui_editor_key(key);gui_cursor_restore();gui_draw(menu,window);}
+   else if(window==2&&!menu){
+    if((uint8_t)key==0x80)gui_files_select(-1);
+    else if((uint8_t)key==0x81)gui_files_select(1);
+    else if(key=='\n'){if(gui_files_count&&gui_files_entries[gui_files_selected].directory)gui_files_open_selected();else if(gui_files_count&&!gui_editor_minimized&&gui_editor_open(0,gui_files_path,gui_files_entries[gui_files_selected].name)){gui_editor_return_window=2;window=4;}}
+    else if((uint8_t)key==0x8d){if(!gui_editor_minimized&&gui_editor_open(1,gui_files_path,0)){gui_editor_return_window=2;window=4;}}
+    else if(key=='\b')gui_files_refresh("..");
+    gui_cursor_restore();gui_draw(menu,window);
+   }
    else if(gui_terminal_active){
-    if(key=='\n'){put_char('\n');command[command_length]=0;execute_command(command);command_length=0;gui_terminal_x=0;gui_terminal_y+=18;gui_text((int)gui_width/2-220,(int)gui_height/2-95+gui_terminal_y,"MAIOS:/#",0x00263d66,2);gui_terminal_x=8;}
+    if(key=='\n'){
+     put_char('\n');command[command_length]=0;
+     if(streq(command,"edit")||starts_with(command,"edit ")){
+      const char *arg=command+4;while(*arg==' ')++arg;
+      char resolved[512],previous[512],name[64];int ok=0;
+      if(!*arg)print("Uso: edit ARQUIVO\n");
+      else if(gui_editor_minimized)print("Restaure ou feche o editor aberto.\n");
+      else if(!disk_ready)print("Disco indisponivel.\n");
+      else if(!ext4_resolve_path(arg,resolved,sizeof(resolved),1))print("Caminho invalido.\n");
+      else {
+       size_t len=0,slash=0;while(resolved[len]){if(resolved[len]=='/')slash=len;++len;}
+       size_t n=len-slash-1;
+       if(!n||n>=sizeof(name))print("Nome de arquivo invalido.\n");
+       else {for(size_t i=0;i<n;++i)name[i]=resolved[slash+1+i];name[n]=0;if(slash==0)resolved[1]=0;else resolved[slash]=0;
+        scheduler_critical_enter();
+        if(ext4_pwd(previous,sizeof(previous))&&ext4_chdir(resolved)){
+         int type=ext4_entry_type(name);(void)ext4_chdir(previous);
+         if(type==1)ok=gui_editor_open(0,resolved,name);
+         else if(type==0){ok=gui_editor_open(1,resolved,0);if(ok){for(size_t i=0;i<=n;++i)gui_editor_name[i]=name[i];gui_editor_new=0;gui_editor_dirty=1;gui_editor_status="CTRL S SALVA   ESC VOLTA";}}
+        }
+        scheduler_critical_leave();
+        if(!ok)print("Nao foi possivel abrir o arquivo no editor.\n");
+       }
+      }
+      gui_console_char('\n');gui_terminal_prompt();
+      if(ok){gui_editor_return_window=1;gui_terminal_active=0;gui_terminal_minimized=1;window=4;gui_cursor_restore();gui_draw(menu,window);}
+     }else {execute_command(command);gui_console_char('\n');gui_terminal_prompt();}
+     command_length=0;
+    }
+    else if(key=='\t'){
+     size_t first=0;while(first<command_length&&command[first]!=' ')++first;
+     command_length=first<command_length?autocomplete_argument(command,command_length):autocomplete_command(command,command_length);
+    }
     else if(key=='\b'&&command_length){--command_length;put_char('\b');}
     else if((uint8_t)key>=0x20&&(uint8_t)key<0x7f&&command_length<sizeof(command)-1){command[command_length++]=key;put_char(key);}
    }else if(menu&&((uint8_t)key==0x80||(uint8_t)key==0x81)){gui_menu_selection=(gui_menu_selection+((uint8_t)key==0x80?3:1))%4;}
    else if(key=='\n'){
     if(!menu){menu=1;gui_menu_selection=0;}
-    else{window=gui_menu_selection==0?1:gui_menu_selection==1?2:gui_menu_selection==2?3:0;menu=0;command_length=0;gui_terminal_active=window==1;if(gui_terminal_active){gui_draw(menu,window);gui_text((int)gui_width/2-220,(int)gui_height/2-95,"MAIOS:/#",0x00263d66,2);gui_terminal_x=8;}}
+    else{window=gui_menu_selection==0?1:gui_menu_selection==1?2:gui_menu_selection==2?3:0;menu=0;if(!gui_terminal_minimized)command_length=0;gui_terminal_active=window==1;if(window==2)gui_files_refresh(".");if(gui_terminal_active){gui_terminal_minimized=0;if(!gui_terminal_history_length)gui_terminal_prompt();gui_draw(menu,window);}}
    }
    if(!gui_terminal_active)gui_draw(menu,window);
   }
   if(serial_console_ready&&(inb(0x3FD)&1)){if(inb(0x3F8)==27)break;}
   __asm__ volatile("hlt");
  }
- gui_terminal_active=0;
+ gui_terminal_active=0;gui_terminal_minimized=0;
  gui_fb=0;clear_screen();print("Desktop encerrado.\n");
 }
 
@@ -693,7 +1108,14 @@ int maios_python_read_char(void)
 
 void maios_python_write_char(char value)
 {
-    if (background_python_state == 1) return;
+    if (background_python_state == 1) {
+        if (background_python_kind == 1 && django_perf_running) {
+            django_perf_output[django_perf_output_next] = value;
+            django_perf_output_next = (django_perf_output_next + 1) % sizeof(django_perf_output);
+            if (django_perf_output_size < sizeof(django_perf_output)) ++django_perf_output_size;
+        }
+        return;
+    }
     put_char(value);
 }
 
@@ -743,9 +1165,9 @@ static size_t autocomplete_command(char *input, size_t length)
 {
     static const char *commands[] = {
         "about", "cat", "cd", "clear", "date", "delete", "dhcp", "dns", "echo",
-        "git", "halt", "help", "https", "https-post", "https-save",
+        "git", "halt", "help", "https", "https-post", "https-save", "edit",
         "ifconfig", "ls", "mkdir", "mv", "parallel", "ping", "pwd",
-        "django-admin", "python", "python-stop", "reboot", "rm", "rmdir", "sqlite3",
+        "django-admin", "django-perf", "python", "python-stop", "reboot", "rm", "rmdir", "sqlite3",
         "tasks", "tcp", "time", "touch", "write", "curl", "run", "vi", "win"
     };
     size_t token_length = 0;
@@ -757,6 +1179,7 @@ static size_t autocomplete_command(char *input, size_t length)
     const char *first = 0;
     size_t matches = 0;
     for (size_t i = 0; i < count; ++i) {
+        if (!gui_terminal_active && streq(commands[i], "edit")) continue;
         if (starts_with(commands[i], input)) {
             if (!first) first = commands[i];
             ++matches;
@@ -766,6 +1189,7 @@ static size_t autocomplete_command(char *input, size_t length)
 
     size_t common = str_length(first);
     for (size_t i = 0; i < count; ++i) {
+        if (!gui_terminal_active && streq(commands[i], "edit")) continue;
         if (!starts_with(commands[i], input)) continue;
         size_t j = token_length;
         while (j < common && commands[i][j] == first[j]) ++j;
@@ -782,6 +1206,7 @@ static size_t autocomplete_command(char *input, size_t length)
     } else if (matches > 1) {
         put_char('\n');
         for (size_t i = 0; i < count; ++i) {
+            if (!gui_terminal_active && streq(commands[i], "edit")) continue;
             if (!starts_with(commands[i], input)) continue;
             print(commands[i]);
             put_char(' ');
@@ -798,16 +1223,35 @@ static size_t autocomplete_argument(char *input, size_t length)
     size_t token_start = 0;
     for (size_t i = 0; i < length; ++i)
         if (input[i] == ' ') token_start = i + 1;
-    if (token_start == 0 || token_start == length || !disk_ready) return length;
+    if (token_start == 0 || !disk_ready) return length;
 
-    size_t prefix_length = length - token_start;
+    size_t basename_start = token_start;
+    for (size_t i = token_start; i < length; ++i)
+        if (input[i] == '/') basename_start = i + 1;
+    size_t prefix_length = length - basename_start;
     if (prefix_length >= 64) return length;
     char prefix[64];
-    for (size_t i = 0; i < prefix_length; ++i) prefix[i] = input[token_start + i];
+    for (size_t i = 0; i < prefix_length; ++i) prefix[i] = input[basename_start + i];
     prefix[prefix_length] = '\0';
 
     ext4_entry_t entries[64];
-    int count = ext4_list(entries, sizeof(entries) / sizeof(entries[0]));
+    int count = -1;
+    if (basename_start == token_start) {
+        count = ext4_list(entries, sizeof(entries) / sizeof(entries[0]));
+    } else {
+        size_t dir_length = basename_start - token_start;
+        char directory[512], previous[512];
+        if (dir_length >= sizeof(directory)) return length;
+        for (size_t i = 0; i < dir_length; ++i) directory[i] = input[token_start + i];
+        directory[dir_length] = '\0';
+        scheduler_critical_enter();
+        if (ext4_pwd(previous, sizeof(previous))) {
+            if (ext4_chdir(directory))
+                count = ext4_list(entries, sizeof(entries) / sizeof(entries[0]));
+            (void)ext4_chdir(previous);
+        }
+        scheduler_critical_leave();
+    }
     if (count <= 0) return length;
     const ext4_entry_t *first = 0;
     size_t matches = 0;
@@ -1379,6 +1823,7 @@ static void show_help(void)
         "  django-admin startproject NOME cria um projeto Django",
         "  django-admin startapp NOME cria uma aplicacao Django",
         "  django-admin runserver [&] inicia o servidor Django",
+        "  django-perf mostra o tempo de inicializacao Django",
         "  python-stop encerra um servidor Python em segundo plano",
         "  vi [ARQUIVO] abre /usr/bin/vim",
         "  parallel   executa duas tarefas concorrentes",
@@ -1457,6 +1902,25 @@ static void show_date_time(void)
         print("Data do relogio RTC invalida.\n");
         return;
     }
+    int local_hour = (int)hour + LOCAL_UTC_OFFSET_HOURS;
+    if (local_hour < 0) {
+        local_hour += 24;
+        if (--day == 0) {
+            if (--month == 0) { month = 12; --full_year; }
+            static const uint8_t days_in_month[] = {31,28,31,30,31,30,31,31,30,31,30,31};
+            day = days_in_month[month - 1];
+            if (month == 2 && (full_year % 4 == 0) &&
+                (full_year % 100 != 0 || full_year % 400 == 0)) ++day;
+        }
+    } else if (local_hour >= 24) {
+        local_hour -= 24;
+        static const uint8_t days_in_month[] = {31,28,31,30,31,30,31,31,30,31,30,31};
+        unsigned int limit = days_in_month[month - 1];
+        if (month == 2 && (full_year % 4 == 0) &&
+            (full_year % 100 != 0 || full_year % 400 == 0)) ++limit;
+        if (++day > limit) { day = 1; if (++month > 12) { month = 1; ++full_year; } }
+    }
+    hour = (uint8_t)local_hour;
     print_two_digits(day); put_char('/');
     print_two_digits(month); put_char('/');
     put_char((char)('0' + (full_year / 1000) % 10));
@@ -1649,6 +2113,8 @@ static void execute_command(char *command)
         show_help();
     } else if (streq(command, "date") || streq(command, "time")) {
         show_date_time();
+    } else if (streq(command, "django-perf")) {
+        django_perf_report();
     } else if (streq(command, "pacman -Q") || streq(command, "pacman -Qq")) {
         if (!disk_ready) print("Disco indisponivel.\n");
         else {
@@ -1780,21 +2246,31 @@ static void execute_command(char *command)
                 print("Uso: django-admin runserver [OPCOES] &\n");
             } else {
                 background_django_arguments[length] = '\0';
+                if (streq(arguments[1], "runserver")) django_perf_begin();
                 background_python_kind = 1;
                 background_python_stop = 0;
                 background_python_state = 1;
                 if (task_create(background_python_worker, 0) < 0) {
                     background_python_state = 0;
                     background_python_kind = 0;
+                    if (django_perf_running) { django_perf_end = scheduler_ticks(); django_perf_running = 0; }
                     print("Nao foi possivel criar a tarefa Django.\n");
                 } else {
                     print("django-admin iniciado em segundo plano. Use python-stop para encerra-lo.\n");
                 }
             }
         }
-        else if (maios_cpython_initialize() < 0) print("Nao foi possivel iniciar o CPython.\n");
-        else if (maios_cpython_django_admin(count, arguments) != 0)
-            print("django-admin terminou com erro.\n");
+        else {
+            int measured = streq(arguments[1], "runserver");
+            if (measured) django_perf_begin();
+            if (maios_cpython_initialize() < 0) print("Nao foi possivel iniciar o CPython.\n");
+            else {
+                if (measured) maios_django_perf_stage(1);
+                if (maios_cpython_django_admin(count, arguments) != 0)
+                    print("django-admin terminou com erro.\n");
+            }
+            if (measured) { django_perf_end = scheduler_ticks(); django_perf_running = 0; django_perf_report(); }
+        }
     } else if (streq(command, "sqlite3") || starts_with(command, "sqlite3 ")) {
         const char *filename = streq(command, "sqlite3") ? "maios.db" : command + 8;
         if (!disk_ready) print("Disco indisponivel.\n");
@@ -2178,7 +2654,7 @@ static const char shift_keymap[128] = {
 };
 
 static const char altgr_keymap[128] = {
-    [0x03]='@',[0x10]='\\',[0x11]='|',[0x1B]='[',[0x2B]=']',
+    [0x03]='@',[0x10]='@',[0x11]='|',[0x1B]='[',[0x2B]=']',
     [0x35]='?',[0x56]='|'
 };
 
@@ -2187,7 +2663,7 @@ static char read_key(void)
     static uint8_t left_shift, right_shift, left_control, right_control, altgr, caps_lock, extended;
     static uint8_t serial_pending[4], serial_pending_offset, serial_pending_length;
     for (;;) {
-        if (gui_fb) (void)gui_mouse_poll();
+        if (gui_fb && (inb(0x64) & 0x21) == 0x21) return 0;
         if (network_stack_ready && !maios_background_server_active()) net_poll();
         /* run-grub connects COM1 to the host terminal; pass its typed bytes
            through directly so Linux programs can read from the visible console. */
@@ -2236,13 +2712,16 @@ static char read_key(void)
             extended = 0;
             uint8_t released = (scan & 0x80) != 0;
             uint8_t code = scan & 0x7F;
-            if (!is_extended && code == 0x2A) { left_shift = !released; continue; }
-            if (!is_extended && code == 0x36) { right_shift = !released; continue; }
-            if (!is_extended && code == 0x1D) { left_control = !released; continue; }
-            if (is_extended && code == 0x1D) { right_control = !released; continue; }
-            if (is_extended && code == 0x38) { altgr = !released; continue; }
-            if (!is_extended && code == 0x3A && !released) { caps_lock = !caps_lock; continue; }
-            if (released) continue;
+            if (!is_extended && code == 0x2A) { left_shift = !released; if(gui_fb)return 0; continue; }
+            if (!is_extended && code == 0x36) { right_shift = !released; if(gui_fb)return 0; continue; }
+            if (!is_extended && code == 0x1D) { left_control = !released; if(gui_fb)return 0; continue; }
+            if (is_extended && code == 0x1D) { right_control = !released; if(gui_fb)return 0; continue; }
+            if (is_extended && code == 0x38) { altgr = !released; if(gui_fb)return 0; continue; }
+            if (!is_extended && code == 0x3A && !released) { caps_lock = !caps_lock; if(gui_fb)return 0; continue; }
+            if (released) { if(gui_fb)return 0; continue; }
+            if (!is_extended && code == 0x3c && gui_fb) return (char)0x8b; /* F2 */
+            if (!is_extended && code == 0x3d && gui_fb) return (char)0x8c; /* F3 */
+            if (!is_extended && code == 0x3e && gui_fb) return (char)0x8d; /* F4 */
             if (is_extended) {
                 if (code == 0x48) return (char)0x80;
                 if (code == 0x50) return (char)0x81;
