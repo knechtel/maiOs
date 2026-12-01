@@ -1,7 +1,7 @@
 #include <assert.h>
 #include <stdint.h>
 #include <string.h>
-#include "../../ext4.c"
+#include "../../src/fs/ext4.c"
 
 int maios_background_ssh_context(void) { return 0; }
 

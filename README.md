@@ -294,6 +294,21 @@ pwd
 cd ..
 ```
 
+## Organização do código
+
+Os módulos C agrupados em `src/` seguem o subsistema responsável por eles.
+
+- `src/net/` reúne o driver E1000, a pilha de rede, HTTPS e o shell SSH.
+- `src/fs/` reúne o ext4 e o driver de bloco VirtIO.
+- `src/linux/` reúne a camada de compatibilidade Linux, o carregador ELF e os adaptadores de arquivos, PTY e sockets.
+- `src/packages/` reúne o gerenciador de pacotes e a integração com os repositórios do Arch.
+- `src/ui/` reúne a tela de login e a autenticação local.
+
+O ponto de entrada do kernel, o escalonador e a memória ficam na raiz.
+Os cabeçalhos públicos `net.h`, `ext4.h`, `virtio_blk.h` e `scheduler.h`
+também ficam ali para os ports que os incluem diretamente. O Makefile gera os objetos dos
+módulos agrupados em `build/maios/`.
+
 ## Requisitos
 
 - GCC com suporte a compilação `-m64`

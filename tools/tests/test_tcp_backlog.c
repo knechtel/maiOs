@@ -1,7 +1,7 @@
 #include <assert.h>
 #include <stdint.h>
 #include <string.h>
-#include "../../net.c"
+#include "../../src/net/net.c"
 
 int maios_background_ssh_context(void) { return 0; }
 

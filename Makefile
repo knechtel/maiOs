@@ -68,20 +68,32 @@ $(ARCH_STAMP): $(TMPDIR)/.ready
 	@mkdir -p $(dir $@) $(TMPDIR)
 	@touch $@
 
-$(KERNEL_IMAGE) kernel.elf: boot.o scheduler.o linux_compat.o linux_socket.o linux_pty.o linux_elf.o linux_fs.o memory.o archpkg.o archrepo.o zstd.o $(CPYTHON_KERNEL_OBJECT) terminal_auth.o build/login_screen.o build/platform_power.o $(DROPBEAR_OBJECT) $(SSH_SHELL_OBJECT) pacman.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a $(CPYTHON_ARCHIVE) $(CPYTHON_RUNTIME) $(CPYTHON_ADAPTER) linker.ld
-	$(LD) $(LDFLAGS) -o $@ boot.o scheduler.o linux_compat.o linux_socket.o linux_pty.o linux_elf.o linux_fs.o memory.o archpkg.o archrepo.o zstd.o $(CPYTHON_KERNEL_OBJECT) terminal_auth.o build/login_screen.o build/platform_power.o $(DROPBEAR_OBJECT) $(SSH_SHELL_OBJECT) pacman.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a $(CPYTHON_ADAPTER) $(CPYTHON_ARCHIVE) $(CPYTHON_RUNTIME) $(CPYTHON_LIBGCC)
+MAIOS_CPPFLAGS = -I. -Isrc/net -Isrc/fs -Isrc/linux -Isrc/packages -Isrc/ui
+KERNEL_OBJECTS = boot.o scheduler.o build/maios/linux/linux_compat.o build/maios/linux/linux_socket.o build/maios/linux/linux_pty.o \
+    build/maios/linux/linux_elf.o build/maios/linux/linux_fs.o memory.o build/maios/packages/archpkg.o build/maios/packages/archrepo.o \
+    zstd.o $(CPYTHON_KERNEL_OBJECT) build/maios/ui/terminal_auth.o build/maios/ui/login_screen.o build/platform_power.o \
+    $(DROPBEAR_OBJECT) $(SSH_SHELL_OBJECT) build/maios/packages/pacman.o gitpack.o build/maios/fs/ext4.o \
+    build/maios/fs/virtio_blk.o build/maios/net/e1000.o build/maios/net/net.o build/maios/net/https.o build/maios/net/https_roots.o \
+    freestanding.o libbearssl-maios.a
+MAIOS_OBJECTS = $(filter build/maios/%.o,$(KERNEL_OBJECTS))
+KERNEL_LIBRARIES = $(CPYTHON_ADAPTER) $(CPYTHON_ARCHIVE) $(CPYTHON_RUNTIME)
 
-kernel-pvh.elf: boot.o scheduler.o linux_compat.o linux_socket.o linux_pty.o linux_elf.o linux_fs.o memory.o archpkg.o archrepo.o zstd.o $(CPYTHON_KERNEL_OBJECT) terminal_auth.o build/login_screen.o build/platform_power.o $(DROPBEAR_OBJECT) $(SSH_SHELL_OBJECT) pacman.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a $(CPYTHON_ARCHIVE) $(CPYTHON_RUNTIME) $(CPYTHON_ADAPTER) linker-pvh.ld
-	$(LD) -m elf_x86_64 -T linker-pvh.ld -o $@ boot.o scheduler.o linux_compat.o linux_socket.o linux_pty.o linux_elf.o linux_fs.o memory.o archpkg.o archrepo.o zstd.o $(CPYTHON_KERNEL_OBJECT) terminal_auth.o build/login_screen.o build/platform_power.o $(DROPBEAR_OBJECT) $(SSH_SHELL_OBJECT) pacman.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a $(CPYTHON_ADAPTER) $(CPYTHON_ARCHIVE) $(CPYTHON_RUNTIME) $(CPYTHON_LIBGCC)
+$(KERNEL_IMAGE) kernel.elf: $(KERNEL_OBJECTS) $(KERNEL_LIBRARIES) linker.ld
+	$(LD) $(LDFLAGS) -o $@ $(KERNEL_OBJECTS) $(KERNEL_LIBRARIES) $(CPYTHON_LIBGCC)
 
-virtio_blk.o: virtio_blk.c virtio_blk.h $(ARCH_STAMP)
-	$(CC) $(CFLAGS) -c $< -o $@
+kernel-pvh.elf: $(KERNEL_OBJECTS) $(KERNEL_LIBRARIES) linker-pvh.ld
+	$(LD) -m elf_x86_64 -T linker-pvh.ld -o $@ $(KERNEL_OBJECTS) $(KERNEL_LIBRARIES) $(CPYTHON_LIBGCC)
 
-archpkg.o: archpkg.c archpkg.h ext4.h $(ARCH_STAMP)
-	$(CC) $(CFLAGS) -Ithird_party/zstd -c $< -o $@
+build/maios/packages/archpkg.o: private CPPFLAGS += -Ithird_party/zstd
+build/maios/net/https.o build/maios/net/https_roots.o: private CPPFLAGS += -Ithird_party/bearssl/port -Ithird_party/bearssl/inc
+build/maios/ui/terminal_auth.o: private CPPFLAGS += -Ithird_party/bearssl/inc
+build/maios/ui/login_screen.o: assets/login-font.bin assets/login-logo-font.bin
 
-archrepo.o: archrepo.c archrepo.h archpkg.h pacman.h net.h ext4.h $(ARCH_STAMP)
-	$(CC) $(CFLAGS) -c $< -o $@
+$(MAIOS_OBJECTS): build/maios/%.o: src/%.c Makefile $(ARCH_STAMP)
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(MAIOS_CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
+
+-include $(MAIOS_OBJECTS:.o=.d) $(CPYTHON_KERNEL_OBJECT:.o=.d) build/kernel.d build/scheduler.d
 
 zstd.o: third_party/zstd/zstddeclib.c third_party/zstd/zstd.h third_party/zstd/zstd_errors.h $(ARCH_STAMP)
 	$(CC) $(CFLAGS) -fno-builtin -Ithird_party/zstd -c $< -o $@
@@ -89,20 +101,8 @@ zstd.o: third_party/zstd/zstddeclib.c third_party/zstd/zstd.h third_party/zstd/z
 boot.o: boot.s $(ARCH_STAMP)
 	$(AS) $(ASFLAGS) -c $< -o $@
 
-scheduler.o: scheduler.c scheduler.h linux_compat.h memory.h $(ARCH_STAMP)
-	$(CC) $(CFLAGS) -c $< -o $@
-
-pacman.o: pacman.c pacman.h archpkg.h ext4.h $(ARCH_STAMP)
-	$(CC) $(CFLAGS) -c $< -o $@
-
-linux_compat.o: linux_compat.c linux_compat.h linux_fs.h linux_socket.h linux_pty.h $(ARCH_STAMP)
-	$(CC) $(CFLAGS) -c $< -o $@
-
-linux_socket.o: linux_socket.c linux_socket.h memory.h net.h scheduler.h $(ARCH_STAMP)
-	$(CC) $(CFLAGS) -c $< -o $@
-
-linux_pty.o: linux_pty.c linux_pty.h memory.h scheduler.h $(ARCH_STAMP)
-	$(CC) $(CFLAGS) -c $< -o $@
+scheduler.o: scheduler.c Makefile $(ARCH_STAMP)
+	$(CC) $(CPPFLAGS) $(MAIOS_CPPFLAGS) $(CFLAGS) -MMD -MP -MF build/scheduler.d -c $< -o $@
 
 $(DROPBEAR_SOURCE)/.ready: $(DROPBEAR_ARCHIVE)
 	@mkdir -p build
@@ -128,37 +128,22 @@ $(DROPBEAR_BINARY): $(DROPBEAR_BUILD)/dropbear
 $(DROPBEAR_OBJECT): $(DROPBEAR_BINARY)
 	cd $(DROPBEAR_BUILD) && objcopy -I binary -O elf64-x86-64 -B i386:x86-64 ssh-server ssh_server.o
 
-$(SSH_SHELL_BINARY): maios_ssh_shell.c linux_compat.h
+$(SSH_SHELL_BINARY): src/net/maios_ssh_shell.c src/linux/linux_compat.h Makefile
 	@mkdir -p $(dir $@)
-	$(CC) -m64 -march=x86-64 -mcmodel=large -mno-red-zone -Os -ffreestanding -fno-pie -fno-stack-protector -nostdlib -static -no-pie -Wl,-Ttext-segment=0x4000400000 -Wl,-e,_start -Wl,--build-id=none -o $@ $<
+	$(CC) $(MAIOS_CPPFLAGS) -m64 -march=x86-64 -mcmodel=large -mno-red-zone -Os -ffreestanding -fno-pie -fno-stack-protector -nostdlib -static -no-pie -Wl,-Ttext-segment=0x4000400000 -Wl,-e,_start -Wl,--build-id=none -o $@ $<
 
 $(SSH_SHELL_OBJECT): $(SSH_SHELL_BINARY)
 	cd build && objcopy -I binary -O elf64-x86-64 -B i386:x86-64 maios-ssh-shell maios_ssh_shell.o
 
-linux_elf.o: linux_elf.c linux_elf.h linux_compat.h memory.h ext4.h $(ARCH_STAMP)
-	$(CC) $(CFLAGS) -c $< -o $@
-
-linux_fs.o: linux_fs.c linux_fs.h linux_pty.h ext4.h memory.h $(ARCH_STAMP)
-	$(CC) $(CFLAGS) -c $< -o $@
-
 memory.o: memory.c memory.h $(ARCH_STAMP)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-kernel.o: kernel.c terminal_auth.h login_screen.h platform_power.h third_party/cpython/ports/maios/cpython_port.h scheduler.h pacman.h archrepo.h memory.h linux_elf.h linux_compat.h virtio_blk.h $(ARCH_STAMP)
-	$(CC) $(CFLAGS) -I$(CPYTHON_PORT) -c $< -o $@
-
-$(CPYTHON_KERNEL_OBJECT): kernel.c terminal_auth.h login_screen.h platform_power.h third_party/cpython/ports/maios/cpython_port.h scheduler.h pacman.h archpkg.h archrepo.h memory.h linux_elf.h linux_compat.h virtio_blk.h $(ARCH_STAMP)
+kernel.o $(CPYTHON_KERNEL_OBJECT): kernel.c Makefile $(ARCH_STAMP)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -I$(CPYTHON_PORT) -c $< -o $@
-
-build/login_screen.o: login_screen.c login_screen.h assets/login-font.bin assets/login-logo-font.bin $(ARCH_STAMP)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CPPFLAGS) $(MAIOS_CPPFLAGS) $(CFLAGS) -I$(CPYTHON_PORT) -MMD -MP -MF build/$(notdir $(@:.o=.d)) -c $< -o $@
 
 build/platform_power.o: platform_power.c platform_power.h $(ARCH_STAMP)
 	$(CC) $(CFLAGS) -c $< -o $@
-
-terminal_auth.o: terminal_auth.c terminal_auth.h ext4.h $(ARCH_STAMP)
-	$(CC) $(CFLAGS) -Ithird_party/bearssl/inc -c $< -o $@
 
 $(CPYTHON_STAMP): $(CPYTHON_PORT)/Makefile $(CPYTHON_PORT)/config.site $(CPYTHON_PORT)/Modules.Setup.local.example third_party/cpython/Include/patchlevel.h third_party/cpython/config.sub third_party/cpython/configure third_party/cpython/configure.ac third_party/cpython/Makefile.pre.in third_party/cpython/Tools/scripts/freeze_modules.py
 	$(MAKE) -C $(CPYTHON_PORT) configure CC='$(CPYTHON_CC)' CFLAGS='$(CPYTHON_CFLAGS)' SYSROOT='$(CPYTHON_SYSROOT)' BUILD_DIR='$(abspath $(CPYTHON_BUILD))'
@@ -193,21 +178,6 @@ $(MICROPYTHON_LIBRARY): micropython-force
 micropython-force:
 
 gitpack.o: gitpack.c gitpack.h ext4.h third_party/bearssl/inc/bearssl.h $(ARCH_STAMP)
-	$(CC) $(CFLAGS) -Ithird_party/bearssl/port -Ithird_party/bearssl/inc -c $< -o $@
-
-ext4.o: ext4.c ext4.h scheduler.h $(ARCH_STAMP)
-	$(CC) $(CFLAGS) -c $< -o $@
-
-e1000.o: e1000.c e1000.h $(ARCH_STAMP)
-	$(CC) $(CFLAGS) -c $< -o $@
-
-net.o: net.c net.h e1000.h scheduler.h $(ARCH_STAMP)
-	$(CC) $(CFLAGS) -c $< -o $@
-
-https.o: https.c net.h third_party/bearssl/inc/bearssl.h $(ARCH_STAMP)
-	$(CC) $(CFLAGS) -Ithird_party/bearssl/port -Ithird_party/bearssl/inc -c $< -o $@
-
-https_roots.o: https_roots.c third_party/bearssl/inc/bearssl.h $(ARCH_STAMP)
 	$(CC) $(CFLAGS) -Ithird_party/bearssl/port -Ithird_party/bearssl/inc -c $< -o $@
 
 freestanding.o: freestanding.c $(ARCH_STAMP)
@@ -250,8 +220,8 @@ run-grub: grub-iso $(MAIOS_DISK)
 	qemu-system-x86_64 $(QEMU_ACCEL_FLAGS) $(QEMU_DISPLAY_FLAGS) -m 4096M -cpu max -k pt-br -cdrom $(GRUB_ISO) -boot d -drive if=none,id=maiosdisk,file=$(MAIOS_DISK),format=raw -device virtio-blk-pci,drive=maiosdisk,disable-modern=on -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8070-:8070,hostfwd=tcp:127.0.0.1:2222-:22 -serial stdio -no-reboot
 
 clean:
-	rm -f boot.o scheduler.o kernel.o terminal_auth.o build/login_screen.o build/platform_power.o pacman.o archpkg.o archrepo.o zstd.o linux_compat.o linux_socket.o linux_pty.o linux_elf.o linux_fs.o memory.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a kernel.elf kernel-cpython.elf kernel-pvh.elf $(GRUB_ISO)
-	rm -rf build/bearssl
+	rm -f boot.o scheduler.o build/scheduler.d kernel.o build/kernel.d $(CPYTHON_KERNEL_OBJECT) $(CPYTHON_KERNEL_OBJECT:.o=.d) terminal_auth.o build/login_screen.o build/platform_power.o pacman.o archpkg.o archrepo.o zstd.o linux_compat.o linux_socket.o linux_pty.o linux_elf.o linux_fs.o memory.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a kernel.elf kernel-cpython.elf kernel-pvh.elf $(GRUB_ISO)
+	rm -rf build/bearssl build/maios
 	rm -f $(ARCH_STAMP)
 	rm -rf $(CPYTHON_BUILD)
 	$(MAKE) -C $(MICROPYTHON_PORT) clean
