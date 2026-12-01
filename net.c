@@ -3,16 +3,27 @@
 
 extern int maios_poll_keyboard_interrupt(void);
 extern void maios_clear_keyboard_interrupt(void);
+extern int maios_background_ssh_context(void);
 /* The SSH-launched HTTP worker owns a separate listener and packet queue. */
 static unsigned int background_http_task;
-static volatile int primary_interrupt, background_http_interrupt;
+static volatile int primary_interrupt, background_http_interrupt, background_ssh_interrupt;
 
 static int is_background_http_task(void)
 {
     return background_http_task && task_current_id() == background_http_task;
 }
 
-#define interrupt_pending (*(is_background_http_task() ? &background_http_interrupt : &primary_interrupt))
+static volatile int *net_interrupt_flag(void)
+{
+    if (maios_background_ssh_context()) return &background_ssh_interrupt;
+    return is_background_http_task() ? &background_http_interrupt : &primary_interrupt;
+}
+#define interrupt_pending (*net_interrupt_flag())
+
+void net_background_ssh_interrupt(void)
+{
+    background_ssh_interrupt = 1;
+}
 
 void net_background_http_begin(void)
 {
@@ -34,7 +45,7 @@ int net_interrupt_pending(void) { return interrupt_pending; }
 void net_clear_interrupt(void)
 {
     interrupt_pending=0;
-    maios_clear_keyboard_interrupt();
+    if (!maios_background_ssh_context()) maios_clear_keyboard_interrupt();
 }
 void net_request_interrupt(void) { interrupt_pending=1; }
 #include "e1000.h"
@@ -78,7 +89,7 @@ typedef struct {
     ipv4_queue_entry_t entries[IPV4_QUEUE_SIZE];
     uint8_t head, tail, count;
 } ipv4_queue_t;
-static ipv4_queue_t primary_queue, background_http_queue;
+static ipv4_queue_t primary_queue, background_http_queue, background_ssh_queue;
 static uint16_t icmp_sequence;
 static uint16_t dns_id, udp_port_seed;
 typedef struct {
@@ -117,9 +128,30 @@ typedef struct {
 
 static tcp_context_t primary_tcp = {.active = -1};
 static tcp_context_t background_http_tcp = {.active = -1};
+static tcp_context_t background_ssh_tcp;
+static uint16_t background_ssh_route_port;
+
+int net_tcp_listen_port_available(uint16_t port)
+{
+    return primary_tcp.port != port && background_http_tcp.port != port &&
+           (maios_background_ssh_context() || background_ssh_route_port != port);
+}
+
+void net_background_ssh_reset(uint16_t port)
+{
+    /* Dropbear closes the listening socket before serving a client. Keep
+       routing that connection's packets to its worker until the ELF exits. */
+    scheduler_critical_enter();
+    background_ssh_route_port = port;
+    background_ssh_interrupt = 0;
+    background_ssh_queue.head = background_ssh_queue.tail = background_ssh_queue.count = 0;
+    background_ssh_tcp.connection.connected = 0;
+    background_ssh_tcp.active = -1;
+    scheduler_critical_leave();
+}
 int net_background_http_port_available(uint16_t port)
 {
-    return primary_tcp.port != port;
+    return net_tcp_listen_port_available(port);
 }
 
 static uint16_t tcp_port_seed=49152;
@@ -127,6 +159,7 @@ static uint32_t tcp_sequence_seed=0x4D41494Fu;
 
 static tcp_context_t *tcp_context(void)
 {
+    if (maios_background_ssh_context()) return &background_ssh_tcp;
     return is_background_http_task() ? &background_http_tcp : &primary_tcp;
 }
 
@@ -254,9 +287,11 @@ static void handle_ipv4(const uint8_t *frame,uint16_t length)
     if(destination!=local_ip&&destination!=0xFFFFFFFFu&&destination!=(local_ip|~subnet_mask)&&!dhcp_unicast)return;
     uint16_t payload_length=total-ihl;
     ipv4_queue_t *queue = &primary_queue;
-    if (background_http_tcp.port && ip[9] == 6 && payload_length >= 4 &&
-        be16(ip + ihl + 2) == background_http_tcp.port)
-        queue = &background_http_queue;
+    if (ip[9] == 6 && payload_length >= 4) {
+        uint16_t port = be16(ip + ihl + 2);
+        if (port && port == background_ssh_route_port) queue = &background_ssh_queue;
+        else if (port && port == background_http_tcp.port) queue = &background_http_queue;
+    }
     if(payload_length>IPV4_PAYLOAD_MAX||queue->count==IPV4_QUEUE_SIZE)return;
     ipv4_queue_entry_t *entry=&queue->entries[queue->tail];
     entry->source=be32(ip+12);entry->destination=destination;entry->protocol=ip[9];entry->length=payload_length;
@@ -301,7 +336,14 @@ static void net_poll_frames(int poll_keyboard)
 
 void net_poll(void)
 {
-    net_poll_frames(1);
+    int background_ssh = maios_background_ssh_context();
+    net_poll_frames(!background_ssh);
+    if (background_ssh) {
+        /* Linux socket syscalls run with interrupts masked. Let the local
+           shell run even while Dropbear is blocked waiting for a peer. */
+        static uint8_t ssh_poll_count;
+        if (++ssh_poll_count == 0) task_yield();
+    }
 }
 
 void net_poll_without_keyboard(void)
@@ -347,7 +389,9 @@ int net_udp_send(uint32_t source,uint32_t destination,uint16_t source_port,uint1
 int net_ipv4_receive(ipv4_packet_t *packet,uint8_t *payload,uint16_t capacity)
 {
     if (!packet || !payload) return 0;
-    ipv4_queue_t *queue = is_background_http_task() ? &background_http_queue : &primary_queue;
+    ipv4_queue_t *queue = &primary_queue;
+    if (maios_background_ssh_context()) queue = &background_ssh_queue;
+    else if (is_background_http_task()) queue = &background_http_queue;
     scheduler_critical_enter();
     int result = 0;
     if (queue->count) {
@@ -619,6 +663,7 @@ static int tcp_store_received(uint8_t flags,uint32_t sequence,const uint8_t *pay
 
 void net_tcp_server_begin(uint16_t port,net_tcp_server_request_ready_fn ready)
 {
+    if (tcp_server_port != port && !net_tcp_listen_port_available(port)) return;
     if (is_background_http_task()) {
         background_http_queue.head = background_http_queue.tail = background_http_queue.count = 0;
         tcp_state.connected = 0;
@@ -785,6 +830,7 @@ static int tcp_next_segment(uint8_t *flags,uint32_t *sequence,uint32_t *acknowle
 int net_tcp_accept(uint16_t port)
 {
     if(!port||tcp_state.connected)return 0;
+    if(tcp_server_port!=port&&!net_tcp_listen_port_available(port))return -1;
     uint8_t data[IPV4_PAYLOAD_MAX];ipv4_packet_t ip;
     for(uint32_t wait=0;wait<100000000u;wait++){
         net_poll();

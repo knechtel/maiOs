@@ -3,6 +3,8 @@
 #include <string.h>
 #include "../../ext4.c"
 
+int maios_background_ssh_context(void) { return 0; }
+
 static uint8_t disk[1024 * 1024];
 static int reads, writes, fail_read, fail_write;
 int virtio_blk_read_block(uint32_t sector, uint8_t data[1024]) {

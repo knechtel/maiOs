@@ -288,7 +288,7 @@ int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
         linux_socket_t *socket = socket_get(a1);
         if (!socket) return -EBADF;
         if (socket->state != SOCKET_BOUND || listening_socket >= 0 || active_socket >= 0 ||
-            net_tcp_server_busy())
+            net_tcp_server_busy() || !net_tcp_listen_port_available(socket->port))
             return -EADDRINUSE;
         net_tcp_stream_server_begin(socket->port);
         socket->state = SOCKET_LISTENING; socket->is_server = 1;

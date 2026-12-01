@@ -42,8 +42,7 @@ de pacotes do Arch, baixa arquivos `.pkg.tar.zst` para
 `/var/cache/pacman/pkg` e tenta instalar dependências obrigatórias antes do
 pacote pedido. A resolução cobre os repositórios `core` e `extra`; atualizações,
 assinaturas, permissões Unix, scripts `.INSTALL` e dependências opcionais ainda
-não são tratados. A ABI Linux x86_64 ainda precisa ser validada executando o
-`vi` no QEMU.
+não são tratados.
 
 Para obter Vim dos repositórios Arch, conecte a rede no maiOS e rode
 `pacman -S vim`. Abra o editor com `vi [ARQUIVO]`; o comando inicia
@@ -56,9 +55,8 @@ do ext4 em ring 3; o carregador também lê `PT_INTERP` e inicia o interpretador
 dinâmico em um mapa de usuário que cobre os endereços x86_64 usuais. A camada
 de syscalls inclui memória (`brk`, `mmap` anônimo e de arquivo, `mprotect`,
 `munmap`), TLS, chamadas de arquivo ext4, sinais básicos e console com termios,
-setas e um subconjunto ANSI. A ABI Linux continua incompleta e ainda não foi
-validada executando um binário no QEMU. Portanto, o `vi` do Arch ainda não está
-confirmado como funcional.
+setas e um subconjunto ANSI. O Vim 9.2 do Arch foi testado no console serial
+do QEMU, incluindo a gravação de um arquivo. A ABI Linux continua incompleta.
 `make run` configura 256 MiB para o pool de páginas de usuário.
 
 Para gravar várias linhas, use `write NOME`, digite o conteúdo e finalize com um
@@ -209,7 +207,8 @@ porta 8070. Digite `exit` para fechar a sessão SSH. O Django continua ativo ap�
 Use `ssh-server &` para iniciar o SSH em segundo plano na porta 22 e liberar
 o terminal local. Para escolher outra porta, use `ssh-server PORTA &`.
 O servidor aceita uma sessão por vez e volta a escutar após a desconexão.
-Use `ssh-stop` no terminal local para encerrá-lo. Enquanto ele estiver ativo,
+Use `ssh-stop` no terminal local para encerrá-lo. O comando aguarda a liberação
+do ambiente Linux antes de devolver o prompt. Enquanto o SSH estiver ativo,
 `run` e `vi` ficam indisponíveis porque compartilham o ambiente Linux com o
 Dropbear.
 

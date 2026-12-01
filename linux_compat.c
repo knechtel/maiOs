@@ -118,6 +118,7 @@ extern int maios_linux_console_read_char(void);
 extern int maios_linux_console_input_ready(void);
 extern void maios_linux_console_set_echo(int enabled);
 extern void maios_linux_console_reset(void);
+extern int maios_background_ssh_should_exit(void);
 
 typedef struct __attribute__((packed)) {
     uint32_t reserved0;
@@ -225,10 +226,11 @@ void linux_scheduler_set_context(uint64_t fs_base, uint64_t gs_base,
 
 void linux_set_kernel_stack(uint64_t stack_top)
 {
-    syscall_cpus[0].kernel_rsp = stack_top;
+    unsigned int id = task_current_id();
+    syscall_cpus[id].kernel_rsp = stack_top;
     kernel_tss.rsp0 = stack_top;
     task_set_current_kernel_stack(stack_top);
-    uint64_t cpu_base = (uint64_t)(uintptr_t)&syscall_cpus[0];
+    uint64_t cpu_base = (uint64_t)(uintptr_t)&syscall_cpus[id];
     wrmsr64(MSR_FS_BASE, 0);
     wrmsr64(MSR_GS_BASE, cpu_base);
     wrmsr64(MSR_KERNEL_GS_BASE, 0);
@@ -563,6 +565,10 @@ static int64_t linux_select_ready(uint64_t nfds, uint64_t read_set,
 
 int64_t linux_syscall_dispatch(uint64_t *saved_registers)
 {
+    if (maios_background_ssh_should_exit()) {
+        current_syscall_cpu()->exit_code = 0;
+        return LINUX_EXIT_SENTINEL;
+    }
     uint64_t nr = saved_registers[14], a1 = saved_registers[8];
     uint64_t a2 = saved_registers[9], a3 = saved_registers[11];
     uint64_t a4 = saved_registers[5], a5 = saved_registers[7];

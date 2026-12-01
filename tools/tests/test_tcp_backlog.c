@@ -3,8 +3,11 @@
 #include <string.h>
 #include "../../net.c"
 
+int maios_background_ssh_context(void) { return 0; }
+
 static uint64_t ticks;
 static unsigned int frames;
+void task_yield(void) { }
 uint64_t scheduler_ticks(void) { return ticks; }
 int maios_poll_keyboard_interrupt(void) { return 0; }
 void maios_clear_keyboard_interrupt(void) { }

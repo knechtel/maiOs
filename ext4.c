@@ -28,11 +28,13 @@ typedef struct {
     char names[MAX_PATH_DEPTH][64];
     uint32_t depth, inode;
 } ext4_directory_t;
-static ext4_directory_t default_directory, background_directory;
+extern int maios_background_ssh_context(void);
+static ext4_directory_t default_directory, background_directory, ssh_directory;
 static unsigned int background_directory_task;
 
 static ext4_directory_t *current_directory(void)
 {
+    if (maios_background_ssh_context()) return &ssh_directory;
     return background_directory_task && task_current_id() == background_directory_task
         ? &background_directory : &default_directory;
 }

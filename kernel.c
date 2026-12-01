@@ -1914,7 +1914,7 @@ static void show_file(const char *name)
     put_char('\n');
 }
 
-static void run_linux_file(char *command_arguments)
+static void run_linux_file(char *command_arguments, const char *missing_message)
 {
     if (background_ssh_running) {
         print("Use ssh-stop antes de iniciar outro executavel Linux.\n");
@@ -1937,7 +1937,7 @@ static void run_linux_file(char *command_arguments)
     uint32_t size = 0;
     uint64_t checkpoint = memory_checkpoint();
     if (!ext4_read_start(name, &size)) {
-        print("Executavel nao encontrado.\n");
+        print(missing_message);
         return;
     }
     if (!size || size > MAX_ELF_SIZE) {
@@ -2689,7 +2689,8 @@ static void execute_command(char *command)
         if (background_ssh_running) {
             background_ssh_stop = 1;
             net_background_ssh_interrupt();
-            print("Solicitado o encerramento do servidor SSH.\n");
+            while (background_ssh_running) task_yield();
+            print("Servidor SSH em segundo plano encerrado.\n");
         } else print("Nenhum servidor SSH em segundo plano.\n");
     } else if (streq(command, "win")) {
         win_desktop();
@@ -2709,12 +2710,12 @@ static void execute_command(char *command)
                     invocation[used++] = command[i];
             }
             invocation[used] = '\0';
-            run_linux_file(invocation);
+            run_linux_file(invocation, "Vim ausente ou ilegivel em /usr/bin/vim. Para instalar, use pacman -S vim.\n");
         }
     } else if (starts_with(command, "run ")) {
         if (!disk_ready) print("Disco indisponivel.\n");
         else if (!command[4]) print("Uso: run EXECUTAVEL [ARGUMENTOS...]\n");
-        else run_linux_file(command + 4);
+        else run_linux_file(command + 4, "Executavel nao encontrado.\n");
     } else if (streq(command, "run")) {
         print("Uso: run EXECUTAVEL [ARGUMENTOS...]\n");
     } else if (streq(command, "help")) {

@@ -7,9 +7,11 @@ import sys
 
 def replace_once(path: Path, old: str, new: str) -> None:
     source = path.read_text()
+    if new in source:
+        return
     if old in source:
         path.write_text(source.replace(old, new, 1))
-    elif new not in source:
+    else:
         raise SystemExit(f"maiOS Dropbear patch context not found: {path.name}")
 
 
@@ -195,4 +197,18 @@ replace_once(
 \t\t\tses.channel_signal_pending = 1;
 \t\t}
 #endif''',
+)
+
+replace_once(
+    source_dir / "svr-chansession.c",
+    """	if (!ses.channel_signal_pending) {
+		return;
+	}""",
+    """#if !DEBUG_NOFORK
+	if (!ses.channel_signal_pending) {
+		return;
+	}
+#endif
+	/* maiOS select is nonblocking and there is no SIGCHLD signal pipe.
+	 * Reap exited shells on each pass so their channels can close. */""",
 )
