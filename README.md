@@ -402,3 +402,5 @@ anexa a imagem ext4 do maiOS.
 <p align="center">
   <img src="https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEhcs8UltXHRq1ZcMo_AiiL1e1n8mWjcdOlJPXgFaaXkzRcNXW56hUJ5ej58bP8oZS4eQU2sJgXuXV2q-bo-o5Hs5BJqeZKmoG9BbVVFV-96Lqtf7Uojq0slKePplsLNSfWQYaZcxFU60Q9xKnPP1AOkvo1coNsKxCo5vWVOL-lhctDywTjp-ViFu9BRmTwH/s1032/maios.png" alt="MaiOS" width="800">
 </p>
+
+![maiOS - Login Screen](https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEgPx2Pi06t9SEhpPXhcH3g4Lg-0TRsGXGSu4WQZy8wnLmcFFy_jmmGCyHwl-xw24uDWmH49nbq3nBZROKHowW-v4hakZlJD-TO1hLpM-e94InGDbZxJUQLiM-KyuZBF3y8X2DD6OlUylQy2D1RwAu1DScD3jKOzwe6QrHQRlfSqq8EmrJkcVXOeHPcfXMgb/s1672/a_clean_ubuntu_style_login_screen_for_maios_a_pur.png)
