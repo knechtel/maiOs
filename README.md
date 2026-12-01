@@ -310,6 +310,17 @@ para usar KVM.
 O terminal aparece na tela do emulador. Para sair do QEMU, use `Ctrl+C` no
 terminal ou `Ctrl+Alt+G` para liberar o mouse e depois feche a janela.
 
+No primeiro boot com um disco ext4 sem conta local, escolha um usuário e
+confirme uma senha de pelo menos 12 caracteres. O MaiOS grava o usuário, o salt
+aleatório e o verificador PBKDF2-HMAC-SHA256 em `/.maios-login`. Contas já
+gravadas continuam válidas. Use `logout` no console ou no terminal gráfico
+para voltar ao login. O Dropbear continua autenticando por chave SSH.
+
+No login gráfico, use Tab ou o mouse para selecionar os controles. O botão
+Configurações alterna o formato do relógio entre 12 e 24 horas. O indicador de
+rede lê o estado do link da E1000 e o de áudio sinaliza a ausência de driver.
+O botão Desligar aparece em máquinas QEMU com ACPI PIIX4 disponível.
+
 Use `date` ou `time` no terminal para consultar a data e a hora local de São
 Paulo (UTC−3), exibidas como `DD/MM/AAAA HH:MM:SS`. O relógio interno da VM
 continua em UTC; a exibição usa um deslocamento fixo, sem ajuste automático de
@@ -338,12 +349,12 @@ Depois execute:
 make run-grub
 ```
 
-O maiOS abre o desktop gráfico automaticamente após inicializar, quando o GRUB
+O maiOS abre o desktop gráfico automaticamente após o login, quando o GRUB
 fornece um framebuffer compatível. Ele oferece um menu iniciar, cursor
 controlado pelo mouse e janelas de terminal, arquivos e informações do sistema.
 O terminal da janela aceita os comandos do maiOS. Pressione Esc no desktop, com
 as janelas fechadas, para voltar ao console. Digite `win` para reabrir o desktop.
-O alvo `run-pvh` inicia no console de texto.
+O alvo `run-pvh` apresenta o login no console de texto.
 No terminal gráfico, pressione Tab para completar comandos e caminhos; quando
 houver várias opções, elas são listadas no terminal.
 

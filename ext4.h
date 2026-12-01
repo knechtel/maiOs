@@ -31,6 +31,7 @@ int ext4_write_begin(const char *name);
 int ext4_write_block(uint32_t index, const uint8_t *data, size_t size);
 int ext4_write_finish(uint32_t size);
 int ext4_write(const char *name, const uint8_t *data, size_t size);
+int ext4_write_private(const char *name, const uint8_t *data, size_t size);
 int ext4_mkdir(const char *name);
 int ext4_symlink(const char *target, const char *name);
 int ext4_link(const char *existing_path, const char *new_path);

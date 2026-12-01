@@ -13,6 +13,9 @@
 #include "linux_compat.h"
 #include "cpython_port.h"
 #include "scheduler.h"
+#include "terminal_auth.h"
+#include "login_screen.h"
+#include "platform_power.h"
 
 extern const uint8_t _binary_ssh_server_start[];
 extern const uint8_t _binary_ssh_server_end[];
@@ -44,6 +47,7 @@ static size_t linux_primary_cursor_x, linux_primary_cursor_y;
 static size_t linux_primary_scroll_top, linux_primary_scroll_bottom = VGA_HEIGHT - 1;
 static uint8_t linux_primary_cursor_visible = 1, linux_alt_screen_active;
 static int disk_ready;
+static int local_session_active;
 static uint32_t *gui_fb;
 static uint8_t gui_desktop_active;
 static uint32_t gui_pitch, gui_width, gui_height;
@@ -941,17 +945,21 @@ static void gui_mouse_init(void){
  uint8_t cfg;
  gui_mouse_available=0;gui_mouse_packet_pos=0;gui_mouse_buttons=0;
  if(!gui_ps2_write_ready())return;
+ outb(0x64,0xad); /* Pause keyboard bytes while reading the controller config. */
+ if(!gui_ps2_write_ready())goto enable_keyboard;
+ for(unsigned int i=0;i<32&&(inb(0x64)&1);++i)(void)inb(0x60);
  outb(0x64,0xa8);
- if(!gui_ps2_write_ready())return;
+ if(!gui_ps2_write_ready())goto enable_keyboard;
  outb(0x64,0x20);
- if(!gui_ps2_read(&cfg,0))return;
+ if(!gui_ps2_read(&cfg,0))goto enable_keyboard;
  cfg=(uint8_t)((cfg|2)&~0x20);
- if(!gui_ps2_write_ready())return;
+ if(!gui_ps2_write_ready())goto enable_keyboard;
  outb(0x64,0x60);
- if(!gui_ps2_write_ready())return;
+ if(!gui_ps2_write_ready())goto enable_keyboard;
  outb(0x60,cfg);
- if(!gui_mouse_command(0xf6)||!gui_mouse_command(0xf4))return;
- gui_mouse_available=1;
+ gui_mouse_available=gui_mouse_command(0xf6)&&gui_mouse_command(0xf4);
+enable_keyboard:
+ if(gui_ps2_write_ready())outb(0x64,0xae);
 }
 static int gui_mouse_poll(void){
  int clicked=0;
@@ -994,7 +1002,7 @@ static void win_desktop(void){
  gui_desktop_active=1;
  gui_mouse_x=(int)gui_width/2;gui_mouse_y=(int)gui_height/2;gui_mouse_init();int menu=0,window=0;gui_draw(menu,window);
  char command[INPUT_SIZE];size_t command_length=0;int old_x=gui_mouse_x,old_y=gui_mouse_y;
- for(;;){
+ while(local_session_active){
   int click=gui_mouse_poll();
   if(gui_dragging_window&&!(gui_mouse_buttons&1))gui_dragging_window=0;
   if(gui_dragging_window&&(gui_mouse_buttons&1)){
@@ -1037,6 +1045,7 @@ static void win_desktop(void){
   if ((scheduler_ticks() % 100) == 0) { gui_cursor_restore(); gui_clock_draw(); gui_cursor_draw(); }
   if((inb(0x64)&1)&&!(inb(0x64)&0x20)){
    char key=read_key();
+   if(!key)continue;
    if((uint8_t)key==0x8b && window==4){gui_editor_maximized=!gui_editor_maximized;gui_cursor_restore();gui_draw(menu,window);}
    else if((uint8_t)key==0x8c && window==4){window=0;gui_editor_minimized=1;gui_cursor_restore();gui_draw(menu,window);}
    else if((uint8_t)key==0x8c && window==0 && gui_editor_minimized){window=4;gui_editor_minimized=0;gui_cursor_restore();gui_draw(menu,window);}
@@ -1081,7 +1090,7 @@ static void win_desktop(void){
       }
       gui_console_char('\n');gui_terminal_prompt();
       if(ok){gui_editor_return_window=1;gui_terminal_active=0;gui_terminal_minimized=1;window=4;gui_cursor_restore();gui_draw(menu,window);}
-     }else {execute_command(command);gui_console_char('\n');gui_terminal_prompt();}
+     }else {execute_command(command);if(local_session_active){gui_console_char('\n');gui_terminal_prompt();}}
      command_length=0;
     }
     else if(key=='\t'){
@@ -1101,6 +1110,11 @@ static void win_desktop(void){
   __asm__ volatile("hlt");
  }
  gui_terminal_active=0;gui_terminal_minimized=0;
+ if(!local_session_active){
+  terminal_auth_clear(command,sizeof(command));
+  terminal_auth_clear(gui_editor_text,sizeof(gui_editor_text));
+  gui_editor_length=0;gui_editor_dirty=0;gui_editor_ask_close=0;gui_editor_minimized=0;
+ }
  gui_desktop_active=0;clear_screen();print("Desktop encerrado.\n");
 }
 
@@ -1373,7 +1387,7 @@ static size_t autocomplete_command(char *input, size_t length)
         "about", "cat", "cd", "clear", "date", "delete", "dhcp", "dns", "echo",
         "git", "halt", "help", "https", "https-post", "https-save", "edit",
         "ifconfig", "ls", "mkdir", "mv", "parallel", "ping", "pwd",
-        "django-admin", "django-perf", "python", "python-stop", "reboot", "rm", "rmdir", "sqlite3",
+        "django-admin", "django-perf", "python", "python-stop", "logout", "reboot", "rm", "rmdir", "sqlite3",
         "tasks", "tcp", "time", "touch", "write", "curl", "run", "vi", "win"
     };
     size_t token_length = 0;
@@ -2039,6 +2053,7 @@ static void show_help(void)
         "  run NOME [ARGS...] executa um ELF64 Linux do ext4",
         "  ssh-server [PORTA] inicia Dropbear; acesso somente por chave",
         "  halt       para a CPU",
+        "  logout     encerra a sessao local",
         "  reboot     reinicia a maquina"
     };
     const size_t count=sizeof(lines)/sizeof(lines[0]);
@@ -2066,7 +2081,12 @@ static void print_two_digits(uint8_t value)
     put_char((char)('0' + value % 10));
 }
 
-static void show_date_time(void)
+typedef struct {
+    unsigned int year;
+    uint8_t month, day, hour, minute, second;
+} local_date_time_t;
+
+static int read_local_date_time(local_date_time_t *time)
 {
     uint8_t second, minute, hour, day, month, year, century, status;
     unsigned int attempt;
@@ -2082,10 +2102,7 @@ static void show_date_time(void)
         status = rtc_read_register(0x0B);
         if (!(rtc_read_register(0x0A) & 0x80) && second == rtc_read_register(0x00)) break;
     }
-    if (attempt == 100000) {
-        print("Relogio RTC indisponivel.\n");
-        return;
-    }
+    if (attempt == 100000) return -1;
     uint8_t pm = (hour & 0x80) != 0;
     hour &= 0x7f;
     if (!(status & 0x04)) {
@@ -2105,10 +2122,7 @@ static void show_date_time(void)
         ? (unsigned int)century * 100u + year
         : (year >= 70 ? 1900u + year : 2000u + year);
     if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 ||
-        minute > 59 || second > 60) {
-        print("Data do relogio RTC invalida.\n");
-        return;
-    }
+        minute > 59 || second > 60) return -2;
     int local_hour = (int)hour + LOCAL_UTC_OFFSET_HOURS;
     if (local_hour < 0) {
         local_hour += 24;
@@ -2127,17 +2141,28 @@ static void show_date_time(void)
             (full_year % 100 != 0 || full_year % 400 == 0)) ++limit;
         if (++day > limit) { day = 1; if (++month > 12) { month = 1; ++full_year; } }
     }
-    hour = (uint8_t)local_hour;
-    print_two_digits(day); put_char('/');
-    print_two_digits(month); put_char('/');
-    put_char((char)('0' + (full_year / 1000) % 10));
-    put_char((char)('0' + (full_year / 100) % 10));
-    put_char((char)('0' + (full_year / 10) % 10));
-    put_char((char)('0' + full_year % 10));
+    *time = (local_date_time_t){full_year, month, day, (uint8_t)local_hour, minute, second};
+    return 0;
+}
+
+static void show_date_time(void)
+{
+    local_date_time_t time;
+    int error = read_local_date_time(&time);
+    if (error) {
+        print(error == -1 ? "Relogio RTC indisponivel.\n" : "Data do relogio RTC invalida.\n");
+        return;
+    }
+    print_two_digits(time.day); put_char('/');
+    print_two_digits(time.month); put_char('/');
+    put_char((char)('0' + (time.year / 1000) % 10));
+    put_char((char)('0' + (time.year / 100) % 10));
+    put_char((char)('0' + (time.year / 10) % 10));
+    put_char((char)('0' + time.year % 10));
     put_char(' ');
-    print_two_digits(hour); put_char(':');
-    print_two_digits(minute); put_char(':');
-    print_two_digits(second); put_char('\n');
+    print_two_digits(time.hour); put_char(':');
+    print_two_digits(time.minute); put_char(':');
+    print_two_digits(time.second); put_char('\n');
 }
 
 static void report_arch_package_install(int extracted)
@@ -2290,7 +2315,9 @@ static void execute_command(char *command)
         return;
     }
 
-    if (streq(command, "ssh-server")) {
+    if (streq(command, "logout")) {
+        local_session_active = 0;
+    } else if (streq(command, "ssh-server")) {
         start_ssh_server(0);
     } else if (starts_with(command, "ssh-server ")) {
         char *cursor = command + 11;
@@ -2873,13 +2900,14 @@ static const char altgr_keymap[128] = {
     [0x35]='?',[0x56]='|'
 };
 
-static char read_key(void)
+static char read_key_mode(int wait)
 {
     static uint8_t left_shift, right_shift, left_control, right_control, left_alt, altgr, caps_lock, extended;
     static uint8_t serial_pending[4], serial_pending_offset, serial_pending_length;
     for (;;) {
+        if (wait && !gui_desktop_active && gui_mouse_available) (void)gui_mouse_poll();
         if (gui_desktop_active && (inb(0x64) & 0x21) == 0x21) return 0;
-        if (network_stack_ready && !maios_background_server_active()) net_poll();
+        if (wait && network_stack_ready && !maios_background_server_active()) net_poll_without_keyboard();
         /* run-grub connects COM1 to the host terminal; pass its typed bytes
            through directly so Linux programs can read from the visible console. */
         if (serial_console_ready &&
@@ -2963,8 +2991,14 @@ static char read_key(void)
                 value=(char)(value-'A'+1);
             if (value) return value;
         }
+        if (!wait) return 0;
         __asm__ volatile ("pause");
     }
+}
+
+static char read_key(void)
+{
+    return read_key_mode(1);
 }
 
 static void write_interactive(const char *name)
@@ -3088,13 +3122,365 @@ static void prompt(void)
     print("maiOs:/# ");
 }
 
-void kernel_main(uint32_t boot_magic_value, uint32_t boot_info_address)
+static size_t read_login_field(char *buffer, size_t capacity, int mask)
+{
+    size_t length = 0, excess = 0;
+    for (;;) {
+        unsigned char key = (unsigned char)read_key();
+        if (key == '\n') {
+            put_char('\n');
+            buffer[length] = 0;
+            return excess ? capacity : length;
+        }
+        if (key == '\b') {
+            if (excess) --excess;
+            else if (length) {
+                buffer[--length] = 0;
+                put_char('\b');
+            }
+        } else if (key >= 0x20 && key < 0x7f) {
+            if (length + 1 == capacity) ++excess;
+            else {
+                buffer[length++] = (char)key;
+                put_char(mask ? '*' : (char)key);
+            }
+        }
+    }
+}
+
+static int login_submit(int *setup, const char *user, const char *password,
+                        size_t length, const char *confirmation)
+{
+    if (!*setup) return terminal_auth_verify(user, password, length);
+    if (!terminal_auth_valid_user(user) || length < TERMINAL_PASSWORD_MIN ||
+        length >= TERMINAL_PASSWORD_CAPACITY || !streq(password, confirmation)) return 0;
+    if (!terminal_auth_create(user, password, length)) return -1;
+    *setup = 0;
+    return 1;
+}
+
+static void login_retry_delay(void)
+{
+    uint64_t retry_at = scheduler_ticks() + 100;
+    while (scheduler_ticks() < retry_at) __asm__ volatile("hlt");
+}
+
+static void text_login(int *setup)
+{
+    char user[TERMINAL_USER_CAPACITY], password[TERMINAL_PASSWORD_CAPACITY];
+    char confirmation[TERMINAL_PASSWORD_CAPACITY] = {0};
+    print(*setup ? "\nCrie a conta local do MaiOS. Use pelo menos 12 caracteres na senha.\n"
+                 : "\nAutenticacao do MaiOS\n");
+    while (!local_session_active) {
+        print("Login: ");
+        size_t user_length = read_login_field(user, sizeof(user), 0);
+        print("Senha: ");
+        size_t password_length = read_login_field(password, sizeof(password), 1);
+        size_t confirmation_length = 0;
+        if (*setup) {
+            print("Confirme a senha: ");
+            confirmation_length = read_login_field(confirmation, sizeof(confirmation), 1);
+        }
+        print("Verificando credenciais...\n");
+        int result = 0;
+        if (user_length < sizeof(user) && password_length < sizeof(password) &&
+            confirmation_length < sizeof(confirmation))
+            result = login_submit(setup, user, password, password_length, confirmation);
+        terminal_auth_clear(password, sizeof(password));
+        terminal_auth_clear(confirmation, sizeof(confirmation));
+        local_session_active = result == 1;
+        if (!local_session_active) {
+            print(result < 0 ? "Nao foi possivel gravar a conta no disco.\n" :
+                  *setup ? "Confira o usuario e a confirmacao da senha.\n" :
+                           "Usuario ou senha invalidos.\n");
+            login_retry_delay();
+        }
+    }
+}
+
+static void login_clock(char clock[40], int twelve_hours)
+{
+    static const char *const months[] = {
+        "jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"
+    };
+    local_date_time_t time;
+    if (read_local_date_time(&time)) {
+        clock[0] = 0;
+        return;
+    }
+    static const char *const weekdays[] = {"Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sab"};
+    static const int weekday_offsets[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
+    unsigned int year = time.year - (time.month < 3);
+    unsigned int weekday = (year + year / 4 - year / 100 + year / 400 +
+                            weekday_offsets[time.month - 1] + time.day) % 7;
+    const char *day = weekdays[weekday], *month = months[time.month - 1];
+    unsigned int hour = time.hour;
+    if (twelve_hours) hour = hour % 12 ? hour % 12 : 12;
+    char value[] = {
+        day[0], day[1], day[2], ',', ' ',
+        (char)('0' + time.day / 10), (char)('0' + time.day % 10),
+        ' ', 'd', 'e', ' ', month[0], month[1], month[2], ' ', ' ', ' ',
+        (char)('0' + hour / 10), (char)('0' + hour % 10), ':',
+        (char)('0' + time.minute / 10), (char)('0' + time.minute % 10),
+        twelve_hours ? ' ' : 0, time.hour < 12 ? 'A' : 'P', 'M', 0
+    };
+    for (size_t i = 0; i < sizeof(value); ++i) clock[i] = value[i];
+}
+
+static login_control_t next_login_control(const login_view_t *view)
+{
+    if (view->settings) return view->focus == LOGIN_CLOCK_FORMAT ? LOGIN_SETTINGS : LOGIN_CLOCK_FORMAT;
+    login_control_t control = view->focus + 1;
+    if (control == LOGIN_SHUTDOWN && !view->can_shutdown) control = LOGIN_RESTART;
+    return control >= LOGIN_CLOCK_FORMAT ? LOGIN_USER : control;
+}
+
+static int edit_login_value(char *value, size_t capacity, unsigned char key, int replace)
+{
+    size_t length = str_length(value);
+    if (key == '\b') {
+        if (replace) value[0] = 0;
+        else if (length) value[length - 1] = 0;
+        else return 0;
+        return 1;
+    }
+    if (key < 0x20 || key >= 0x7f) return 0;
+    if (replace) length = 0;
+    if (length + 1 >= capacity) return 0;
+    value[length] = (char)key;
+    value[length + 1] = 0;
+    return 1;
+}
+
+static void graphical_login(int *setup)
+{
+    static int clock_12h;
+    char user[TERMINAL_USER_CAPACITY] = {0};
+    char password[TERMINAL_PASSWORD_CAPACITY] = {0};
+    char confirmation[TERMINAL_PASSWORD_CAPACITY] = {0};
+    char clock[40] = {0};
+    const char *stored_user = *setup ? "" : terminal_auth_user();
+    for (size_t i = 0; stored_user[i]; ++i) user[i] = stored_user[i];
+    int replace_user = !*setup;
+    login_view_t view = {
+        .user = user, .password = password, .clock = clock,
+        .status = *setup ? "Primeiro acesso: escolha um usu\341rio e uma senha." : "",
+        .setup = *setup, .focus = LOGIN_USER, .clock_12h = clock_12h,
+        .can_shutdown = platform_can_shutdown(), .network_link = e1000_link_up()
+    };
+    login_clock(clock, clock_12h);
+    gui_cursor_restore();
+    gui_mouse_x = (int)gui_width / 2;
+    gui_mouse_y = (int)gui_height / 2;
+    gui_mouse_init();
+    login_screen_init(gui_fb, gui_pitch, (int)gui_width, (int)gui_height);
+    login_screen_draw(&view, LOGIN_HEADER | LOGIN_FORM | LOGIN_FOOTER);
+    if (gui_mouse_available) gui_cursor_draw();
+    print(*setup ? "\nCrie a conta local do MaiOS.\nLogin: " : "\nAutenticacao do MaiOS\nLogin: ");
+
+    int x = gui_mouse_x, y = gui_mouse_y;
+    uint64_t next_clock = scheduler_ticks() + 100;
+    uint64_t retry_at = 0;
+    while (!local_session_active) {
+        unsigned int dirty = 0;
+        int click = gui_mouse_poll();
+        unsigned char key = (unsigned char)read_key_mode(0);
+        uint64_t now = scheduler_ticks();
+        if (now >= next_clock) {
+            char updated[40];
+            login_clock(updated, clock_12h);
+            int link = e1000_link_up();
+            if (link != view.network_link || !streq(clock, updated)) {
+                view.network_link = link;
+                for (size_t i = 0; (clock[i] = updated[i]); ++i) { }
+                dirty |= LOGIN_HEADER;
+            }
+            if (network_stack_ready && !maios_background_server_active()) net_poll_without_keyboard();
+            next_clock = now + 100;
+        }
+        login_control_t action = LOGIN_CONTROL_COUNT;
+        if (click) action = login_screen_hit(&view, gui_mouse_x, gui_mouse_y);
+        if (key == '\t') {
+            view.focus = next_login_control(&view);
+            if (view.focus == LOGIN_PASSWORD) print("Senha: ");
+            dirty |= LOGIN_FIELDS | LOGIN_FOOTER;
+        } else if (key == 27 && view.settings) {
+            action = LOGIN_SETTINGS;
+        } else if (key == '\n') {
+            action = view.focus == LOGIN_PASSWORD ? LOGIN_SUBMIT : view.focus;
+        } else if (!view.settings && (view.focus == LOGIN_USER || view.focus == LOGIN_PASSWORD)) {
+            int in_user = view.focus == LOGIN_USER;
+            char *field = in_user ? user : view.confirm ? confirmation : password;
+            size_t capacity = in_user ? sizeof(user) : sizeof(password);
+            if (edit_login_value(field, capacity, key, in_user && replace_user)) {
+                if (in_user) replace_user = 0;
+                put_char(key == '\b' ? '\b' : in_user ? (char)key : '*');
+                dirty |= in_user ? LOGIN_USER_FIELD : LOGIN_PASSWORD_FIELD;
+            }
+        }
+
+        switch (action) {
+        case LOGIN_USER:
+            view.focus = click ? LOGIN_USER : LOGIN_PASSWORD;
+            if (!click) print("\nSenha: ");
+            break;
+        case LOGIN_PASSWORD:
+            view.focus = LOGIN_PASSWORD;
+            print("\nSenha: ");
+            break;
+        case LOGIN_VISIBILITY:
+            view.focus = LOGIN_PASSWORD;
+            view.visible = !view.visible;
+            break;
+        case LOGIN_SETTINGS:
+            view.settings = !view.settings;
+            view.focus = view.settings ? LOGIN_CLOCK_FORMAT : LOGIN_USER;
+            view.visible = 0;
+            dirty |= LOGIN_FORM;
+            break;
+        case LOGIN_CLOCK_FORMAT:
+            view.focus = LOGIN_CLOCK_FORMAT;
+            view.clock_12h = clock_12h = !clock_12h;
+            login_clock(clock, clock_12h);
+            dirty |= LOGIN_FORM | LOGIN_HEADER;
+            break;
+        case LOGIN_RESTART:
+            reboot();
+            break;
+        case LOGIN_SHUTDOWN:
+            platform_shutdown();
+            view.status = "A plataforma n\343o concluiu o desligamento.";
+            view.error = 1;
+            break;
+        case LOGIN_SUBMIT: {
+            if (now < retry_at) break;
+            if (*setup && !view.confirm) {
+                if (!terminal_auth_valid_user(user) || str_length(password) < TERMINAL_PASSWORD_MIN) {
+                    view.status = "Use um usu\341rio v\341lido e uma senha de pelo menos 12 caracteres.";
+                    view.error = 1;
+                    view.focus = !terminal_auth_valid_user(user) ? LOGIN_USER : LOGIN_PASSWORD;
+                    break;
+                }
+                view.confirm = 1;
+                view.password = confirmation;
+                view.focus = LOGIN_PASSWORD;
+                view.visible = view.error = 0;
+                view.status = "Digite a senha novamente para confirmar.";
+                print("\nConfirme a senha: ");
+                break;
+            }
+            view.visible = view.error = 0;
+            view.status = "Verificando credenciais...";
+            gui_cursor_restore();
+            login_screen_draw(&view, LOGIN_FIELDS);
+            print("\nVerificando credenciais...\n");
+            int result = login_submit(setup, user, password, str_length(password), confirmation);
+            terminal_auth_clear(password, sizeof(password));
+            terminal_auth_clear(confirmation, sizeof(confirmation));
+            if (result == 1) {
+                local_session_active = 1;
+                break;
+            }
+            view.confirm = 0;
+            view.password = password;
+            view.focus = LOGIN_PASSWORD;
+            view.error = 1;
+            view.status = result < 0 ? "N\343o foi poss\355vel gravar a conta no disco." :
+                *setup ? "As senhas n\343o conferem." : "Usu\341rio ou senha inv\341lidos.";
+            print(result < 0 ? "Nao foi possivel gravar a conta no disco.\n" :
+                  *setup ? "As senhas nao conferem.\n" : "Usuario ou senha invalidos.\n");
+            print("Senha: ");
+            retry_at = scheduler_ticks() + 100;
+            break;
+        }
+        default:
+            break;
+        }
+        if (local_session_active) break;
+        if (action != LOGIN_CONTROL_COUNT) dirty |= LOGIN_FIELDS | LOGIN_FOOTER;
+        if (view.settings && (dirty & LOGIN_FIELDS)) dirty |= LOGIN_FORM;
+        if (dirty || x != gui_mouse_x || y != gui_mouse_y) {
+            gui_cursor_restore();
+            login_screen_draw(&view, dirty);
+            if (gui_mouse_available) gui_cursor_draw();
+            x = gui_mouse_x;
+            y = gui_mouse_y;
+        }
+        if (!key && !click) __asm__ volatile("hlt");
+    }
+    gui_cursor_restore();
+    terminal_auth_clear(password, sizeof(password));
+    terminal_auth_clear(confirmation, sizeof(confirmation));
+}
+
+static void run_local_console(void)
 {
     char input[INPUT_SIZE];
     static char history[16][INPUT_SIZE];
     size_t history_count = 0, history_position = 0;
     size_t length = 0;
 
+    prompt();
+
+    while (local_session_active) {
+        char key = read_key();
+        if (key == '\n') {
+            put_char('\n');
+            input[length] = '\0';
+            if (length && (!history_count || !streq(input, history[(history_count - 1) % 16]))) {
+                size_t slot = history_count % 16;
+                for (size_t i = 0; i <= length; ++i) history[slot][i] = input[i];
+                ++history_count;
+            }
+            history_position = history_count;
+            execute_command(input);
+            length = 0;
+            if (local_session_active) prompt();
+        } else if (key == '\b') {
+            if (length > 0) {
+                --length;
+                put_char('\b');
+            }
+        } else if ((uint8_t)key == 0x80 || (uint8_t)key == 0x81) {
+            if ((uint8_t)key == 0x80) {
+                if (history_position > history_count - (history_count > 16 ? 16 : history_count))
+                    --history_position;
+                else continue;
+            } else {
+                if (history_position < history_count) ++history_position;
+                else continue;
+            }
+            for (size_t i = 0; i < length; ++i) put_char('\b');
+            if (history_position == history_count) {
+                length = 0;
+                input[0] = '\0';
+            } else {
+                size_t slot = history_position % 16;
+                length = 0;
+                while (length < INPUT_SIZE - 1 && history[slot][length]) {
+                    input[length] = history[slot][length];
+                    put_char(input[length++]);
+                }
+                input[length] = '\0';
+            }
+        } else if (key == '\t') {
+            size_t has_arguments = 0;
+            while (has_arguments < length && input[has_arguments] != ' ')
+                ++has_arguments;
+            length = has_arguments < length
+                ? autocomplete_argument(input, length)
+                : autocomplete_command(input, length);
+        } else if ((uint8_t)key >= 0x20 && (uint8_t)key < 0x7f && length < INPUT_SIZE - 1) {
+            input[length++] = key;
+            put_char(key);
+        }
+    }
+    terminal_auth_clear(input, sizeof(input));
+    terminal_auth_clear(history, sizeof(history));
+}
+
+void kernel_main(uint32_t boot_magic_value, uint32_t boot_info_address)
+{
     /* Keep console output on COM1 so it survives a VGA screen reset. */
     outb(0x3F9, 0x00);
     outb(0x3FB, 0x80);
@@ -3156,60 +3542,30 @@ void kernel_main(uint32_t boot_magic_value, uint32_t boot_info_address)
     }
     scheduler_init();
     print("Escalonador de tarefas ativo (timer 100 Hz).\n");
-    if (gui_fb) win_desktop();
-    prompt();
-
-    for (;;) {
-        char key = read_key();
-        if (key == '\n') {
-            put_char('\n');
-            input[length] = '\0';
-            if (length && (!history_count || !streq(input, history[(history_count - 1) % 16]))) {
-                size_t slot = history_count % 16;
-                for (size_t i = 0; i <= length; ++i) history[slot][i] = input[i];
-                ++history_count;
-            }
-            history_position = history_count;
-            execute_command(input);
-            length = 0;
-            prompt();
-        } else if (key == '\b') {
-            if (length > 0) {
-                --length;
-                put_char('\b');
-            }
-        } else if ((uint8_t)key == 0x80 || (uint8_t)key == 0x81) {
-            if ((uint8_t)key == 0x80) {
-                if (history_position > history_count - (history_count > 16 ? 16 : history_count))
-                    --history_position;
-                else continue;
-            } else {
-                if (history_position < history_count) ++history_position;
-                else continue;
-            }
-            for (size_t i = 0; i < length; ++i) put_char('\b');
-            if (history_position == history_count) {
-                length = 0;
-                input[0] = '\0';
-            } else {
-                size_t slot = history_position % 16;
-                length = 0;
-                while (length < INPUT_SIZE - 1 && history[slot][length]) {
-                    input[length] = history[slot][length];
-                    put_char(input[length++]);
-                }
-                input[length] = '\0';
-            }
-        } else if (key == '\t') {
-            size_t has_arguments = 0;
-            while (has_arguments < length && input[has_arguments] != ' ')
-                ++has_arguments;
-            length = has_arguments < length
-                ? autocomplete_argument(input, length)
-                : autocomplete_command(input, length);
-        } else if ((uint8_t)key >= 0x20 && (uint8_t)key < 0x7f && length < INPUT_SIZE - 1) {
-            input[length++] = key;
-            put_char(key);
+    print("Preparando autenticacao...\n");
+    if (gui_fb) {
+        gui_rect(0, 0, gui_width, gui_height, 0x00152136);
+        gui_text(20, 30, "Preparando autenticacao...", 0x00ffffff, 2);
+    }
+    int authentication = disk_ready ? terminal_auth_prepare() : -1;
+    if (authentication < 0) {
+        const char *message = "Credenciais indisponiveis. Verifique o disco ext4 e o suporte a RDRAND.";
+        print(message);
+        print("\n");
+        if (gui_fb) {
+            gui_rect(0, 0, gui_width, gui_height, 0x00152136);
+            gui_text(20, 30, message, 0x00ffffff, 1);
         }
+        for (;;) __asm__ volatile("hlt");
+    }
+
+    int setup = authentication == 0;
+    for (;;) {
+        if (gui_fb && gui_width >= 640 && gui_height >= 480) graphical_login(&setup);
+        else text_login(&setup);
+        if (gui_fb) win_desktop();
+        if (local_session_active) run_local_console();
+        if (disk_ready) (void)ext4_chdir("/");
+        clear_screen();
     }
 }

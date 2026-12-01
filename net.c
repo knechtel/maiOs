@@ -276,14 +276,14 @@ void net_init(const uint8_t mac[6])
     local_ip=0x0A00020F;subnet_mask=0xFFFFFF00;gateway_ip=0x0A000202;dns_ip=0x0A000203;
 }
 
-void net_poll(void)
+static void net_poll_frames(int poll_keyboard)
 {
     /* Network waits can call net_poll millions of times per second. Sampling
        the keyboard every 32 polls keeps Ctrl+C responsive without adding a
        port-I/O operation to every network iteration. */
     scheduler_critical_enter();
     static uint8_t keyboard_poll_divider;
-    if (!interrupt_pending && ++keyboard_poll_divider == 32) {
+    if (poll_keyboard && !interrupt_pending && ++keyboard_poll_divider == 32) {
         keyboard_poll_divider = 0;
         if (maios_poll_keyboard_interrupt()) interrupt_pending = 1;
     }
@@ -297,6 +297,16 @@ void net_poll(void)
         else if(type==ETH_TYPE_IPV4)handle_ipv4(frame,(uint16_t)length);
     }
     scheduler_critical_leave();
+}
+
+void net_poll(void)
+{
+    net_poll_frames(1);
+}
+
+void net_poll_without_keyboard(void)
+{
+    net_poll_frames(0);
 }
 
 static int ipv4_send_from(uint32_t source,uint32_t destination,uint8_t protocol,const uint8_t *payload,uint16_t length)

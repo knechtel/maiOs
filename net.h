@@ -19,6 +19,7 @@ typedef struct {
 
 void net_init(const uint8_t mac[6]);
 void net_poll(void);
+void net_poll_without_keyboard(void);
 int net_interrupt_pending(void);
 void net_clear_interrupt(void);
 void net_request_interrupt(void);

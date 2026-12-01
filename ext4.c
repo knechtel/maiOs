@@ -736,7 +736,7 @@ static int ext4_read_block_impl(uint32_t index,uint8_t *data){
     return mapped==1&&block_read(block,data);
 }
 static void ext4_read_end_impl(void){read_inode=0;zero(read_inode_data,sizeof(read_inode_data));}
-static int ext4_write_begin_impl(const char *name){
+static int ext4_write_begin_impl(const char *name, uint16_t mode){
     uint32_t ino;uint8_t type;
     if(!mounted||active_inode)return 0;
     if(entry_find(name,&ino,&type)) {
@@ -744,7 +744,7 @@ static int ext4_write_begin_impl(const char *name){
     } else {
         if(!allocate_inode(&ino,0))return 0;
         zero(active_inode_data,sizeof(active_inode_data));
-        wr16(active_inode_data,0x81a4);wr16(active_inode_data+26,1);
+        wr16(active_inode_data,(uint16_t)(0x8000 | mode));wr16(active_inode_data+26,1);
         if(!inode_write(ino,active_inode_data)||!dir_add(cwd_inode,name,ino,1))return 0;
     }
     active_inode=ino;
@@ -762,14 +762,14 @@ static int ext4_write_finish_impl(uint32_t size){
     int ok=inode_write(active_inode,active_inode_data);
     active_inode=0;zero(active_inode_data,sizeof(active_inode_data));return ok;
 }
-static int ext4_write_impl(const char *name,const uint8_t *data,size_t size){
-    if(size>MAX_BLOCKS*BLOCK_SIZE||!ext4_write_begin(name))return 0;
+static int ext4_write_impl(const char *name,const uint8_t *data,size_t size,uint16_t mode){
+    if(size>MAX_BLOCKS*BLOCK_SIZE||!ext4_write_begin_impl(name,mode))return 0;
     uint32_t blocks=(size+BLOCK_SIZE-1)/BLOCK_SIZE;
     for(uint32_t i=0;i<blocks;i++){
         size_t n=size-(size_t)i*BLOCK_SIZE;if(n>BLOCK_SIZE)n=BLOCK_SIZE;
-        if(!ext4_write_block(i,data+(size_t)i*BLOCK_SIZE,n)){ext4_write_finish(i*BLOCK_SIZE);return 0;}
+        if(!ext4_write_block_impl(i,data+(size_t)i*BLOCK_SIZE,n)){ext4_write_finish_impl(i*BLOCK_SIZE);return 0;}
     }
-    return ext4_write_finish((uint32_t)size);
+    return ext4_write_finish_impl((uint32_t)size);
 }
 static int ext4_mkdir_impl(const char *name){
     if(!mounted)return 0;
@@ -835,7 +835,7 @@ void ext4_read_end(void){if(read_inode){ext4_read_end_impl();scheduler_critical_
 
 int ext4_write_begin(const char *name){
     scheduler_critical_enter();
-    if(!ext4_write_begin_impl(name)){scheduler_critical_leave();return 0;}
+    if(!ext4_write_begin_impl(name,0644)){scheduler_critical_leave();return 0;}
     return 1;
 }
 int ext4_write_block(uint32_t index,const uint8_t *data,size_t size){return ext4_write_block_impl(index,data,size);}
@@ -844,7 +844,12 @@ int ext4_write_finish(uint32_t size){
     int ok=ext4_write_finish_impl(size);scheduler_critical_leave();return ok;
 }
 int ext4_write(const char *name,const uint8_t *data,size_t size){
-    scheduler_critical_enter();int ok=ext4_write_impl(name,data,size);scheduler_critical_leave();return ok;
+    scheduler_critical_enter();int ok=ext4_write_impl(name,data,size,0644);scheduler_critical_leave();return ok;
+}
+int ext4_write_private(const char *name,const uint8_t *data,size_t size){
+    scheduler_critical_enter();
+    int ok=!ext4_entry_type_impl(name)&&ext4_write_impl(name,data,size,0600);
+    scheduler_critical_leave();return ok;
 }
 int ext4_mkdir(const char *name){scheduler_critical_enter();int ok=ext4_mkdir_impl(name);scheduler_critical_leave();return ok;}
 int ext4_symlink(const char *target,const char *name){scheduler_critical_enter();int ok=ext4_symlink_impl(target,name);scheduler_critical_leave();return ok;}

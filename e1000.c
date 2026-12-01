@@ -6,6 +6,8 @@
 #define E1000_DEVICE_ID 0x100E
 
 #define REG_CTRL 0x0000
+#define REG_STATUS 0x0008
+#define STATUS_LINK_UP (1u << 1)
 #define REG_ICR  0x00C0
 #define REG_IMC  0x00D8
 #define REG_RCTL 0x0100
@@ -235,6 +237,11 @@ int e1000_init(uint8_t mac[6])
     setup_rings();
     e1000_ready = 1;
     return 1;
+}
+
+int e1000_link_up(void)
+{
+    return e1000_ready && (e1000_regs[REG_STATUS / 4] & STATUS_LINK_UP);
 }
 
 int e1000_send(const uint8_t *frame, uint16_t length)

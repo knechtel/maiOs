@@ -68,11 +68,11 @@ $(ARCH_STAMP): $(TMPDIR)/.ready
 	@mkdir -p $(dir $@) $(TMPDIR)
 	@touch $@
 
-$(KERNEL_IMAGE) kernel.elf: boot.o scheduler.o linux_compat.o linux_socket.o linux_pty.o linux_elf.o linux_fs.o memory.o archpkg.o archrepo.o zstd.o $(CPYTHON_KERNEL_OBJECT) $(DROPBEAR_OBJECT) $(SSH_SHELL_OBJECT) pacman.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a $(CPYTHON_ARCHIVE) $(CPYTHON_RUNTIME) $(CPYTHON_ADAPTER) linker.ld
-	$(LD) $(LDFLAGS) -o $@ boot.o scheduler.o linux_compat.o linux_socket.o linux_pty.o linux_elf.o linux_fs.o memory.o archpkg.o archrepo.o zstd.o $(CPYTHON_KERNEL_OBJECT) $(DROPBEAR_OBJECT) $(SSH_SHELL_OBJECT) pacman.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a $(CPYTHON_ADAPTER) $(CPYTHON_ARCHIVE) $(CPYTHON_RUNTIME) $(CPYTHON_LIBGCC)
+$(KERNEL_IMAGE) kernel.elf: boot.o scheduler.o linux_compat.o linux_socket.o linux_pty.o linux_elf.o linux_fs.o memory.o archpkg.o archrepo.o zstd.o $(CPYTHON_KERNEL_OBJECT) terminal_auth.o build/login_screen.o build/platform_power.o $(DROPBEAR_OBJECT) $(SSH_SHELL_OBJECT) pacman.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a $(CPYTHON_ARCHIVE) $(CPYTHON_RUNTIME) $(CPYTHON_ADAPTER) linker.ld
+	$(LD) $(LDFLAGS) -o $@ boot.o scheduler.o linux_compat.o linux_socket.o linux_pty.o linux_elf.o linux_fs.o memory.o archpkg.o archrepo.o zstd.o $(CPYTHON_KERNEL_OBJECT) terminal_auth.o build/login_screen.o build/platform_power.o $(DROPBEAR_OBJECT) $(SSH_SHELL_OBJECT) pacman.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a $(CPYTHON_ADAPTER) $(CPYTHON_ARCHIVE) $(CPYTHON_RUNTIME) $(CPYTHON_LIBGCC)
 
-kernel-pvh.elf: boot.o scheduler.o linux_compat.o linux_socket.o linux_pty.o linux_elf.o linux_fs.o memory.o archpkg.o archrepo.o zstd.o $(CPYTHON_KERNEL_OBJECT) $(DROPBEAR_OBJECT) $(SSH_SHELL_OBJECT) pacman.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a $(CPYTHON_ARCHIVE) $(CPYTHON_RUNTIME) $(CPYTHON_ADAPTER) linker-pvh.ld
-	$(LD) -m elf_x86_64 -T linker-pvh.ld -o $@ boot.o scheduler.o linux_compat.o linux_socket.o linux_pty.o linux_elf.o linux_fs.o memory.o archpkg.o archrepo.o zstd.o $(CPYTHON_KERNEL_OBJECT) $(DROPBEAR_OBJECT) $(SSH_SHELL_OBJECT) pacman.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a $(CPYTHON_ADAPTER) $(CPYTHON_ARCHIVE) $(CPYTHON_RUNTIME) $(CPYTHON_LIBGCC)
+kernel-pvh.elf: boot.o scheduler.o linux_compat.o linux_socket.o linux_pty.o linux_elf.o linux_fs.o memory.o archpkg.o archrepo.o zstd.o $(CPYTHON_KERNEL_OBJECT) terminal_auth.o build/login_screen.o build/platform_power.o $(DROPBEAR_OBJECT) $(SSH_SHELL_OBJECT) pacman.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a $(CPYTHON_ARCHIVE) $(CPYTHON_RUNTIME) $(CPYTHON_ADAPTER) linker-pvh.ld
+	$(LD) -m elf_x86_64 -T linker-pvh.ld -o $@ boot.o scheduler.o linux_compat.o linux_socket.o linux_pty.o linux_elf.o linux_fs.o memory.o archpkg.o archrepo.o zstd.o $(CPYTHON_KERNEL_OBJECT) terminal_auth.o build/login_screen.o build/platform_power.o $(DROPBEAR_OBJECT) $(SSH_SHELL_OBJECT) pacman.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a $(CPYTHON_ADAPTER) $(CPYTHON_ARCHIVE) $(CPYTHON_RUNTIME) $(CPYTHON_LIBGCC)
 
 virtio_blk.o: virtio_blk.c virtio_blk.h $(ARCH_STAMP)
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -144,12 +144,21 @@ linux_fs.o: linux_fs.c linux_fs.h linux_pty.h ext4.h memory.h $(ARCH_STAMP)
 memory.o: memory.c memory.h $(ARCH_STAMP)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-kernel.o: kernel.c third_party/cpython/ports/maios/cpython_port.h scheduler.h pacman.h archrepo.h memory.h linux_elf.h linux_compat.h virtio_blk.h $(ARCH_STAMP)
+kernel.o: kernel.c terminal_auth.h login_screen.h platform_power.h third_party/cpython/ports/maios/cpython_port.h scheduler.h pacman.h archrepo.h memory.h linux_elf.h linux_compat.h virtio_blk.h $(ARCH_STAMP)
 	$(CC) $(CFLAGS) -I$(CPYTHON_PORT) -c $< -o $@
 
-$(CPYTHON_KERNEL_OBJECT): kernel.c third_party/cpython/ports/maios/cpython_port.h scheduler.h pacman.h archpkg.h archrepo.h memory.h linux_elf.h linux_compat.h virtio_blk.h $(ARCH_STAMP)
+$(CPYTHON_KERNEL_OBJECT): kernel.c terminal_auth.h login_screen.h platform_power.h third_party/cpython/ports/maios/cpython_port.h scheduler.h pacman.h archpkg.h archrepo.h memory.h linux_elf.h linux_compat.h virtio_blk.h $(ARCH_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -I$(CPYTHON_PORT) -c $< -o $@
+
+build/login_screen.o: login_screen.c login_screen.h assets/login-font.bin assets/login-logo-font.bin $(ARCH_STAMP)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/platform_power.o: platform_power.c platform_power.h $(ARCH_STAMP)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+terminal_auth.o: terminal_auth.c terminal_auth.h ext4.h $(ARCH_STAMP)
+	$(CC) $(CFLAGS) -Ithird_party/bearssl/inc -c $< -o $@
 
 $(CPYTHON_STAMP): $(CPYTHON_PORT)/Makefile $(CPYTHON_PORT)/config.site $(CPYTHON_PORT)/Modules.Setup.local.example third_party/cpython/Include/patchlevel.h third_party/cpython/config.sub third_party/cpython/configure third_party/cpython/configure.ac third_party/cpython/Makefile.pre.in third_party/cpython/Tools/scripts/freeze_modules.py
 	$(MAKE) -C $(CPYTHON_PORT) configure CC='$(CPYTHON_CC)' CFLAGS='$(CPYTHON_CFLAGS)' SYSROOT='$(CPYTHON_SYSROOT)' BUILD_DIR='$(abspath $(CPYTHON_BUILD))'
@@ -241,7 +250,7 @@ run-grub: grub-iso $(MAIOS_DISK)
 	qemu-system-x86_64 $(QEMU_ACCEL_FLAGS) $(QEMU_DISPLAY_FLAGS) -m 4096M -cpu max -k pt-br -cdrom $(GRUB_ISO) -boot d -drive if=none,id=maiosdisk,file=$(MAIOS_DISK),format=raw -device virtio-blk-pci,drive=maiosdisk,disable-modern=on -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8070-:8070,hostfwd=tcp:127.0.0.1:2222-:22 -serial stdio -no-reboot
 
 clean:
-	rm -f boot.o scheduler.o kernel.o pacman.o archpkg.o archrepo.o zstd.o linux_compat.o linux_socket.o linux_pty.o linux_elf.o linux_fs.o memory.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a kernel.elf kernel-cpython.elf kernel-pvh.elf $(GRUB_ISO)
+	rm -f boot.o scheduler.o kernel.o terminal_auth.o build/login_screen.o build/platform_power.o pacman.o archpkg.o archrepo.o zstd.o linux_compat.o linux_socket.o linux_pty.o linux_elf.o linux_fs.o memory.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a kernel.elf kernel-cpython.elf kernel-pvh.elf $(GRUB_ISO)
 	rm -rf build/bearssl
 	rm -f $(ARCH_STAMP)
 	rm -rf $(CPYTHON_BUILD)
