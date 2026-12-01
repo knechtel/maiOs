@@ -203,8 +203,15 @@ para outras tarefas.
 O shell interativo por SSH também aceita `django-admin runserver &`. No
 console do maiOs, inicie o SSH com `ssh-server`. Na sessão SSH, entre na pasta
 do projeto e execute o comando. O prompt volta enquanto o Django inicia na
-porta 8070. O servidor continua ativo após a desconexão do SSH. Use
+porta 8070. Digite `exit` para fechar a sessão SSH. O Django continua ativo após a desconexão. Use
 `python-stop` no shell SSH ou no console do maiOs para encerrá-lo.
+
+Use `ssh-server &` para iniciar o SSH em segundo plano na porta 22 e liberar
+o terminal local. Para escolher outra porta, use `ssh-server PORTA &`.
+O servidor aceita uma sessão por vez e volta a escutar após a desconexão.
+Use `ssh-stop` no terminal local para encerrá-lo. Enquanto ele estiver ativo,
+`run` e `vi` ficam indisponíveis porque compartilham o ambiente Linux com o
+Dropbear.
 
 Após `django-admin runserver &`, execute `django-perf` para consultar as etapas
 de inicialização e o tempo total, inclusive enquanto ela estiver em andamento.
@@ -366,6 +373,13 @@ No terminal gráfico, `edit ARQUIVO` abre o arquivo indicado ou prepara um novo;
 caminhos relativos partem do diretório atual do terminal. No editor, F2
 maximiza ou restaura a janela e F3 minimiza ou restaura; também é possível
 usar os botões da janela e da barra de tarefas.
+
+Em **Iniciar → Navegador HTTP**, digite um endereço como
+`http://10.0.2.2:8000/` e pressione Enter. Clique no botão `/` ao lado do
+endereço para inserir uma barra. Use as setas para rolar e Esc para fechar.
+A janela exibe texto simples e o texto extraído de HTML, com limite de 16 KiB
+por resposta. Páginas que exigem HTTPS, JavaScript ou imagens
+precisam de outro navegador.
 
 O alvo `grub-iso` gera `maios-grub.iso`; `run-grub` inicia essa ISO no QEMU e
 anexa a imagem ext4 do maiOS.
