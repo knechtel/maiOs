@@ -47,6 +47,8 @@ DROPBEAR_OBJECT = $(DROPBEAR_BUILD)/ssh_server.o
 SSH_SHELL_BINARY = $(CURDIR)/build/maios-ssh-shell
 SSH_SHELL_OBJECT = $(CURDIR)/build/maios_ssh_shell.o
 MAIOS_DISK ?= ext4-2g.netsurf.img
+FIREFOX_ARCHIVE ?= /tmp/maios-firefox/firefox-latest.tar.bz2
+FIREFOX_PACKAGE = build/firefox-maios-161.0.1-1-x86_64.pkg.tar.zst
 GRUB_ISO = maios-grub.iso
 GRUB_ISO_ROOT = build/grub/iso
 ARCH_STAMP = build/x86_64.stamp
@@ -56,7 +58,7 @@ QEMU_ACCEL ?= kvm
 QEMU_ACCEL_FLAGS = -accel $(QEMU_ACCEL) $(if $(filter kvm,$(QEMU_ACCEL)),-accel tcg,)
 QEMU_DISPLAY_FLAGS ?= -display gtk,zoom-to-fit=off
 
-.PHONY: all run run-grub run-pvh grub-iso clean micropython-force install-python-stdlib
+.PHONY: all run run-grub run-pvh grub-iso clean micropython-force install-python-stdlib firefox-package firefox-stage
 
 all: $(KERNEL_IMAGE)
 
@@ -69,7 +71,7 @@ $(ARCH_STAMP): $(TMPDIR)/.ready
 	@touch $@
 
 MAIOS_CPPFLAGS = -I. -Isrc/net -Isrc/fs -Isrc/linux -Isrc/packages -Isrc/ui
-KERNEL_OBJECTS = boot.o scheduler.o build/maios/linux/linux_compat.o build/maios/linux/linux_socket.o build/maios/linux/linux_pty.o \
+KERNEL_OBJECTS = boot.o scheduler.o build/maios/linux/linux_compat.o build/maios/linux/linux_socket.o build/maios/linux/linux_pty.o build/maios/linux/linux_memfd.o \
     build/maios/linux/linux_elf.o build/maios/linux/linux_fs.o memory.o build/maios/packages/archpkg.o build/maios/packages/archrepo.o \
     zstd.o $(CPYTHON_KERNEL_OBJECT) build/maios/ui/terminal_auth.o build/maios/ui/login_screen.o build/platform_power.o \
     $(DROPBEAR_OBJECT) $(SSH_SHELL_OBJECT) build/maios/packages/pacman.o gitpack.o build/maios/fs/ext4.o \
@@ -199,6 +201,14 @@ ext4-2g.img:
 
 install-python-stdlib: ext4-2g.img $(PYTHON_STDLIB_ZIP)
 	python3 tools/install_python_stdlib.py ext4-2g.img $(PYTHON_STDLIB_ZIP)
+
+$(FIREFOX_PACKAGE): tools/firefox/build.py tools/firefox/maios_wayland.c $(FIREFOX_ARCHIVE)
+	python3 tools/firefox/build.py $(FIREFOX_ARCHIVE) --output $@
+
+firefox-package: $(FIREFOX_PACKAGE)
+
+firefox-stage: $(FIREFOX_PACKAGE) $(MAIOS_DISK)
+	debugfs -w -R "write $(FIREFOX_PACKAGE) /root/firefox-maios-161.0.1-1-x86_64.pkg.tar.zst" $(MAIOS_DISK)
 
 run: run-grub
 

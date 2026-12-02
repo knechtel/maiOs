@@ -3,6 +3,7 @@
 #include "ext4.h"
 #include "linux_compat.h"
 #include "linux_elf.h"
+#include "linux_fs.h"
 #include "memory.h"
 #include "scheduler.h"
 
@@ -18,6 +19,7 @@ extern void maios_linux_console_process_active(int active);
 #define ELF_EM_X86_64 62u
 #define ELF_MAX_PROGRAM_HEADERS 64u
 #define ELF_STACK_PAGES 256u
+#define EXEC_VECTOR_LIMIT 64u
 #define PAGE_SIZE 4096u
 #define MAX_ELF_IMAGE (8u * 1024u * 1024u)
 #define MAIN_PIE_OFFSET 0x100000000ull
@@ -37,6 +39,11 @@ typedef struct __attribute__((packed)) {
     uint64_t offset, vaddr, paddr, filesz, memsz, align;
 } elf64_program_header_t;
 
+typedef struct __attribute__((packed)) {
+    int64_t tag;
+    uint64_t value;
+} elf64_dynamic_entry_t;
+
 typedef struct {
     uint64_t bias, entry, phdr, highest_address;
     uint16_t phent, phnum;
@@ -49,6 +56,13 @@ static uint8_t exec_image[MAX_ELF_IMAGE];
 static int range_inside(uint64_t offset, uint64_t length, size_t total)
 {
     return offset <= total && length <= (uint64_t)total - offset;
+}
+
+static uint64_t linux_at_hwcap(void)
+{
+    uint32_t eax = 1, ebx, ecx, edx;
+    __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
+    return edx;
 }
 
 static int parse_elf(const void *image, size_t image_size,
@@ -102,11 +116,33 @@ static int rebase_fixed_executable(const void **image, size_t image_size)
     header->entry += MAIOS_USER_BASE;
     for (uint16_t i = 0; i < header->phnum; ++i) {
         elf64_program_header_t *ph = &programs[i];
-        if (ph->type == ELF_PT_INTERP || !ph->vaddr) continue;
+        if (!ph->vaddr) continue;
         if (ph->vaddr > UINT64_MAX - MAIOS_USER_BASE ||
             ph->paddr > UINT64_MAX - MAIOS_USER_BASE) return 0;
         ph->vaddr += MAIOS_USER_BASE;
         ph->paddr += MAIOS_USER_BASE;
+    }
+    for (uint16_t i = 0; i < header->phnum; ++i) {
+        const elf64_program_header_t *ph = &programs[i];
+        if (ph->type != ELF_PT_DYNAMIC) continue;
+        if (!range_inside(ph->offset, ph->filesz, image_size) ||
+            ph->filesz % sizeof(elf64_dynamic_entry_t)) return 0;
+        elf64_dynamic_entry_t *entries =
+            (elf64_dynamic_entry_t *)(exec_image + ph->offset);
+        size_t count = ph->filesz / sizeof(*entries);
+        for (size_t j = 0; j < count && entries[j].tag != 0; ++j) {
+            switch ((uint64_t)entries[j].tag) {
+            case 3: case 4: case 5: case 6: case 7: case 12: case 13:
+            case 17: case 23: case 25: case 26: case 32:
+            case 0x6ffffef5ull: case 0x6ffffff0ull:
+            case 0x6ffffffcull: case 0x6ffffffeull:
+                if (entries[j].value > UINT64_MAX - MAIOS_USER_BASE) return 0;
+                entries[j].value += MAIOS_USER_BASE;
+                break;
+            default:
+                break;
+            }
+        }
     }
     *image = exec_image;
     return 1;
@@ -176,19 +212,23 @@ static int load_segments(const void *image, size_t image_size, uint64_t bias,
 static int load_interpreter(const char *path, uint64_t *image_page,
                             uint32_t *image_size)
 {
-    if (!ext4_read_start(path, image_size) || !*image_size ||
+    static const char *const linux_loaders[] = {
+        "/lib64/ld-linux-x86-64.so.2",
+        "/lib/ld-linux-x86-64.so.2",
+        "/usr/lib/ld-linux-x86-64.so.2"
+    };
+    static const char maios_loader[] = "/apps/netsurf/lib/ld-linux-x86-64.so.2";
+    int use_maios_loader = 0;
+    for (size_t i = 0; i < sizeof(linux_loaders) / sizeof(linux_loaders[0]); ++i) {
+        size_t n = 0;
+        while (path[n] && linux_loaders[i][n] && path[n] == linux_loaders[i][n]) ++n;
+        if (!path[n] && !linux_loaders[i][n]) { use_maios_loader = 1; break; }
+    }
+    const char *load_path = use_maios_loader ? maios_loader : path;
+    if (!ext4_read_start(load_path, image_size) || !*image_size ||
         *image_size > MAX_ELF_IMAGE) {
         ext4_read_end();
         return 0;
-    }
-    uint64_t pages = (*image_size + PAGE_SIZE - 1u) / PAGE_SIZE;
-    uint64_t first = 0;
-    for (uint64_t i = 0; i < pages; ++i) {
-        uint64_t page = memory_alloc_page();
-        if (!page || (i && page != first + i * PAGE_SIZE)) {
-            ext4_read_end(); return 0;
-        }
-        if (!i) first = page;
     }
     uint8_t block[1024];
     uint32_t offset = 0;
@@ -197,13 +237,14 @@ static int load_interpreter(const char *path, uint64_t *image_page,
         if (!ext4_read_block(i, block)) { ok = 0; break; }
         uint32_t count = *image_size - offset;
         if (count > sizeof(block)) count = sizeof(block);
-        uint8_t *destination = (uint8_t *)(uintptr_t)(first + offset);
-        for (uint32_t j = 0; j < count; ++j) destination[j] = block[j];
+        for (uint32_t j = 0; j < count; ++j) exec_image[offset + j] = block[j];
         offset += count;
     }
     ext4_read_end();
     if (!ok) return 0;
-    *image_page = first;
+    /* Main image segments are already copied into user memory. Reuse the
+     * staging buffer rather than requiring a large contiguous physical run. */
+    *image_page = (uintptr_t)exec_image;
     return 1;
 }
 
@@ -221,6 +262,7 @@ int linux_elf_run(const void *image, size_t image_size,
     uint64_t original_address_space = memory_current_address_space();
     int result = -1;
     linux_process_reset();
+    linux_fs_set_executable_path(argument_count && arguments ? arguments[0] : 0);
     const elf64_header_t *header;
     const elf64_program_header_t *programs;
     if (!rebase_fixed_executable(&image, image_size)) goto done;
@@ -282,6 +324,8 @@ int linux_elf_run(const void *image, size_t image_size,
     static const char env_term[] = "TERM=vt100";
     static const char env_home[] = "HOME=/";
     static const char env_path[] = "PATH=/bin:/usr/bin";
+    static const char env_library_path[] =
+        "LD_LIBRARY_PATH=/apps/firefox:/apps/firefox/lib:/apps/netsurf/lib:/usr/lib:/lib";
     if (!argument_count || !arguments || argument_count > 16) goto done;
     uint64_t argv_pointers[16];
     for (size_t i = argument_count; i > 0; --i) {
@@ -296,6 +340,8 @@ int linux_elf_run(const void *image, size_t image_size,
     uint64_t path_ptr = push_user_string(&user_stack, env_path, sizeof(env_path));
     uint64_t home_ptr = push_user_string(&user_stack, env_home, sizeof(env_home));
     uint64_t term_ptr = push_user_string(&user_stack, env_term, sizeof(env_term));
+    uint64_t library_path_ptr = push_user_string(&user_stack, env_library_path,
+                                                  sizeof(env_library_path));
     uint64_t random_bytes[2];
     uint32_t tsc_low, tsc_high;
     __asm__ volatile("rdtsc" : "=a"(tsc_low), "=d"(tsc_high));
@@ -304,7 +350,7 @@ int linux_elf_run(const void *image, size_t image_size,
     user_stack -= sizeof(random_bytes);
     uint64_t random_ptr = user_stack;
     if (!memory_load_to_user(random_ptr, random_bytes, sizeof(random_bytes)) ||
-        !execfn_ptr || !path_ptr || !home_ptr || !term_ptr) goto done;
+        !execfn_ptr || !path_ptr || !home_ptr || !term_ptr || !library_path_ptr) goto done;
 
     uint64_t words[64];
     size_t word_count = 0;
@@ -312,7 +358,8 @@ int linux_elf_run(const void *image, size_t image_size,
     PUSH_WORD(argument_count); /* argc */
     for (size_t i = 0; i < argument_count; ++i) PUSH_WORD(argv_pointers[i]);
     PUSH_WORD(0); /* argv terminator */
-    PUSH_WORD(term_ptr); PUSH_WORD(home_ptr); PUSH_WORD(path_ptr); PUSH_WORD(0); /* envp */
+    PUSH_WORD(library_path_ptr); PUSH_WORD(term_ptr); PUSH_WORD(home_ptr);
+    PUSH_WORD(path_ptr); PUSH_WORD(0); /* envp */
     PUSH_WORD(3); PUSH_WORD(main_image.phdr); /* AT_PHDR */
     PUSH_WORD(4); PUSH_WORD(main_image.phent); /* AT_PHENT */
     PUSH_WORD(5); PUSH_WORD(main_image.phnum); /* AT_PHNUM */
@@ -320,11 +367,15 @@ int linux_elf_run(const void *image, size_t image_size,
     PUSH_WORD(7); PUSH_WORD(interpreter_base); /* AT_BASE */
     PUSH_WORD(8); PUSH_WORD(0); /* AT_FLAGS */
     PUSH_WORD(9); PUSH_WORD(main_image.entry); /* AT_ENTRY */
+    PUSH_WORD(16); PUSH_WORD(linux_at_hwcap()); /* AT_HWCAP */
+    PUSH_WORD(17); PUSH_WORD(100); /* AT_CLKTCK */
     PUSH_WORD(11); PUSH_WORD(0); /* AT_UID */
     PUSH_WORD(12); PUSH_WORD(0); /* AT_EUID */
     PUSH_WORD(13); PUSH_WORD(0); /* AT_GID */
     PUSH_WORD(14); PUSH_WORD(0); /* AT_EGID */
+    PUSH_WORD(23); PUSH_WORD(0); /* AT_SECURE */
     PUSH_WORD(25); PUSH_WORD(random_ptr); /* AT_RANDOM */
+    PUSH_WORD(26); PUSH_WORD(0); /* AT_HWCAP2: no kernel-enabled extensions */
     PUSH_WORD(31); PUSH_WORD(execfn_ptr); /* AT_EXECFN */
     PUSH_WORD(0); PUSH_WORD(0); /* AT_NULL */
 #undef PUSH_WORD
@@ -361,12 +412,12 @@ static int user_string_copy(uint64_t source, char *destination, size_t capacity)
     return 0;
 }
 
-static int user_vector_copy(uint64_t source, char strings[16][128],
-                            uint64_t pointers[16], size_t *count)
+static int user_vector_copy(uint64_t source, char strings[EXEC_VECTOR_LIMIT][128],
+                            uint64_t pointers[EXEC_VECTOR_LIMIT], size_t *count)
 {
     *count = 0;
     if (!source) return 1;
-    for (size_t i = 0; i < 16; ++i) {
+    for (size_t i = 0; i < EXEC_VECTOR_LIMIT; ++i) {
         if (!memory_copy_from_user(&pointers[i], source + i * sizeof(uint64_t),
                                    sizeof(uint64_t))) return 0;
         if (!pointers[i]) { *count = i; return 1; }
@@ -398,8 +449,9 @@ int64_t linux_elf_execve(uint64_t user_path, uint64_t user_argv,
                          uint64_t user_envp, uint64_t *saved_registers)
 {
     if (!saved_registers) return -14;
-    char path[128], arguments[16][128], environment[16][128];
-    uint64_t argument_ptrs[16], environment_ptrs[16];
+    char path[128];
+    char arguments[EXEC_VECTOR_LIMIT][128], environment[EXEC_VECTOR_LIMIT][128];
+    uint64_t argument_ptrs[EXEC_VECTOR_LIMIT], environment_ptrs[EXEC_VECTOR_LIMIT];
     size_t argument_count, environment_count;
     if (!user_string_copy(user_path, path, sizeof(path))) return -36;
     if (!user_vector_copy(user_argv, arguments, argument_ptrs, &argument_count) ||
@@ -469,8 +521,6 @@ int64_t linux_elf_execve(uint64_t user_path, uint64_t user_argv,
         launch_entry = interpreter_image.entry;
         if (interpreter_image.highest_address > highest_address)
             highest_address = interpreter_image.highest_address;
-        for (uint32_t i = 0; i < (interpreter_size + PAGE_SIZE - 1u) / PAGE_SIZE; ++i)
-            memory_free_page(interpreter_page + (uint64_t)i * PAGE_SIZE);
         interpreter_page = 0;
     }
 
@@ -481,7 +531,7 @@ int64_t linux_elf_execve(uint64_t user_path, uint64_t user_argv,
         if (!physical || !memory_map_user_page(address, physical, 1)) goto exec_failed;
     }
     uint64_t user_stack = stack_top;
-    uint64_t argv_addresses[16], env_addresses[16];
+    uint64_t argv_addresses[EXEC_VECTOR_LIMIT], env_addresses[EXEC_VECTOR_LIMIT];
     for (size_t i = argument_count; i > 0; --i) {
         size_t length = 0; while (arguments[i - 1][length]) ++length;
         argv_addresses[i - 1] = push_user_string(&user_stack, arguments[i - 1], length + 1);
@@ -504,7 +554,7 @@ int64_t linux_elf_execve(uint64_t user_path, uint64_t user_argv,
     uint64_t random_ptr = user_stack;
     if (!memory_load_to_user(random_ptr, random_values, sizeof(random_values))) goto exec_failed;
 
-    uint64_t words[128]; size_t word_count = 0;
+    uint64_t words[256]; size_t word_count = 0;
 #define EXEC_PUSH(value) do { words[word_count++] = (uint64_t)(value); } while (0)
     EXEC_PUSH(argument_count);
     for (size_t i = 0; i < argument_count; ++i) EXEC_PUSH(argv_addresses[i]);
@@ -517,7 +567,11 @@ int64_t linux_elf_execve(uint64_t user_path, uint64_t user_argv,
     EXEC_PUSH(6); EXEC_PUSH(PAGE_SIZE);
     EXEC_PUSH(7); EXEC_PUSH(interpreter_base);
     EXEC_PUSH(9); EXEC_PUSH(main_image.entry);
+    EXEC_PUSH(16); EXEC_PUSH(linux_at_hwcap()); /* AT_HWCAP */
+    EXEC_PUSH(17); EXEC_PUSH(100); /* AT_CLKTCK */
+    EXEC_PUSH(23); EXEC_PUSH(0); /* AT_SECURE */
     EXEC_PUSH(25); EXEC_PUSH(random_ptr);
+    EXEC_PUSH(26); EXEC_PUSH(0); /* AT_HWCAP2 */
     EXEC_PUSH(31); EXEC_PUSH(execfn);
     EXEC_PUSH(0); EXEC_PUSH(0);
 #undef EXEC_PUSH
@@ -533,6 +587,7 @@ int64_t linux_elf_execve(uint64_t user_path, uint64_t user_argv,
         memory_destroy_address_space(original_space);
     linux_set_program_break(highest_address);
     linux_exec_set_state(user_stack);
+    linux_fs_set_executable_path(path);
     for (unsigned int i = 0; i < 15; ++i) saved_registers[i] = 0;
     saved_registers[12] = launch_entry;
     saved_registers[4] = 0x202;
@@ -540,9 +595,6 @@ int64_t linux_elf_execve(uint64_t user_path, uint64_t user_argv,
     return 0;
 
 exec_failed:
-    if (interpreter_page)
-        for (uint32_t i = 0; i < (interpreter_size + PAGE_SIZE - 1u) / PAGE_SIZE; ++i)
-            memory_free_page(interpreter_page + (uint64_t)i * PAGE_SIZE);
     memory_switch_address_space(original_space);
     memory_destroy_address_space(staged_space);
     scheduler_critical_leave();

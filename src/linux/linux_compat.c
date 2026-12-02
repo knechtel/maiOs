@@ -6,11 +6,14 @@
 #include "linux_elf.h"
 #include "linux_socket.h"
 #include "linux_pty.h"
+#include "linux_memfd.h"
 
 #include "scheduler.h"
 
 extern int maios_ssh_django_runserver(void);
 extern int maios_ssh_django_stop(void);
+extern void maios_linux_console_write(const char *, size_t);
+static void linux_print_hex64(uint64_t value);
 
 #define TSS_SELECTOR 0x38u
 #define LINUX_ENOSYS 38
@@ -27,7 +30,7 @@ extern int maios_ssh_django_stop(void);
 #define ARCH_GET_FS 0x1003u
 
 typedef struct { uint64_t user_rsp, kernel_rsp, return_rsp, exit_code, kernel_rflags; } syscall_cpu_t;
-#define LINUX_THREAD_LIMIT 8u
+#define LINUX_THREAD_LIMIT 64u
 #define LINUX_THREAD_STACK_SIZE 65536u
 static syscall_cpu_t syscall_cpus[LINUX_THREAD_LIMIT];
 static uint8_t linux_thread_stacks[LINUX_THREAD_LIMIT][LINUX_THREAD_STACK_SIZE]
@@ -98,27 +101,272 @@ static int linux_random_u64(uint64_t *value)
 #define EVENTFD_CLOEXEC 0x80000u
 static struct {
     uint64_t value;
-    uint8_t used;
+    uint16_t references;
+    uint8_t used, nonblock;
 } eventfds[EVENTFD_COUNT];
+static uint8_t task_event_fds[LINUX_THREAD_LIMIT][EVENTFD_COUNT];
+
+#define EPOLL_FD_FIRST 136u
+#define EPOLL_COUNT 8u
+#define EPOLL_WATCH_COUNT 32u
+static int linux_fd_valid(uint64_t fd);
+static int eventfd_index(uint64_t fd);
+extern int maios_linux_console_input_ready(void);
+typedef struct __attribute__((packed)) { uint32_t events; uint64_t data; } linux_epoll_event_t;
+typedef struct { int32_t fd; uint32_t events; uint64_t data; uint8_t used; } linux_epoll_watch_t;
+typedef struct {
+    linux_epoll_watch_t watches[EPOLL_WATCH_COUNT];
+    uint16_t references;
+    uint8_t used, cloexec;
+} linux_epoll_t;
+static linux_epoll_t epolls[EPOLL_COUNT];
+static uint8_t task_epoll_fds[LINUX_THREAD_LIMIT][EPOLL_COUNT];
+
+static int epoll_index(uint64_t fd)
+{
+    if (fd < EPOLL_FD_FIRST || fd >= EPOLL_FD_FIRST + EPOLL_COUNT) return -1;
+    unsigned int task = task_current_id(), slot = (unsigned int)fd - EPOLL_FD_FIRST;
+    if (task >= LINUX_THREAD_LIMIT || !task_epoll_fds[task][slot]) return -1;
+    unsigned int index = task_epoll_fds[task][slot] - 1u;
+    return epolls[index].used ? (int)index : -1;
+}
+
+static int64_t epoll_create_linux(uint64_t flags)
+{
+    if (flags & ~0x80000ull) return -22;
+    unsigned int task = task_current_id();
+    if (task >= LINUX_THREAD_LIMIT) return -24;
+    for (unsigned int i = 0; i < EPOLL_COUNT; ++i) {
+        if (epolls[i].used) continue;
+        epolls[i] = (linux_epoll_t){ .references = 1, .used = 1,
+                                     .cloexec = (flags & 0x80000u) != 0 };
+        task_epoll_fds[task][i] = (uint8_t)(i + 1u);
+        return EPOLL_FD_FIRST + i;
+    }
+    return -24;
+}
+
+static void epoll_process_fork(unsigned int parent, unsigned int child)
+{
+    if (parent >= LINUX_THREAD_LIMIT || child >= LINUX_THREAD_LIMIT) return;
+    for (unsigned int i = 0; i < EPOLL_COUNT; ++i) {
+        uint8_t reference = task_epoll_fds[parent][i];
+        task_epoll_fds[child][i] = reference;
+        if (reference && epolls[reference - 1u].references != UINT16_MAX)
+            ++epolls[reference - 1u].references;
+    }
+}
+
+static void epoll_process_exit(unsigned int task)
+{
+    if (task >= LINUX_THREAD_LIMIT) return;
+    for (unsigned int i = 0; i < EPOLL_COUNT; ++i) {
+        uint8_t reference = task_epoll_fds[task][i];
+        task_epoll_fds[task][i] = 0;
+        if (reference && epolls[reference - 1u].references &&
+            --epolls[reference - 1u].references == 0)
+            epolls[reference - 1u] = (linux_epoll_t){0};
+    }
+}
+
+static int64_t epoll_close_linux(uint64_t fd)
+{
+    int index = epoll_index(fd);
+    if (index < 0) return -LINUX_EBADF;
+    unsigned int task = task_current_id(), slot = (unsigned int)fd - EPOLL_FD_FIRST;
+    task_epoll_fds[task][slot] = 0;
+    if (epolls[index].references && --epolls[index].references == 0)
+        epolls[index] = (linux_epoll_t){0};
+    return 0;
+}
+
+static int epoll_fd_event(uint64_t fd, uint32_t requested, uint32_t *ready)
+{
+    *ready = 0;
+    if (!linux_fd_valid(fd)) { *ready = 0x20u; return 1; }
+    int event = eventfd_index(fd);
+    if (event >= 0) {
+        if (eventfds[event].value) *ready |= 0x001u;
+        if (eventfds[event].value < UINT64_MAX - 1u) *ready |= 0x004u;
+    } else if (linux_socket_fd_valid(fd)) {
+        if (linux_socket_read_ready(fd)) *ready |= 0x001u;
+        if (linux_socket_write_ready(fd)) *ready |= 0x004u;
+    } else if (linux_pty_fd_valid(fd)) {
+        if (linux_pty_read_ready(fd)) *ready |= 0x001u;
+        if (linux_pty_write_ready(fd)) *ready |= 0x004u;
+    } else if (linux_memfd_fd_valid(fd)) {
+        *ready |= 0x005u;
+    } else if (fd == 0) {
+        if (maios_linux_console_input_ready()) *ready |= 0x001u;
+    } else if (fd == 1 || fd == 2 || linux_fs_fd_valid(fd)) {
+        *ready |= 0x004u;
+        if (fd >= 3) *ready |= 0x001u;
+    }
+    *ready &= requested | 0x038u;
+    return *ready != 0;
+}
+
+static int64_t epoll_ctl_linux(uint64_t epfd, uint64_t operation,
+                               uint64_t fd, uint64_t event_address)
+{
+    int index = epoll_index(epfd);
+    if (index < 0 || epoll_index(fd) >= 0 || (int32_t)fd < 0 || !linux_fd_valid(fd))
+        return -LINUX_EBADF;
+    linux_epoll_t *epoll = &epolls[index];
+    int found = -1, free_slot = -1;
+    for (unsigned int i = 0; i < EPOLL_WATCH_COUNT; ++i) {
+        if (epoll->watches[i].used && epoll->watches[i].fd == (int32_t)fd) found = (int)i;
+        if (!epoll->watches[i].used && free_slot < 0) free_slot = (int)i;
+    }
+    if (operation == 2) { /* EPOLL_CTL_DEL */
+        if (found < 0) return -2;
+        epoll->watches[found].used = 0;
+        return 0;
+    }
+    if (!event_address) return -14;
+    linux_epoll_event_t event;
+    if (!memory_copy_from_user(&event, event_address, sizeof(event))) return -14;
+    if (event.events & ~(0x001u | 0x004u | 0x008u | 0x010u | 0x2000u |
+                         0x20000000u | 0x40000000u | 0x80000000u))
+        return -22;
+    if (operation == 1) { /* EPOLL_CTL_ADD */
+        if (found >= 0) return -17;
+        if (free_slot < 0) return -28;
+        found = free_slot;
+    } else if (operation != 3) return -22; /* EPOLL_CTL_MOD */
+    else if (found < 0) return -2;
+    epoll->watches[found] = (linux_epoll_watch_t){
+        .fd = (int32_t)fd, .events = event.events, .data = event.data, .used = 1
+    };
+    return 0;
+}
+
+static int64_t epoll_wait_linux(uint64_t epfd, uint64_t output, uint64_t maximum,
+                                int64_t timeout_ms)
+{
+    int index = epoll_index(epfd);
+    if (index < 0) return -LINUX_EBADF;
+    if (!output || !maximum || maximum > EPOLL_WATCH_COUNT || timeout_ms < -1) return -22;
+    uint64_t start = scheduler_ticks();
+    uint64_t timeout_ticks = timeout_ms < 0 ? UINT64_MAX : ((uint64_t)timeout_ms + 9u) / 10u;
+    for (;;) {
+        linux_epoll_event_t ready_events[EPOLL_WATCH_COUNT];
+        unsigned int count = 0;
+        linux_epoll_t *epoll = &epolls[index];
+        for (unsigned int i = 0; i < EPOLL_WATCH_COUNT && count < maximum; ++i) {
+            linux_epoll_watch_t *watch = &epoll->watches[i];
+            if (!watch->used) continue;
+            uint32_t ready;
+            if (!epoll_fd_event((uint32_t)watch->fd, watch->events, &ready)) continue;
+            ready_events[count++] = (linux_epoll_event_t){ .events = ready, .data = watch->data };
+        }
+        if (count) {
+            size_t bytes = count * sizeof(ready_events[0]);
+            return memory_copy_to_user(output, ready_events, bytes) ? (int64_t)count : -14;
+        }
+        if (!timeout_ticks || (timeout_ticks != UINT64_MAX &&
+            scheduler_ticks() - start >= timeout_ticks)) return 0;
+        __asm__ volatile("sti; hlt; cli" : : : "memory");
+    }
+}
 
 static int eventfd_index(uint64_t fd)
 {
     if (fd < EVENTFD_FIRST || fd >= EVENTFD_FIRST + EVENTFD_COUNT) return -1;
-    unsigned int index = (unsigned int)fd - EVENTFD_FIRST;
+    unsigned int task = task_current_id(), slot = (unsigned int)fd - EVENTFD_FIRST;
+    if (task >= LINUX_THREAD_LIMIT || !task_event_fds[task][slot]) return -1;
+    unsigned int index = task_event_fds[task][slot] - 1u;
     return eventfds[index].used ? (int)index : -1;
 }
 
 static int64_t eventfd_create(uint64_t initial, uint64_t flags)
 {
     if (flags & ~(EVENTFD_NONBLOCK | EVENTFD_CLOEXEC)) return -22;
-    if (!(flags & EVENTFD_NONBLOCK)) return -95;
+    unsigned int task = task_current_id();
+    if (task >= LINUX_THREAD_LIMIT) return -24;
+    int slot = -1, object = -1;
     for (unsigned int i = 0; i < EVENTFD_COUNT; ++i) {
-        if (eventfds[i].used) continue;
-        eventfds[i].used = 1;
-        eventfds[i].value = (uint32_t)initial;
-        return EVENTFD_FIRST + i;
+        if (!task_event_fds[task][i] && slot < 0) slot = (int)i;
+        if (!eventfds[i].used && object < 0) object = (int)i;
+    }
+    if (slot < 0 || object < 0) return -24;
+    eventfds[object] = (__typeof__(eventfds[0])){
+        .value = (uint32_t)initial, .references = 1, .used = 1,
+        .nonblock = (flags & EVENTFD_NONBLOCK) != 0
+    };
+    task_event_fds[task][slot] = (uint8_t)(object + 1);
+    return EVENTFD_FIRST + slot;
+}
+
+static int64_t eventfd_dup_min(uint64_t fd, uint64_t minimum)
+{
+    int index = eventfd_index(fd);
+    unsigned int task = task_current_id();
+    if (index < 0) return -LINUX_EBADF;
+    for (unsigned int slot = 0; slot < EVENTFD_COUNT; ++slot) {
+        uint64_t candidate = EVENTFD_FIRST + slot;
+        if (candidate < minimum || task_event_fds[task][slot]) continue;
+        if (eventfds[index].references == UINT16_MAX) return -24;
+        task_event_fds[task][slot] = (uint8_t)(index + 1);
+        ++eventfds[index].references;
+        return (int64_t)candidate;
     }
     return -24;
+}
+
+static int64_t eventfd_dup_to(uint64_t fd, uint64_t target)
+{
+    int index = eventfd_index(fd);
+    unsigned int task = task_current_id();
+    if (index < 0) return -LINUX_EBADF;
+    if (target < EVENTFD_FIRST || target >= EVENTFD_FIRST + EVENTFD_COUNT) return -LINUX_EBADF;
+    if (target == fd) return (int64_t)target;
+    unsigned int slot = (unsigned int)target - EVENTFD_FIRST;
+    if (task_event_fds[task][slot]) {
+        unsigned int old = task_event_fds[task][slot] - 1u;
+        task_event_fds[task][slot] = 0;
+        if (eventfds[old].references && --eventfds[old].references == 0)
+            eventfds[old] = (__typeof__(eventfds[0])){0};
+    }
+    if (eventfds[index].references == UINT16_MAX) return -24;
+    task_event_fds[task][slot] = (uint8_t)(index + 1);
+    ++eventfds[index].references;
+    return (int64_t)target;
+}
+
+static int64_t eventfd_close(uint64_t fd)
+{
+    if (fd < EVENTFD_FIRST || fd >= EVENTFD_FIRST + EVENTFD_COUNT) return -LINUX_EBADF;
+    unsigned int task = task_current_id(), slot = (unsigned int)fd - EVENTFD_FIRST;
+    if (task >= LINUX_THREAD_LIMIT || !task_event_fds[task][slot]) return -LINUX_EBADF;
+    unsigned int index = task_event_fds[task][slot] - 1u;
+    task_event_fds[task][slot] = 0;
+    if (eventfds[index].references && --eventfds[index].references == 0)
+        eventfds[index] = (__typeof__(eventfds[0])){0};
+    return 0;
+}
+
+static void eventfd_process_fork(unsigned int parent, unsigned int child)
+{
+    if (parent >= LINUX_THREAD_LIMIT || child >= LINUX_THREAD_LIMIT) return;
+    for (unsigned int slot = 0; slot < EVENTFD_COUNT; ++slot) {
+        uint8_t reference = task_event_fds[parent][slot];
+        task_event_fds[child][slot] = reference;
+        if (reference && eventfds[reference - 1u].references != UINT16_MAX)
+            ++eventfds[reference - 1u].references;
+    }
+}
+
+static void eventfd_process_exit(unsigned int task)
+{
+    if (task >= LINUX_THREAD_LIMIT) return;
+    for (unsigned int slot = 0; slot < EVENTFD_COUNT; ++slot) {
+        uint8_t reference = task_event_fds[task][slot];
+        task_event_fds[task][slot] = 0;
+        if (reference && eventfds[reference - 1u].references &&
+            --eventfds[reference - 1u].references == 0)
+            eventfds[reference - 1u] = (__typeof__(eventfds[0])){0};
+    }
 }
 
 static int64_t eventfd_io(int index, uint64_t address, uint64_t size, int write)
@@ -132,6 +380,11 @@ static int64_t eventfd_io(int index, uint64_t address, uint64_t size, int write)
         if (increment > UINT64_MAX - 1u - value) return -11;
         eventfds[index].value += increment;
     } else {
+        while (!value && !eventfds[index].nonblock && eventfds[index].used) {
+            __asm__ volatile("sti; hlt; cli" : : : "memory");
+            value = eventfds[index].value;
+        }
+        if (!eventfds[index].used) return -LINUX_EBADF;
         if (!value) return -11;
         if (!memory_copy_to_user(address, &value, sizeof(value))) return -14;
         eventfds[index].value = 0;
@@ -141,16 +394,19 @@ static int64_t eventfd_io(int index, uint64_t address, uint64_t size, int write)
 
 static int linux_fd_valid(uint64_t fd)
 {
-    return fd < 3 || eventfd_index(fd) >= 0 || linux_socket_fd_valid(fd) || linux_pty_fd_valid(fd) ||
-           linux_fs_fd_valid(fd);
+    return fd < 3 || eventfd_index(fd) >= 0 || epoll_index(fd) >= 0 ||
+           linux_socket_fd_valid(fd) || linux_pty_fd_valid(fd) ||
+           linux_memfd_fd_valid(fd) || linux_fs_fd_valid(fd);
 }
 
 static int64_t linux_duplicate_fd(uint64_t source, uint64_t target)
 {
     int source_socket = linux_socket_fd_valid(source);
     int source_pty = linux_pty_fd_valid(source);
-    if (!source_socket && !source_pty) return -LINUX_EBADF;
+    int source_eventfd = eventfd_index(source);
+    if (!source_socket && !source_pty && source_eventfd < 0) return -LINUX_EBADF;
     if (source == target) return (int64_t)source;
+    if (source_eventfd >= 0) return eventfd_dup_to(source, target);
     if ((source_socket && target >= 3 && target < 64) ||
         (source_pty && ((target >= 3 && target < 35) || target >= 64)))
         return -LINUX_EBADF;
@@ -168,6 +424,7 @@ extern int maios_linux_console_input_ready(void);
 extern void maios_linux_console_set_echo(int enabled);
 extern void maios_linux_console_reset(void);
 extern int maios_background_ssh_should_exit(void);
+extern void maios_gui_poll_mouse(void);
 
 typedef struct __attribute__((packed)) {
     uint32_t reserved0;
@@ -303,7 +560,13 @@ void linux_process_reset(void)
     __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
     task_kill_linux_threads();
     linux_socket_process_reset();
-    for (unsigned int i = 0; i < EVENTFD_COUNT; ++i) eventfds[i].used = 0;
+    linux_memfd_process_reset();
+    for (unsigned int i = 0; i < EVENTFD_COUNT; ++i) eventfds[i] = (__typeof__(eventfds[0])){0};
+    for (unsigned int task = 0; task < LINUX_THREAD_LIMIT; ++task)
+        for (unsigned int i = 0; i < EVENTFD_COUNT; ++i) task_event_fds[task][i] = 0;
+    for (unsigned int i = 0; i < EPOLL_COUNT; ++i) epolls[i] = (linux_epoll_t){0};
+    for (unsigned int task = 0; task < LINUX_THREAD_LIMIT; ++task)
+        for (unsigned int i = 0; i < EPOLL_COUNT; ++i) task_epoll_fds[task][i] = 0;
     linux_pty_process_reset();
     linux_fs_process_reset();
     process_break = 0;
@@ -386,6 +649,8 @@ static int64_t linux_fork_process(uint64_t *saved_registers)
     };
     linux_process_pids[child_task] = child_task + 1;
     linux_socket_process_fork(parent_task, (unsigned int)child_task);
+    eventfd_process_fork(parent_task, (unsigned int)child_task);
+    epoll_process_fork(parent_task, (unsigned int)child_task);
     linux_pty_process_fork(parent_task, (unsigned int)child_task);
     scheduler_critical_leave();
     return (int64_t)child_task + 1;
@@ -438,6 +703,8 @@ static void linux_process_exit(uint32_t status)
 {
     unsigned int id = task_current_id();
     linux_socket_process_exit(id);
+    eventfd_process_exit(id);
+    epoll_process_exit(id);
     linux_pty_process_exit(id);
     if (id < LINUX_THREAD_LIMIT && linux_processes[id].used) {
         linux_process_t *process = &linux_processes[id];
@@ -638,12 +905,21 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
         current_syscall_cpu()->exit_code = 0;
         return LINUX_EXIT_SENTINEL;
     }
+    maios_gui_poll_mouse();
     uint64_t nr = saved_registers[14], a1 = saved_registers[8];
     uint64_t a2 = saved_registers[9], a3 = saved_registers[11];
     uint64_t a4 = saved_registers[5], a5 = saved_registers[7];
     uint64_t a6 = saved_registers[6];
     if (nr >= MAIOS_SYS_DISPLAY_PRESENT && nr <= MAIOS_SYS_RESOLVE_IPV4)
         return maios_display_syscall(nr, a1, a2);
+    if (nr == 213) return a1 ? epoll_create_linux(0) : -22;
+    if (nr == 291) return epoll_create_linux(a1);
+    if (nr == 233) return epoll_ctl_linux(a1, a2, a3, a4);
+    if (nr == 232) return epoll_wait_linux(a1, a2, a3, (int64_t)a4);
+    if (nr == 281) {
+        if (a5 || a6) return -22;
+        return epoll_wait_linux(a1, a2, a3, (int64_t)a4);
+    }
     if (nr == MAIOS_SYS_DJANGO_RUNSERVER || nr == MAIOS_SYS_DJANGO_STOP) {
         if (!linux_pty_fd_valid(0) || !linux_pty_fd_valid(1)) return -LINUX_EBADF;
         return nr == MAIOS_SYS_DJANGO_RUNSERVER
@@ -780,43 +1056,51 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
     if (nr == 7 || nr == 271) { /* poll / ppoll */
         typedef struct { int32_t fd; int16_t events, revents; } linux_pollfd_t;
         if (a2 > 64) return -22;
-        if (nr == 271 && a3) {
-            uint64_t timeout[2];
+        uint64_t timeout_ticks = UINT64_MAX;
+        if (nr == 7) {
+            int64_t timeout_ms = (int64_t)a3;
+            if (timeout_ms < -1) return -22;
+            if (timeout_ms >= 0) timeout_ticks = ((uint64_t)timeout_ms + 9u) / 10u;
+        } else if (a3) {
+            int64_t timeout[2];
             if (!memory_copy_from_user(timeout, a3, sizeof(timeout))) return -14;
+            if (timeout[0] < 0 || timeout[1] < 0 || timeout[1] >= 1000000000ll)
+                return -22;
+            if ((uint64_t)timeout[0] > UINT64_MAX / 1000u) return -22;
+            uint64_t milliseconds = (uint64_t)timeout[0] * 1000u +
+                                    ((uint64_t)timeout[1] + 999999u) / 1000000u;
+            timeout_ticks = (milliseconds + 9u) / 10u;
         }
-        uint64_t ready = 0;
-        for (uint64_t i = 0; i < a2; ++i) {
-            linux_pollfd_t item;
-            if (!memory_copy_from_user(&item, a1 + i * sizeof(item), sizeof(item))) return -14;
-            item.revents = 0;
-            if (item.fd >= 0) {
-                if (!linux_fd_valid((uint64_t)item.fd)) item.revents = 0x20; /* POLLNVAL */
-                else {
-                    int event = eventfd_index((uint64_t)item.fd);
-                    if (event >= 0) {
-                        if (eventfds[event].value) item.revents |= item.events & 0x001;
-                        if (eventfds[event].value < UINT64_MAX - 1u)
-                            item.revents |= item.events & 0x004;
-                    } else if (linux_socket_fd_valid((uint64_t)item.fd))
-                        item.revents |= item.events & (0x001 | 0x004);
-                    else if (linux_pty_fd_valid((uint64_t)item.fd)) {
-                        if ((item.events & 0x001) && linux_pty_read_ready((uint64_t)item.fd)) item.revents |= 0x001;
-                        if ((item.events & 0x004) && linux_pty_write_ready((uint64_t)item.fd)) item.revents |= 0x004;
-                    }
-                    else {
-                        if (item.fd == 0 && (item.events & 0x001) &&
-                            maios_linux_console_input_ready()) item.revents |= 0x001; /* POLLIN */
-                        if ((item.fd == 1 || item.fd == 2) && (item.events & 0x004)) item.revents |= 0x004; /* POLLOUT */
-                        if (item.fd >= 3) item.revents |= item.events & (0x001 | 0x004);
-                    }
+        uint64_t start_ticks = scheduler_ticks();
+        for (;;) {
+            uint64_t ready = 0;
+            for (uint64_t i = 0; i < a2; ++i) {
+                linux_pollfd_t item;
+                if (!memory_copy_from_user(&item, a1 + i * sizeof(item), sizeof(item)))
+                    return -14;
+                item.revents = 0;
+                if (item.fd >= 0) {
+                    uint32_t descriptor_events;
+                    if (epoll_fd_event((uint32_t)item.fd, (uint16_t)item.events,
+                                       &descriptor_events))
+                        item.revents = (int16_t)descriptor_events;
                 }
+                if (item.revents) ++ready;
+                if (!memory_copy_to_user(a1 + i * sizeof(item), &item, sizeof(item)))
+                    return -14;
             }
-            if (item.revents) ++ready;
-            if (!memory_copy_to_user(a1 + i * sizeof(item), &item, sizeof(item))) return -14;
+            if (ready || timeout_ticks == 0) return (int64_t)ready;
+            if (timeout_ticks != UINT64_MAX &&
+                scheduler_ticks() - start_ticks >= timeout_ticks) return 0;
+            task_yield();
         }
-        return (int64_t)ready;
     }
     if (nr == 20) return linux_writev(a1, a2, a3);
+    if (nr == 22 || nr == 293) { /* pipe / pipe2: use an in-process AF_UNIX pair */
+        uint64_t flags = nr == 293 ? a2 : 0;
+        if (flags & ~(0x800u | 0x80000u)) return -22;
+        return linux_socket_syscall(53, 1, 1u | flags, 0, a1, 0, 0);
+    }
     if (nr == 24) { /* sched_yield */
         task_yield();
         return 0;
@@ -826,6 +1110,17 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
         unsigned int id = task_current_id();
         return id < LINUX_THREAD_LIMIT && linux_process_pids[id]
             ? linux_process_pids[id] : (int64_t)id + 1;
+    }
+    if (nr == 62) { /* kill: support signal 0 process probes used by Firefox */
+        int64_t pid = (int64_t)a1;
+        if (a2 > 64) return -22;
+        if (pid <= 0) return -3; /* process groups are not modeled */
+        for (unsigned int i = 0; i < LINUX_THREAD_LIMIT; ++i) {
+            if (linux_process_pids[i] != (uint32_t)pid) continue;
+            if (i == 0 || (linux_processes[i].used && !linux_processes[i].exited))
+                return a2 == 0 ? 0 : -38;
+        }
+        return -3; /* ESRCH */
     }
     if (nr == 110) {
         unsigned int id = task_current_id();
@@ -887,6 +1182,12 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
             (uint64_t)(uintptr_t)&syscall_cpus[slot], child_kstack,
             memory_current_address_space());
         if (tid < 0) return -11;
+        /* Linux threads share the process descriptor table, including local
+         * sockets used by GUI backends. The scheduler models descriptors per
+         * task, so duplicate the references when creating a shared-VM thread. */
+        linux_socket_process_fork(task_current_id(), (unsigned int)tid);
+        eventfd_process_fork(task_current_id(), (unsigned int)tid);
+        epoll_process_fork(task_current_id(), (unsigned int)tid);
         syscall_cpus[tid].kernel_rsp = child_kstack;
         linux_process_pids[tid] = linux_process_pids[task_current_id()];
         if (a1 & clone_parent_settid) {
@@ -917,6 +1218,13 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
         return -22;
     }
     if (nr == 273) return 0; /* set_robust_list */
+    if (nr == 285) { /* fallocate: maiOS allocates regular-file blocks on write */
+        if (a2 != 0 || (int64_t)a3 < 0 || (int64_t)a4 < 0 ||
+            a3 > UINT64_MAX - a4) return -22;
+        if (!linux_fd_valid(a1)) return -LINUX_EBADF;
+        if (linux_socket_fd_valid(a1) || linux_pty_fd_valid(a1)) return -29;
+        return 0;
+    }
     if (nr == 13) { /* rt_sigaction: table is not delivered yet */
         uint8_t action[32];
         if (a2 && !memory_copy_from_user(action, a2, sizeof(action))) return -14;
@@ -933,10 +1241,29 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
         return 0;
     }
     if (nr == 28) return 0; /* madvise */
-    if (nr == 77) return linux_fs_ftruncate(a1, (int64_t)a2);
+    if (nr == 77) return linux_memfd_fd_valid(a1)
+        ? linux_memfd_ftruncate(a1, (int64_t)a2) : linux_fs_ftruncate(a1, (int64_t)a2);
     if (nr == 82) return linux_fs_rename(a1, a2);
+    if (nr == 83) return linux_fs_mkdir(a1);
+    if (nr == 88) return linux_fs_symlink(a1, a2);
+    if (nr == 84) return linux_fs_unlink(a1, 1);
     if (nr == 87) return linux_fs_unlink(a1, 0);
     if (nr == 89) return linux_fs_readlink(a1, a2, a3);
+    if (nr == 118 || nr == 120) { /* getresuid / getresgid: maiOs runs as root */
+        uint32_t zero = 0;
+        if ((a1 && !memory_copy_to_user(a1, &zero, sizeof(zero))) ||
+            (a2 && !memory_copy_to_user(a2, &zero, sizeof(zero))) ||
+            (a3 && !memory_copy_to_user(a3, &zero, sizeof(zero)))) return -14;
+        return 0;
+    }
+    if (nr == 137 || nr == 138) { /* statfs / fstatfs */
+        struct __attribute__((packed)) {
+            int64_t type; int64_t bsize; uint64_t blocks, bfree, bavail, files, ffree;
+            int32_t fsid[2]; int64_t namelen, frsize, flags, spare[4];
+        } info = { .type = 0xef53, .bsize = 1024, .namelen = 255, .frsize = 1024 };
+        if (nr == 138 && !linux_fd_valid(a1)) return -LINUX_EBADF;
+        return memory_copy_to_user(a2, &info, sizeof(info)) ? 0 : -14;
+    }
     if (nr == 131) return 0; /* sigaltstack */
     if (nr == 96 || nr == 201) { /* gettimeofday / time */
         uint64_t ticks = scheduler_ticks();
@@ -973,6 +1300,64 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
         }
         return 0;
     }
+    if (nr == 157) { /* prctl process attributes used by libc and Gecko */
+        static char process_name[16] = "firefox";
+        switch (a1) {
+        case 1: case 4: case 8: case 14: case 28: case 29:
+        case 36: case 38:
+        case 0x59616d61u: /* PR_SET_PTRACER */
+            return 0;
+        case 15:
+            return a2 && memory_copy_from_user(process_name, a2, sizeof(process_name)) ? 0 : -14;
+        case 16:
+            return a2 && memory_copy_to_user(a2, process_name, sizeof(process_name)) ? 0 : -14;
+        case 2: case 3: case 7: case 13: case 19: case 21:
+        case 25: case 27: case 30: case 32: case 34: case 37:
+        case 39: case 40: case 42: case 46: case 58: case 66:
+            if (a1 == 2 && a2)
+                return memory_copy_to_user(a2, &(int){0}, sizeof(int)) ? 0 : -14;
+            if (a1 == 16 && a2) {
+                static const char process_name[16] = "firefox";
+                return memory_copy_to_user(a2, process_name, sizeof(process_name)) ? 0 : -14;
+            }
+            if (a1 == 40 && a2) {
+                uint64_t clear_tid = 0;
+                unsigned int id = task_current_id();
+                if (id < LINUX_THREAD_LIMIT) clear_tid = linux_thread_clear_tid[id];
+                return memory_copy_to_user(a2, &clear_tid, sizeof(clear_tid)) ? 0 : -14;
+            }
+            return 0;
+        case 22: /* PR_SET_SECCOMP: no seccomp implementation */
+        case 59: /* PR_SET_SYSCALL_USER_DISPATCH */
+            return -LINUX_ENOSYS;
+        default:
+            return -22;
+        }
+    }
+    if (nr == 221) return 0; /* fadvise64 is an advisory-only hint */
+    if (nr == 435) { /* clone3: adapt the common thread/fork ABI to clone */
+        uint64_t clone_args[11] = {0};
+        if (a2 < 64) return -22;
+        if (a2 > sizeof(clone_args)) return -7;
+        if (!memory_copy_from_user(clone_args, a1, (size_t)a2)) return -14;
+        uint64_t flags = clone_args[0];
+        uint64_t exit_signal = clone_args[4];
+        uint64_t stack = clone_args[5], stack_size = clone_args[6];
+        if (clone_args[1] || clone_args[8] || clone_args[9] || clone_args[10] ||
+            exit_signal > 64 || (flags & 0x00001000ull)) return -38;
+        uint64_t child_stack = 0;
+        if (stack || stack_size) {
+            if (!stack || !stack_size || stack > UINT64_MAX - stack_size) return -22;
+            child_stack = stack + stack_size;
+        }
+        saved_registers[14] = 56;
+        saved_registers[8] = flags | exit_signal;
+        saved_registers[9] = child_stack;
+        saved_registers[11] = clone_args[3]; /* parent_tid */
+        saved_registers[5] = clone_args[2]; /* child_tid */
+        saved_registers[7] = clone_args[7]; /* TLS */
+        return linux_syscall_dispatch(saved_registers);
+    }
     if (nr == 318) { /* getrandom */
         if (a3 & ~3ull) return -22;
         if (a2 && !linux_cpu_has_rdrand()) return -LINUX_ENOSYS;
@@ -990,11 +1375,14 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
     }
     if (nr == 2) return linux_fs_open(a1, a2, a3);
     if (nr == 257) return linux_fs_openat(a1, a2, a3, a4);
+    if (nr == 319) return linux_memfd_create(a1, a2);
     if (nr == 290) return eventfd_create(a1, a2);
     int event = eventfd_index(a1);
     if (event >= 0 && (nr == 0 || nr == 1)) return eventfd_io(event, a2, a3, nr == 1);
     if (nr == 3) {
-        if (event >= 0) { eventfds[event].used = 0; return 0; }
+        if (event >= 0) return eventfd_close(a1);
+        if (epoll_index(a1) >= 0) return epoll_close_linux(a1);
+        if (linux_memfd_fd_valid(a1)) return linux_memfd_close(a1);
         if (linux_socket_fd_valid(a1)) return linux_socket_close(a1);
         if (linux_pty_fd_valid(a1)) return linux_pty_close(a1);
         return linux_fs_close(a1);
@@ -1002,6 +1390,7 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
     if (nr == 32) {
         if (linux_socket_fd_valid(a1)) return linux_socket_dup_min(a1, 64);
         if (linux_pty_fd_valid(a1)) return linux_pty_dup_min(a1, 35);
+        if (event >= 0) return eventfd_dup_min(a1, 0);
         return -LINUX_EBADF;
     }
     if (nr == 33) return linux_duplicate_fd(a1, a2);
@@ -1010,8 +1399,8 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
         if (a1 == a2) return -22;
         return linux_duplicate_fd(a1, a2);
     }
-    if (nr == 5) return linux_pty_fd_valid(a1)
-        ? linux_pty_fstat(a1, a2) : linux_fs_fstat(a1, a2);
+    if (nr == 5) return linux_pty_fd_valid(a1) ? linux_pty_fstat(a1, a2) :
+        linux_memfd_fd_valid(a1) ? linux_memfd_fstat(a1, a2) : linux_fs_fstat(a1, a2);
     if (nr == 91) return linux_pty_fd_valid(a1) ? 0 : -LINUX_ENOSYS; /* fchmod */
     if (nr == 93) return linux_pty_fd_valid(a1) ? 0 : -LINUX_ENOSYS; /* fchown */
     if (nr == 260) { /* fchownat used by grantpt() */
@@ -1025,8 +1414,12 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
         return 0;
     }
     if (nr == 8) return linux_fs_seek(a1, (int64_t)a2, a3);
-    if (nr == 17) return linux_pty_fd_valid(a1) ? -29 : linux_fs_read(a1, a2, a3, a4, 1);
-    if (nr == 18) return linux_pty_fd_valid(a1) ? -29 : linux_fs_write(a1, a2, a3, a4, 1);
+    if (nr == 17) return linux_pty_fd_valid(a1) ? -29 :
+        linux_memfd_fd_valid(a1) ? linux_memfd_read(a1, a2, a3, a4, 1) :
+        linux_fs_read(a1, a2, a3, a4, 1);
+    if (nr == 18) return linux_pty_fd_valid(a1) ? -29 :
+        linux_memfd_fd_valid(a1) ? linux_memfd_write(a1, a2, a3, a4, 1) :
+        linux_fs_write(a1, a2, a3, a4, 1);
     if (nr == 21) return linux_fs_access(a1);
     if (nr == 269 || nr == 439) {
         if ((int32_t)a1 != -100) return -LINUX_EBADF;
@@ -1035,6 +1428,11 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
         return linux_fs_access(a2);
     }
     if (nr == 72) {
+        if (eventfd_index(a1) >= 0) {
+            if (a2 == 0 || a2 == 1030) return eventfd_dup_min(a1, a3);
+            if (a2 == 1 || a2 == 2 || a2 == 3 || a2 == 4) return 0;
+            return -22;
+        }
         if (linux_socket_fd_valid(a1)) {
             if (a2 == 0 || a2 == 1030) return linux_socket_dup_min(a1, a3);
             if (a2 == 1 || a2 == 2 || a2 == 3 || a2 == 4) return 0;
@@ -1046,6 +1444,14 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
             return -22;
         }
         return linux_fs_fcntl(a1, a2, a3);
+    }
+    if (nr == 73) { /* flock; process-level advisory lock */
+        if (!linux_fs_fd_valid(a1)) return -LINUX_EBADF;
+        uint64_t mode = a2 & ~4ull; /* LOCK_NB does not change lock ownership. */
+        if ((a2 & ~15ull) || (mode != 1 && mode != 2 && mode != 8)) return -22;
+        /* maiOS has one interactive user process; file ownership is tracked by
+         * the Wayland server itself, so the advisory lock is a best-effort no-op. */
+        return 0;
     }
     if (nr == 74) return linux_fs_fsync(a1);
     if (nr == 79) return linux_fs_getcwd(a1, a2);
@@ -1068,6 +1474,10 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
         if ((int32_t)a1 != -100) return -LINUX_EBADF;
         return linux_fs_unlink(a2, (a3 & 0x200u) != 0);
     }
+    if (nr == 258) {
+        if ((int32_t)a1 != -100) return -LINUX_EBADF;
+        return linux_fs_mkdir(a2);
+    }
     if (nr == 267) {
         if ((int32_t)a1 != -100) return -LINUX_EBADF;
         return linux_fs_readlink(a2, a3, a4);
@@ -1076,11 +1486,12 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
         if ((int32_t)a1 != -100 || (int32_t)a3 != -100 || a5) return -22;
         return linux_fs_rename(a2, a4);
     }
-    if (nr == 9) { /* mmap: anonymous or private file-backed mappings */
-        const uint64_t map_private = 0x02u, map_anonymous = 0x20u;
+    if (nr == 9) { /* mmap: anonymous, private file-backed, or shared memfd */
+        const uint64_t map_shared = 0x01u, map_private = 0x02u, map_anonymous = 0x20u;
         const uint64_t map_fixed = 0x10u, map_fixed_noreplace = 0x100000u;
         int anonymous = (a4 & map_anonymous) != 0;
-        if (!a2 || !(a4 & map_private) ||
+        int shared_memfd = !anonymous && (a4 & map_shared) && linux_memfd_fd_valid(a5);
+        if (!a2 || (!!(a4 & map_private) == !!(a4 & map_shared)) ||
             (anonymous && ((int32_t)a5 != -1 || a6)) ||
             (!anonymous && ((int32_t)a5 == -1 || (a6 & 4095u)))) return -22;
         if (a2 > SIZE_MAX - 4095u) return -22;
@@ -1109,16 +1520,22 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
             address = page + 4096u;
         }
         uint64_t mapped = address;
-        for (uint64_t page = address; page < address + length; page += 4096u) {
-            uint64_t physical = memory_alloc_page();
-            if (!physical || !memory_map_user_page(page, physical, (a3 & 2u) != 0)) {
-                uint64_t count = page - mapped;
-                if (count) memory_unmap_user(mapped, (size_t)count);
-                return -12;
+        if (shared_memfd) {
+            int64_t result = linux_memfd_map_shared(a5, a6, address, length,
+                                                     (a3 & 2u) != 0);
+            if (result < 0) return result;
+        } else {
+            for (uint64_t page = address; page < address + length; page += 4096u) {
+                uint64_t physical = memory_alloc_page();
+                if (!physical || !memory_map_user_page(page, physical, (a3 & 2u) != 0)) {
+                    uint64_t count = page - mapped;
+                    if (count) memory_unmap_user(mapped, (size_t)count);
+                    return -12;
+                }
             }
         }
         mmap_cursor = address + length;
-        if (!anonymous) {
+        if (!anonymous && !shared_memfd) {
             int64_t mapped_file = linux_fs_map_file(a5, a6, address, length);
             if (mapped_file < 0) {
                 memory_unmap_user(address, (size_t)length);
@@ -1216,6 +1633,7 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
     if (nr == 1) { /* write */
         if (linux_socket_fd_valid(a1)) return linux_socket_write(a1, a2, a3);
         if (linux_pty_fd_valid(a1)) return linux_pty_write(a1, a2, a3);
+        if (linux_memfd_fd_valid(a1)) return linux_memfd_write(a1, a2, a3, 0, 0);
         if (a1 >= 3) return linux_fs_write(a1, a2, a3, 0, 0);
         if (a1 != 1 && a1 != 2) return -LINUX_EBADF;
         char buffer[256]; size_t done = 0;
@@ -1229,6 +1647,7 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
     if (nr == 0) { /* read from console */
         if (linux_socket_fd_valid(a1)) return linux_socket_read(a1, a2, a3);
         if (linux_pty_fd_valid(a1)) return linux_pty_read(a1, a2, a3);
+        if (linux_memfd_fd_valid(a1)) return linux_memfd_read(a1, a2, a3, 0, 0);
         if (a1 >= 3) return linux_fs_read(a1, a2, a3, 0, 0);
         if (a1 != 0) return -LINUX_EBADF;
         if (!a3) return 0;

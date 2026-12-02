@@ -22,6 +22,7 @@ extern const uint8_t _binary_ssh_server_start[];
 extern const uint8_t _binary_ssh_server_end[];
 extern const uint8_t _binary_maios_ssh_shell_start[];
 extern const uint8_t _binary_maios_ssh_shell_end[];
+extern uint8_t _kernel_end[];
 
 int maios_sqlite_shell(const char *filename);
 
@@ -1144,6 +1145,13 @@ static int gui_mouse_poll(void){
  if(cursor_moved&&gui_netsurf_active){gui_cursor_restore();gui_cursor_draw();}
  return clicked;
 }
+
+void maios_gui_poll_mouse(void)
+{
+ if(gui_netsurf_active&&task_current_id()==0&&gui_mouse_available)
+  (void)gui_mouse_poll();
+}
+
 static void gui_netsurf_draw_bar(void)
 {
     int bar_top = (int)gui_height - 44;
@@ -1488,6 +1496,8 @@ static void gui_browser_key(char key)
 
 static const char gui_netsurf_binary[] = "/apps/netsurf/bin/nsfb";
 static int gui_netsurf_available;
+static const char gui_firefox_compositor[] = "/apps/firefox/bin/maios-wayland";
+static int gui_firefox_available;
 
 static void gui_netsurf_launch(void)
 {
@@ -1495,7 +1505,7 @@ static void gui_netsurf_launch(void)
         print("Use ssh-stop antes de abrir o NetSurf.\n");
         return;
     }
-    char invocation[] = "/apps/netsurf/bin/nsfb -f maios -w 640 -h 400 about:welcome";
+    char invocation[] = "/apps/netsurf/bin/nsfb -f maios -w 640 -h 400 file:///apps/netsurf/share/netsurf/google-search.html";
     gui_cursor_restore();
     gui_rect(0,0,gui_width,gui_height,0x00241c23);
     gui_netsurf_maximized = 0;
@@ -1510,17 +1520,55 @@ static void gui_netsurf_launch(void)
     gui_cursor_restore();
 }
 
+static void gui_firefox_launch(void)
+{
+    if (background_ssh_running) {
+        print("Use ssh-stop antes de abrir o Firefox.\n");
+        return;
+    }
+    char invocation[] = "/apps/firefox/bin/maios-wayland /apps/firefox/firefox-bin";
+    gui_cursor_restore();
+    gui_rect(0,0,gui_width,gui_height,0x00241c23);
+    gui_netsurf_maximized = 0;
+    for (size_t i = 0; i < sizeof(gui_netsurf_framebuffer) / sizeof(gui_netsurf_framebuffer[0]); ++i)
+        gui_netsurf_framebuffer[i] = 0;
+    gui_netsurf_draw_bar();
+    gui_netsurf_x = gui_netsurf_y = -1;
+    gui_netsurf_mouse_head = gui_netsurf_mouse_count = 0;
+    gui_netsurf_active = 1;
+    run_linux_file(invocation, "Compositor Wayland ou Firefox nao instalado.\n");
+    gui_netsurf_active = 0;
+    gui_cursor_restore();
+}
+
 enum { GUI_MENU_BASE_COUNT = 5, GUI_MENU_FIRST_ROW = 37 };
 static const char *const gui_menu_labels[] = {
- "TERMINAL", "ARQUIVOS", "SOBRE", "NAVEGADOR HTTP", "FECHAR JANELA", "NETSURF"
+ "TERMINAL", "ARQUIVOS", "SOBRE", "NAVEGADOR HTTP", "FECHAR JANELA", "NETSURF", "FIREFOX"
 };
 static const int gui_menu_windows[] = {1, 2, 3, 5, 0, 6};
-static int gui_menu_count(void){return GUI_MENU_BASE_COUNT+gui_netsurf_available;}
-static int gui_menu_height(void){return 240+35*gui_netsurf_available;}
+static int gui_menu_count(void){return GUI_MENU_BASE_COUNT+gui_netsurf_available+gui_firefox_available;}
+static int gui_menu_height(void){return 240+35*(gui_netsurf_available+gui_firefox_available);}
+static int gui_menu_window(int row)
+{
+ if(row<GUI_MENU_BASE_COUNT)return gui_menu_windows[row];
+ row-=GUI_MENU_BASE_COUNT;
+ if(gui_netsurf_available){if(!row)return 6;--row;}
+ if(gui_firefox_available&&!row)return 7;
+ return 0;
+}
+static const char *gui_menu_label(int row)
+{
+ if(row<GUI_MENU_BASE_COUNT)return gui_menu_labels[row];
+ row-=GUI_MENU_BASE_COUNT;
+ if(gui_netsurf_available){if(!row)return "NETSURF";--row;}
+ if(gui_firefox_available&&!row)return "FIREFOX";
+ return "";
+}
 static void gui_menu_open(void){
  uint32_t inode;
  gui_menu_selection=0;
  gui_netsurf_available=disk_ready&&ext4_inode_number(gui_netsurf_binary,&inode);
+ gui_firefox_available=disk_ready&&ext4_inode_number(gui_firefox_compositor,&inode);
 }
 
 static void gui_draw(int menu,int window){
@@ -1549,7 +1597,7 @@ static void gui_draw(int menu,int window){
   gui_text(20,top+9,"MENU INICIAR",0x00ffffff,2);
   gui_rect(14,top+GUI_MENU_FIRST_ROW+gui_menu_selection*35,208,31,0x00bd3b12);
   for(int i=0;i<gui_menu_count();++i)
-   gui_text(24,top+GUI_MENU_FIRST_ROW+13+i*35,gui_menu_labels[i],0x00ffffff,2);
+   gui_text(24,top+GUI_MENU_FIRST_ROW+13+i*35,gui_menu_label(i),0x00ffffff,2);
  }
  gui_cursor_draw();
 }
@@ -1582,11 +1630,12 @@ static void win_desktop(void){
    int menu_row=y-((int)gui_height-45-gui_menu_height()+GUI_MENU_FIRST_ROW);
    if(menu&&x>=8&&x<228&&menu_row>=0&&menu_row<gui_menu_count()*35){
     gui_menu_selection=menu_row/35;
-    window=gui_menu_windows[gui_menu_selection];
+    window=gui_menu_window(gui_menu_selection);
     menu=0;
     if(!gui_terminal_minimized)command_length=0;
     gui_terminal_active=window==1;
     if(window==6){gui_netsurf_launch();window=0;}
+    if(window==7){gui_firefox_launch();window=0;}
     if(window==2)gui_files_refresh(".");
     if(gui_terminal_active)gui_terminal_minimized=0;
     if(gui_terminal_active&&!gui_terminal_history_length)gui_terminal_prompt();
@@ -1632,11 +1681,12 @@ static void win_desktop(void){
     gui_cursor_restore();gui_draw(menu,window);
    }
    else if(menu&&key=='\n'){
-    window=gui_menu_windows[gui_menu_selection];
+    window=gui_menu_window(gui_menu_selection);
     menu=0;
     if(!gui_terminal_minimized)command_length=0;
     gui_terminal_active=window==1;
     if(window==6){gui_netsurf_launch();window=0;}
+    if(window==7){gui_firefox_launch();window=0;}
     if(window==2)gui_files_refresh(".");
     if(gui_terminal_active){
      gui_terminal_minimized=0;
@@ -4127,6 +4177,43 @@ static void run_local_console(void)
     terminal_auth_clear(history, sizeof(history));
 }
 
+static uint64_t boot_physical_memory_limit(uint32_t magic, uint32_t info_address)
+{
+    const uint64_t fallback_limit = 0x10000000ull;
+    const uint64_t identity_limit = 0x100000000ull;
+    const uint64_t kernel_start = (uint64_t)(uintptr_t)_kernel_end;
+    if (magic != 0x2BADB002u || !info_address) return fallback_limit;
+
+    volatile uint32_t *info = (volatile uint32_t *)(uintptr_t)info_address;
+    uint32_t flags = info[0];
+    if (flags & (1u << 6)) {
+        uint32_t map_length = info[11];
+        uint32_t map_address = info[12];
+        uint32_t offset = 0;
+        while (map_address && offset <= map_length && map_length - offset >= 24u) {
+            volatile uint8_t *entry = (volatile uint8_t *)(uintptr_t)(map_address + offset);
+            uint32_t entry_size = *(volatile uint32_t *)(void *)entry;
+            if (entry_size < 20u || entry_size > map_length - offset - 4u) break;
+            uint64_t base = *(volatile uint64_t *)(void *)(entry + 4);
+            uint64_t length = *(volatile uint64_t *)(void *)(entry + 12);
+            uint32_t type = *(volatile uint32_t *)(void *)(entry + 20);
+            if (type == 1u && length <= UINT64_MAX - base &&
+                base <= kernel_start && base + length > kernel_start) {
+                uint64_t limit = base + length;
+                return limit < identity_limit ? limit : identity_limit;
+            }
+            offset += entry_size + 4u;
+        }
+    }
+
+    if (flags & 1u) {
+        uint64_t limit = 0x100000ull + (uint64_t)info[2] * 1024u;
+        if (limit > identity_limit) limit = identity_limit;
+        if (limit > kernel_start) return limit;
+    }
+    return fallback_limit;
+}
+
 void kernel_main(uint32_t boot_magic_value, uint32_t boot_info_address)
 {
     /* Keep console output on COM1 so it survives a VGA screen reset. */
@@ -4153,7 +4240,13 @@ void kernel_main(uint32_t boot_magic_value, uint32_t boot_info_address)
         }
     }
     clear_screen();
-    if (memory_init()) print("Memoria x86_64 pronta para paginas de usuario.\n");
+    uint64_t physical_memory_limit = boot_physical_memory_limit(
+        boot_magic_value, boot_info_address);
+    if (memory_init(physical_memory_limit)) {
+        print("Memoria x86_64 disponivel: ");
+        print_u32((uint32_t)(physical_memory_limit >> 20));
+        print(" MiB para paginas de usuario.\n");
+    }
     else print("Memoria insuficiente para paginas de usuario.\n");
     disk_ready = ext4_mount();
     uint8_t mac[6];

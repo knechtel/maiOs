@@ -13,7 +13,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 APP = "/apps/netsurf"
 SOURCE_HASH = "4dea880ff3c2f698bfd62c982b259340f9abcd7f67e6c8eb2b32c61f71644b7b"
-ARCHIVE = "netsurf-maios-3.11-1-x86_64.pkg.tar.zst"
+ARCHIVE = "netsurf-maios-3.11-8-x86_64.pkg.tar.zst"
 
 
 def run(args, cwd=None, env=None):
@@ -59,7 +59,8 @@ def add_resolver(source):
     replace(
         source / "netsurf/frontends/framebuffer/gui.c",
         "/* Set defaults for absent option strings */",
-        """nsoption_set_int(max_fetchers, 1);
+        """nsoption_set_bool(enable_javascript, true);
+	nsoption_set_int(max_fetchers, 1);
 	nsoption_set_int(max_fetchers_per_host, 1);
 	nsoption_set_int(max_cached_fetch_handles, 1);
 	nsoption_setnull_charp(ca_bundle, strdup("/apps/netsurf/share/netsurf/ca-bundle.txt"));
@@ -100,7 +101,19 @@ def package(source, destdir, output):
     for module in sorted(modules):
         shutil.copyfile(system_codecs / f"{module}.so", codecs / f"{module}.so")
     shutil.copyfile(source / "netsurf/COPYING", app / "COPYING")
-    (destdir / ".PKGINFO").write_text("pkgname = netsurf-maios\npkgver = 3.11-1\narch = x86_64\n")
+    (app / "share/netsurf/google-search.html").write_text("""<!doctype html>
+<html><head><meta charset=\"utf-8\"><title>Busca Google</title>
+<style>
+body{font-family:sans-serif;background:#f5f7fb;color:#263d66;margin:48px auto;max-width:560px;padding:24px}
+h1{color:#4285f4;font-size:38px;margin-bottom:8px}
+p{color:#52657d}form{margin-top:28px}input[name=q]{box-sizing:border-box;width:100%;padding:12px;font-size:18px;border:1px solid #9aa9ba;border-radius:5px}
+input[type=submit]{margin-top:16px;padding:10px 18px;background:#bd3b12;color:white;border:0;border-radius:4px;font-size:16px}
+</style></head><body><h1>Google</h1><p>Pesquise na Web</p>
+<form action=\"https://www.google.com/search\" method=\"get\">
+<input type=\"text\" name=\"q\" size=\"40\" aria-label=\"Pesquisar\">
+<input type=\"submit\" value=\"Pesquisa Google\"></form></body></html>
+""")
+    (destdir / ".PKGINFO").write_text("pkgname = netsurf-maios\npkgver = 3.11-8\narch = x86_64\n")
     output.parent.mkdir(parents=True, exist_ok=True)
     run(["tar", "--zstd", "-cf", str(output), "-C", str(destdir), ".PKGINFO", "apps"])
 
@@ -119,6 +132,64 @@ def main():
         run(["tar", "-xzf", str(args.source.resolve()), "-C", str(work)])
         source = work / "netsurf-all-3.11"
         add_surface(source)
+        replace(source / "netsurf/content/handlers/javascript/duktape/polyfill.js",
+                "// DOMTokenList formatter, in theory we can remove this if we do the stringifier IDL support",
+                """/* Browser APIs used by current search pages but missing in NetSurf 3.11. */
+if (typeof performance === 'undefined') {
+  window.performance = { now: function () { return Date.now(); }, timing: {} };
+}
+if (typeof window._DumpException !== 'function') {
+  window._DumpException = function () {};
+}
+window.google = window.google || {};
+if (typeof window.google._DumpException !== 'function') {
+  window.google._DumpException = window._DumpException;
+}
+if (typeof Image === 'undefined') {
+  window.Image = function (width, height) {
+    var image = document.createElement('img');
+    if (width !== undefined) image.width = width;
+    if (height !== undefined) image.height = height;
+    return image;
+  };
+}
+if (typeof Promise === 'undefined') {
+  window.Promise = function (executor) {
+    var state = 0, value, handlers = [];
+    function settle(next, result) {
+      if (state) return;
+      state = next; value = result;
+      while (handlers.length) handle(handlers.shift());
+    }
+    function handle(handler) {
+      var callback = state === 1 ? handler.ok : handler.fail;
+      if (typeof callback !== 'function') {
+        (state === 1 ? handler.resolve : handler.reject)(value);
+        return;
+      }
+      try { handler.resolve(callback(value)); }
+      catch (error) { handler.reject(error); }
+    }
+    this.then = function (ok, fail) {
+      return new window.Promise(function (resolve, reject) {
+        var handler = {ok: ok, fail: fail, resolve: resolve, reject: reject};
+        if (state) handle(handler); else handlers.push(handler);
+      });
+    };
+    this.catch = function (fail) { return this.then(null, fail); };
+    try { executor(function (result) { settle(1, result); },
+                   function (error) { settle(2, error); }); }
+    catch (error) { settle(2, error); }
+  };
+  window.Promise.resolve = function (value) {
+    return new window.Promise(function (resolve) { resolve(value); });
+  };
+  window.Promise.reject = function (error) {
+    return new window.Promise(function (resolve, reject) { reject(error); });
+  };
+}
+
+// DOMTokenList formatter, in theory we can remove this if we do the stringifier IDL support""")
         replace(source / "libparserutils/Makefile.config",
                 "# CFLAGS := $(CFLAGS) -DWITHOUT_ICONV_FILTER",
                 "CFLAGS := $(CFLAGS) -DWITHOUT_ICONV_FILTER")
@@ -132,7 +203,7 @@ def main():
         (source / "netsurf/Makefile.config").write_text(
             "LDFLAGS += -Wl,--dynamic-linker=/apps/netsurf/lib/ld-linux-x86-64.so.2\n"
             "LDFLAGS += -Wl,--disable-new-dtags,-rpath,/apps/netsurf/lib\n"
-            "NETSURF_USE_JPEGXL := NO\nNETSURF_USE_WEBP := NO\nNETSURF_USE_DUKTAPE := NO\n"
+            "NETSURF_USE_JPEGXL := NO\nNETSURF_USE_WEBP := NO\nNETSURF_USE_DUKTAPE := YES\n"
         )
         options = [
             "TARGET=framebuffer",

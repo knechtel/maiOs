@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 void linux_fs_process_reset(void);
+void linux_fs_set_executable_path(const char *path);
 int64_t linux_fs_open(uint64_t user_path, uint64_t flags, uint64_t mode);
 int64_t linux_fs_openat(uint64_t dirfd, uint64_t user_path,
                         uint64_t flags, uint64_t mode);
@@ -25,6 +26,8 @@ int64_t linux_fs_ftruncate(uint64_t fd, int64_t length);
 int64_t linux_fs_map_file(uint64_t fd, uint64_t file_offset,
                           uint64_t user_address, uint64_t length);
 int64_t linux_fs_unlink(uint64_t user_path, int directory);
+int64_t linux_fs_mkdir(uint64_t user_path);
+int64_t linux_fs_symlink(uint64_t user_target, uint64_t user_path);
 int64_t linux_fs_rename(uint64_t old_path, uint64_t new_path);
 int64_t linux_fs_readlink(uint64_t user_path, uint64_t user_buffer,
                           uint64_t count);

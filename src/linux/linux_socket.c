@@ -1,23 +1,33 @@
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include "linux_socket.h"
+#include "linux_memfd.h"
 #include "memory.h"
 #include "net.h"
 #include "scheduler.h"
 
 #define SOCKET_FD_FIRST 64
 #define SOCKET_FD_LIMIT 128
-#define SOCKET_COUNT 4
-#define LINUX_TASK_LIMIT 8
+#define SOCKET_COUNT 32
+#define LINUX_TASK_LIMIT 64
+#define LOCAL_SOCKET_BUFFER_SIZE 16384u
+#define LOCAL_PATH_MAX 108u
+#define LOCAL_PENDING_MAX 8u
+#define AF_UNIX 1
 #define AF_INET 2
 #define SOCK_STREAM 1
+#define SOCK_SEQPACKET 5
 #define IPPROTO_TCP 6
 #define EACCES 13
 #define EADDRINUSE 98
+#define ECONNREFUSED 111
 #define EAFNOSUPPORT 97
 #define EAGAIN 11
 #define EBADF 9
+#define EISCONN 106
 #define EFAULT 14
+#define EPIPE 32
 #define EINTR 4
 #define EINVAL 22
 #define EMFILE 24
@@ -35,8 +45,13 @@ typedef struct {
     uint16_t port;
     uint16_t peer_port;
     uint32_t peer_address;
-    uint8_t state;
-    uint8_t is_server;
+    uint8_t state, is_server, is_local, type, local_peer, peer_closed;
+    uint16_t local_head, local_size;
+    char local_path[LOCAL_PATH_MAX];
+    uint8_t local_pending[LOCAL_PENDING_MAX], local_pending_head, local_pending_count;
+    uint8_t local_buffer[LOCAL_SOCKET_BUFFER_SIZE];
+    uint64_t ancillary_fds[8];
+    uint8_t ancillary_head, ancillary_count;
 } linux_socket_t;
 
 static linux_socket_t sockets[SOCKET_COUNT];
@@ -46,11 +61,25 @@ static uint16_t socket_references[SOCKET_COUNT];
 static int active_socket = -1;
 static int listening_socket = -1;
 
+static void socket_release_rights(linux_socket_t *socket)
+{
+    while (socket->ancillary_count) {
+        uint64_t fd = socket->ancillary_fds[socket->ancillary_head];
+        socket->ancillary_head = (socket->ancillary_head + 1u) % 8u;
+        --socket->ancillary_count;
+        (void)linux_memfd_close(fd);
+    }
+}
+
 static int socket_release_transport(unsigned int index)
 {
     linux_socket_t *socket = &sockets[index];
     int result = 1;
-    if (socket->state == SOCKET_CONNECTED && active_socket == (int)index) {
+    if (socket->is_local) {
+        if (socket->local_peer < SOCKET_COUNT &&
+            sockets[socket->local_peer].state != SOCKET_FREE)
+            sockets[socket->local_peer].peer_closed = 1;
+    } else if (socket->state == SOCKET_CONNECTED && active_socket == (int)index) {
         result = net_tcp_close();
         active_socket = -1;
     }
@@ -58,6 +87,7 @@ static int socket_release_transport(unsigned int index)
         net_tcp_server_end();
         listening_socket = -1;
     }
+    socket_release_rights(socket);
     *socket = (linux_socket_t){0};
     return result;
 }
@@ -92,6 +122,8 @@ static int socket_allocate(void)
             if (fd == SOCKET_FD_LIMIT) return -1;
             sockets[i] = (linux_socket_t){0};
             sockets[i].state = SOCKET_CREATED;
+            sockets[i].type = SOCK_STREAM;
+            sockets[i].local_peer = UINT8_MAX;
             task_fd_socket[task][fd] = (uint8_t)(i + 1);
             socket_references[i] = 1;
             return (int)fd;
@@ -110,6 +142,50 @@ static int sockaddr_read(uint64_t address, uint64_t length, uint16_t *port,
     *ip = (uint32_t)data[4] << 24 | (uint32_t)data[5] << 16 |
           (uint32_t)data[6] << 8 | data[7];
     return *port != 0;
+}
+
+static int sockaddr_un_read(uint64_t address, uint64_t length,
+                            char path[LOCAL_PATH_MAX])
+{
+    uint8_t data[2 + LOCAL_PATH_MAX] = {0};
+    if (length < 3 || length > sizeof(data) ||
+        !memory_copy_from_user(data, address, (size_t)length)) return -EFAULT;
+    if (((uint16_t)data[0] | ((uint16_t)data[1] << 8)) != AF_UNIX || data[2] == 0)
+        return -EINVAL;
+    size_t n = 0;
+    while (n < LOCAL_PATH_MAX && data[2 + n]) ++n;
+    if (!n || n == LOCAL_PATH_MAX) return -EINVAL;
+    for (size_t i = 0; i < n; ++i) path[i] = (char)data[2 + i];
+    path[n] = 0;
+    return 0;
+}
+
+static int local_allocate_peer(unsigned int peer_index, uint8_t type)
+{
+    for (unsigned int i = 0; i < SOCKET_COUNT; ++i) {
+        if (sockets[i].state != SOCKET_FREE) continue;
+        sockets[i] = (linux_socket_t){
+            .state = SOCKET_CONNECTED, .is_local = 1, .type = type,
+            .local_peer = (uint8_t)peer_index
+        };
+        socket_references[i] = 0;
+        return (int)i;
+    }
+    return -1;
+}
+
+static int local_accept_fd(unsigned int socket_index_value)
+{
+    unsigned int task = task_current_id();
+    if (task >= LINUX_TASK_LIMIT || socket_index_value >= SOCKET_COUNT) return -EMFILE;
+    uint64_t fd;
+    for (fd = SOCKET_FD_FIRST; fd < SOCKET_FD_LIMIT; ++fd)
+        if (!task_fd_socket[task][fd]) break;
+    if (fd == SOCKET_FD_LIMIT) return -EMFILE;
+    task_fd_socket[task][fd] = (uint8_t)(socket_index_value + 1u);
+    if (socket_references[socket_index_value] != UINT16_MAX)
+        ++socket_references[socket_index_value];
+    return (int)fd;
 }
 
 static int sockaddr_write(uint64_t address, uint64_t length_pointer,
@@ -133,7 +209,10 @@ void linux_socket_process_reset(void)
 {
     if (listening_socket >= 0) net_tcp_server_end();
     else if (active_socket >= 0) (void)net_tcp_close();
-    for (int i = 0; i < SOCKET_COUNT; ++i) sockets[i] = (linux_socket_t){0};
+    for (int i = 0; i < SOCKET_COUNT; ++i) {
+        socket_release_rights(&sockets[i]);
+        sockets[i] = (linux_socket_t){0};
+    }
     for (unsigned int task = 0; task < LINUX_TASK_LIMIT; ++task)
         for (unsigned int fd = 0; fd < SOCKET_FD_LIMIT; ++fd)
             task_fd_socket[task][fd] = 0;
@@ -166,6 +245,26 @@ void linux_socket_process_exit(unsigned int task)
 }
 
 int linux_socket_fd_valid(uint64_t fd) { return socket_get(fd) != 0; }
+
+int linux_socket_read_ready(uint64_t fd)
+{
+    linux_socket_t *socket = socket_get(fd);
+    if (!socket) return 0;
+    if (!socket->is_local) return socket->state == SOCKET_CONNECTED;
+    if (socket->state == SOCKET_LISTENING) return socket->local_pending_count != 0;
+    return socket->local_size != 0 || socket->peer_closed;
+}
+
+int linux_socket_write_ready(uint64_t fd)
+{
+    linux_socket_t *socket = socket_get(fd);
+    if (!socket) return 0;
+    if (!socket->is_local) return socket->state == SOCKET_CONNECTED;
+    if (socket->state != SOCKET_CONNECTED || socket->peer_closed || socket->local_peer >= SOCKET_COUNT)
+        return 0;
+    linux_socket_t *peer = &sockets[socket->local_peer];
+    return peer->state != SOCKET_FREE && peer->local_size < LOCAL_SOCKET_BUFFER_SIZE;
+}
 
 int64_t linux_socket_close(uint64_t fd)
 {
@@ -220,6 +319,21 @@ int64_t linux_socket_read(uint64_t fd, uint64_t buffer, uint64_t count)
 {
     linux_socket_t *socket = socket_get(fd);
     if (!socket) return -EBADF;
+    if (socket->is_local) {
+        if (!count) return 0;
+        if (!socket->local_size) return socket->peer_closed ? 0 : -EAGAIN;
+        uint64_t length = count < socket->local_size ? count : socket->local_size;
+        uint64_t first = LOCAL_SOCKET_BUFFER_SIZE - socket->local_head;
+        if (first > length) first = length;
+        if (!memory_copy_to_user(buffer, socket->local_buffer + socket->local_head,
+                                 (size_t)first) ||
+            (first < length && !memory_copy_to_user(buffer + first,
+                socket->local_buffer, (size_t)(length - first)))) return -EFAULT;
+        socket->local_head = (uint16_t)((socket->local_head + length) %
+                                        LOCAL_SOCKET_BUFFER_SIZE);
+        socket->local_size = (uint16_t)(socket->local_size - length);
+        return (int64_t)length;
+    }
     if (socket->state != SOCKET_CONNECTED || active_socket != socket_index(fd))
         return -ENOTSOCK;
     if (!count) return 0;
@@ -245,6 +359,24 @@ int64_t linux_socket_write(uint64_t fd, uint64_t buffer, uint64_t count)
 {
     linux_socket_t *socket = socket_get(fd);
     if (!socket) return -EBADF;
+    if (socket->is_local) {
+        if (!count) return 0;
+        if (socket->peer_closed || socket->local_peer >= SOCKET_COUNT ||
+            sockets[socket->local_peer].state == SOCKET_FREE) return -EPIPE;
+        linux_socket_t *peer = &sockets[socket->local_peer];
+        uint32_t available = LOCAL_SOCKET_BUFFER_SIZE - peer->local_size;
+        if (!available) return -EAGAIN;
+        uint64_t length = count < available ? count : available;
+        uint16_t tail = (uint16_t)((peer->local_head + peer->local_size) %
+                                   LOCAL_SOCKET_BUFFER_SIZE);
+        uint64_t first = LOCAL_SOCKET_BUFFER_SIZE - tail;
+        if (first > length) first = length;
+        if (!memory_copy_from_user(peer->local_buffer + tail, buffer, (size_t)first) ||
+            (first < length && !memory_copy_from_user(peer->local_buffer,
+                buffer + first, (size_t)(length - first)))) return -EFAULT;
+        peer->local_size = (uint16_t)(peer->local_size + length);
+        return (int64_t)length;
+    }
     if (socket->state != SOCKET_CONNECTED || active_socket != socket_index(fd))
         return -ENOTSOCK;
     if (!count) return 0;
@@ -260,6 +392,103 @@ int64_t linux_socket_write(uint64_t fd, uint64_t buffer, uint64_t count)
     return (int64_t)done;
 }
 
+typedef struct { uint64_t base, length; } linux_iovec_t;
+typedef struct {
+    uint64_t name; uint32_t name_length, pad; uint64_t vectors, vector_count;
+    uint64_t control, control_length; uint32_t flags, tail_pad;
+} linux_msghdr_t;
+
+static int64_t linux_socket_message(uint64_t fd, uint64_t address, int receive)
+{
+    linux_socket_t *socket = socket_get(fd);
+    if (!socket) return -EBADF;
+    linux_msghdr_t message;
+    if (!memory_copy_from_user(&message, address, sizeof(message))) return -EFAULT;
+    if (message.vector_count > 16 || message.control_length > 256) return -EINVAL;
+    linux_iovec_t vectors[16];
+    if (message.vector_count && !memory_copy_from_user(vectors, message.vectors,
+            (size_t)message.vector_count * sizeof(vectors[0]))) return -EFAULT;
+    uint64_t rights[8]; unsigned int right_count = 0;
+    if (!receive && message.control_length) {
+        uint8_t control[256];
+        if (!socket->is_local || !message.control ||
+            !memory_copy_from_user(control, message.control, (size_t)message.control_length))
+            return -EFAULT;
+        uint64_t pos = 0;
+        while (pos + 16u <= message.control_length) {
+            uint64_t length = 0; int32_t level = 0, type = 0;
+            for (unsigned int i = 0; i < 8; ++i) length |= (uint64_t)control[pos+i] << (i*8u);
+            for (unsigned int i = 0; i < 4; ++i) {
+                level |= (int32_t)control[pos+8u+i] << (i*8u);
+                type |= (int32_t)control[pos+12u+i] << (i*8u);
+            }
+            if (length < 16 || length > message.control_length - pos || level != 1 || type != 1 ||
+                ((length - 16u) & 3u)) return -EOPNOTSUPP;
+            unsigned int n = (unsigned int)((length - 16u) / 4u);
+            if (n > 8u - right_count) return -EINVAL;
+            for (unsigned int j = 0; j < n; ++j) {
+                uint32_t passed = 0;
+                for (unsigned int b = 0; b < 4; ++b)
+                    passed |= (uint32_t)control[pos+16u+j*4u+b] << (b*8u);
+                if (!linux_memfd_retain(passed)) {
+                    for (unsigned int k = 0; k < right_count; ++k) (void)linux_memfd_close(rights[k]);
+                    return -EBADF;
+                }
+                rights[right_count++] = passed;
+            }
+            pos += (length + 7u) & ~7ull;
+        }
+        if (pos != message.control_length) return -EINVAL;
+        if (socket->local_peer >= SOCKET_COUNT ||
+            right_count > 8u - sockets[socket->local_peer].ancillary_count) {
+            for (unsigned int i = 0; i < right_count; ++i) (void)linux_memfd_close(rights[i]);
+            return -EAGAIN;
+        }
+    }
+    int64_t result = 0;
+    for (uint64_t i = 0; i < message.vector_count; ++i) {
+        int64_t amount = receive ? linux_socket_read(fd, vectors[i].base, vectors[i].length)
+                                 : linux_socket_write(fd, vectors[i].base, vectors[i].length);
+        if (amount < 0) { if (!result) result = amount; break; }
+        result += amount;
+        if ((uint64_t)amount < vectors[i].length) break;
+    }
+    if (!receive) {
+        if (result > 0 && right_count) {
+            linux_socket_t *peer = &sockets[socket->local_peer];
+            for (unsigned int i = 0; i < right_count; ++i) {
+                unsigned int slot = (peer->ancillary_head + peer->ancillary_count) % 8u;
+                peer->ancillary_fds[slot] = rights[i]; ++peer->ancillary_count;
+            }
+        } else for (unsigned int i = 0; i < right_count; ++i) (void)linux_memfd_close(rights[i]);
+        return result;
+    }
+    socket = socket_get(fd);
+    uint64_t count = socket && socket->is_local ? socket->ancillary_count : 0;
+    uint64_t capacity = message.control_length >= 16
+        ? (message.control_length - 16u) / sizeof(uint32_t) : 0;
+    uint64_t copied = count < capacity ? count : capacity;
+    uint8_t control[256] = {0};
+    if (copied) {
+        uint64_t cmsg_length = 16u + copied * sizeof(uint32_t);
+        for (unsigned int i = 0; i < 8; ++i) control[i] = (uint8_t)(cmsg_length >> (8u*i));
+        control[8] = 1; control[12] = 1;
+        for (uint64_t i = 0; i < copied; ++i) {
+            uint32_t passed = (uint32_t)socket->ancillary_fds[socket->ancillary_head];
+            for (unsigned int b = 0; b < 4; ++b) control[16u+i*4u+b] = (uint8_t)(passed >> (8u*b));
+            socket->ancillary_head = (socket->ancillary_head + 1u) % 8u;
+            --socket->ancillary_count;
+        }
+        uint64_t padded = (cmsg_length + 7u) & ~7ull;
+        if (!memory_copy_to_user(message.control, control, (size_t)padded)) return -EFAULT;
+        message.control_length = padded;
+    } else message.control_length = 0;
+    if (count > copied) message.flags |= 0x8u; /* MSG_CTRUNC */
+    message.name_length = 0;
+    if (!memory_copy_to_user(address, &message, sizeof(message))) return -EFAULT;
+    return result;
+}
+
 int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
                              uint64_t a3, uint64_t a4, uint64_t a5,
                              uint64_t a6)
@@ -267,6 +496,16 @@ int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
     (void)a6;
     if (number == 41) { /* socket */
         int family = (int)a1, type = (int)(a2 & 0xFu), protocol = (int)a3;
+        if (family == AF_UNIX) {
+            if (protocol) return -EPROTONOSUPPORT;
+            if (type != SOCK_STREAM && type != SOCK_SEQPACKET) return -EOPNOTSUPP;
+            int fd = socket_allocate();
+            if (fd < 0) return -EMFILE;
+            linux_socket_t *socket = socket_get((uint64_t)fd);
+            socket->is_local = 1;
+            socket->type = (uint8_t)type;
+            return fd;
+        }
         if (family != AF_INET) return -EAFNOSUPPORT;
         if (type != SOCK_STREAM) return -EOPNOTSUPP;
         if (protocol && protocol != IPPROTO_TCP) return -EPROTONOSUPPORT;
@@ -276,6 +515,19 @@ int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
     if (number == 49) { /* bind */
         linux_socket_t *socket = socket_get(a1);
         if (!socket) return -EBADF;
+        if (socket->is_local) {
+            char path[LOCAL_PATH_MAX] = {0};
+            int error = sockaddr_un_read(a2, a3, path);
+            if (error) return error;
+            if (socket->state != SOCKET_CREATED) return -EINVAL;
+            for (unsigned int i = 0; i < SOCKET_COUNT; ++i)
+                if (&sockets[i] != socket && sockets[i].is_local &&
+                    sockets[i].state != SOCKET_FREE && sockets[i].local_path[0] &&
+                    strcmp(sockets[i].local_path, path) == 0) return -EADDRINUSE;
+            strcpy(socket->local_path, path);
+            socket->state = SOCKET_BOUND;
+            return 0;
+        }
         uint16_t port; uint32_t ip;
         if (socket->state != SOCKET_CREATED) return -EINVAL;
         if (!sockaddr_read(a2, a3, &port, &ip)) return -EFAULT;
@@ -287,6 +539,12 @@ int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
     if (number == 50) { /* listen */
         linux_socket_t *socket = socket_get(a1);
         if (!socket) return -EBADF;
+        if (socket->is_local) {
+            if (socket->state != SOCKET_BOUND || !socket->local_path[0]) return -EINVAL;
+            socket->state = SOCKET_LISTENING;
+            socket->is_server = 1;
+            return 0;
+        }
         if (socket->state != SOCKET_BOUND || listening_socket >= 0 || active_socket >= 0 ||
             net_tcp_server_busy() || !net_tcp_listen_port_available(socket->port))
             return -EADDRINUSE;
@@ -300,6 +558,13 @@ int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
         linux_socket_t *server = socket_get(a1);
         if (!server) return -EBADF;
         if (server->state != SOCKET_LISTENING) return -EINVAL;
+        if (server->is_local) {
+            if (!server->local_pending_count) return -EAGAIN;
+            unsigned int peer = server->local_pending[server->local_pending_head];
+            server->local_pending_head = (server->local_pending_head + 1u) % LOCAL_PENDING_MAX;
+            --server->local_pending_count;
+            return local_accept_fd(peer);
+        }
         int fd = socket_allocate();
         if (fd < 0) return -EMFILE;
         int accepted = net_tcp_accept(server->port);
@@ -328,6 +593,28 @@ int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
     if (number == 42) { /* connect */
         linux_socket_t *socket = socket_get(a1);
         if (!socket) return -EBADF;
+        if (socket->is_local) {
+            char path[LOCAL_PATH_MAX] = {0};
+            int error = sockaddr_un_read(a2, a3, path);
+            if (error) return error;
+            if (socket->state != SOCKET_CREATED) return -EISCONN;
+            unsigned int listener = SOCKET_COUNT;
+            for (unsigned int i = 0; i < SOCKET_COUNT; ++i)
+                if (sockets[i].is_local && sockets[i].state == SOCKET_LISTENING &&
+                    strcmp(sockets[i].local_path, path) == 0) { listener = i; break; }
+            if (listener == SOCKET_COUNT) return -ECONNREFUSED;
+            linux_socket_t *server = &sockets[listener];
+            if (server->local_pending_count >= LOCAL_PENDING_MAX) return -EAGAIN;
+            int peer = local_allocate_peer((unsigned int)socket_index(a1), socket->type);
+            if (peer < 0) return -EMFILE;
+            socket->state = SOCKET_CONNECTED;
+            socket->local_peer = (uint8_t)peer;
+            unsigned int tail = (server->local_pending_head + server->local_pending_count) %
+                                LOCAL_PENDING_MAX;
+            server->local_pending[tail] = (uint8_t)peer;
+            ++server->local_pending_count;
+            return 0;
+        }
         if (socket->state != SOCKET_CREATED || active_socket >= 0 || listening_socket >= 0 ||
             net_tcp_server_busy())
             return -EADDRINUSE;
@@ -342,12 +629,12 @@ int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
     }
     if (number == 44 || number == 46) { /* sendto / sendmsg (contiguous payload only) */
         (void)a4; (void)a5;
-        if (number == 46) return -EOPNOTSUPP;
+        if (number == 46) return linux_socket_message(a1, a2, 0);
         return linux_socket_write(a1, a2, a3);
     }
     if (number == 45 || number == 47) { /* recvfrom / recvmsg */
         (void)a4; (void)a5;
-        if (number == 47) return -EOPNOTSUPP;
+        if (number == 47) return linux_socket_message(a1, a2, 1);
         return linux_socket_read(a1, a2, a3);
     }
     if (number == 51 || number == 52) { /* getsockname / getpeername */
@@ -373,6 +660,8 @@ int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
         if (!socket) return -EBADF;
         int supported = ((a2 == 1 && (a3 == 2 || a3 == 3 || a3 == 4 || a3 == 9 || a3 == 30)) ||
                          (a2 == IPPROTO_TCP && a3 == 1));
+        if (socket->is_local && a2 == 1 &&
+            (a3 == 7 || a3 == 8 || a3 == 16 || a3 == 17)) supported = 1;
         if (!supported) return -ENOPROTOOPT;
         if (number == 54) return 0; /* Reuse, keepalive and nodelay are best-effort no-ops. */
         if (!a4 || !a5) return -EFAULT;
@@ -380,12 +669,41 @@ int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
         if (!memory_copy_from_user(&length, a5, sizeof(length))) return -EFAULT;
         if (length < sizeof(int)) return -EINVAL;
         int value = 0;
-        if (a2 == 1 && a3 == 3) value = SOCK_STREAM;
+        if (a2 == 1 && a3 == 3) value = socket->type;
         if (a2 == 1 && a3 == 30) value = socket->state == SOCKET_LISTENING;
         if (!memory_copy_to_user(a4, &value, sizeof(value))) return -EFAULT;
         length = sizeof(value);
         return memory_copy_to_user(a5, &length, sizeof(length)) ? 0 : -EFAULT;
     }
-    if (number == 53) return -EOPNOTSUPP; /* socketpair */
+    if (number == 53) { /* socketpair */
+        int family = (int)a1, type = (int)(a2 & 0xFu), protocol = (int)a3;
+        if (family != AF_UNIX) return -EAFNOSUPPORT;
+        if (protocol) return -EPROTONOSUPPORT;
+        if (type != SOCK_STREAM && type != SOCK_SEQPACKET) return -EOPNOTSUPP;
+        if (!a4) return -EFAULT;
+        int first_fd = socket_allocate();
+        if (first_fd < 0) return -EMFILE;
+        int second_fd = socket_allocate();
+        if (second_fd < 0) {
+            (void)linux_socket_close((uint64_t)first_fd);
+            return -EMFILE;
+        }
+        int first_index = socket_index((uint64_t)first_fd);
+        int second_index = socket_index((uint64_t)second_fd);
+        linux_socket_t *first = &sockets[first_index];
+        linux_socket_t *second = &sockets[second_index];
+        first->is_local = second->is_local = 1;
+        first->state = second->state = SOCKET_CONNECTED;
+        first->type = second->type = (uint8_t)type;
+        first->local_peer = (uint8_t)second_index;
+        second->local_peer = (uint8_t)first_index;
+        int descriptors[2] = { first_fd, second_fd };
+        if (!memory_copy_to_user(a4, descriptors, sizeof(descriptors))) {
+            (void)linux_socket_close((uint64_t)first_fd);
+            (void)linux_socket_close((uint64_t)second_fd);
+            return -EFAULT;
+        }
+        return 0;
+    }
     return -38;
 }

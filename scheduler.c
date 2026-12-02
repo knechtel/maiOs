@@ -4,7 +4,7 @@
 #include "memory.h"
 
 
-#define MAX_TASKS 8
+#define MAX_TASKS 64
 #define STACK_SIZE 1048576
 #define TASK_UNUSED 0
 #define TASK_READY 1

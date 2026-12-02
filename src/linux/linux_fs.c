@@ -1,5 +1,6 @@
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include "ext4.h"
 #include "linux_fs.h"
 #include "linux_pty.h"
@@ -17,9 +18,11 @@
 #define LINUX_ENOTDIR 20
 #define FD_FIRST 3
 #define FD_COUNT 32
-#define FILE_PAGE_COUNT 2048u
+#define FILE_PAGE_COUNT 65536u
 #define FILE_MAX_SIZE (FILE_PAGE_COUNT * 4096u)
 #define FILE_BLOCK_SIZE 1024u
+#define DEVNULL_FIRST 160u
+#define DEVNULL_COUNT 8u
 #define O_ACCMODE 3u
 #define O_WRONLY 1u
 #define O_RDWR 2u
@@ -61,6 +64,20 @@ typedef struct {
 _Static_assert(sizeof(linux_statx_t) == 256, "Linux statx ABI must be 256 bytes");
 
 static linux_file_t files[FD_COUNT];
+static uint8_t devnull_fds[DEVNULL_COUNT];
+static char process_executable_path[128];
+
+void linux_fs_set_executable_path(const char *path)
+{
+    size_t i = 0;
+    if (path) {
+        while (path[i] && i + 1 < sizeof(process_executable_path)) {
+            process_executable_path[i] = path[i];
+            ++i;
+        }
+    }
+    process_executable_path[i] = 0;
+}
 
 static int copy_user_string(uint64_t source, char *destination, size_t capacity)
 {
@@ -201,6 +218,7 @@ static int flush_file(linux_file_t *file)
 
 void linux_fs_process_reset(void)
 {
+    for (size_t i = 0; i < DEVNULL_COUNT; ++i) devnull_fds[i] = 0;
     for (size_t i = 0; i < FD_COUNT; ++i) {
         if (files[i].used) flush_file(&files[i]);
         discard_file(&files[i]);
@@ -214,6 +232,13 @@ int64_t linux_fs_openat(uint64_t dirfd, uint64_t user_path, uint64_t flags, uint
     char path[128];
     int copied = copy_user_string(user_path, path, sizeof(path));
     if (copied) return copied;
+    if (strcmp(path, "/dev/null") == 0) {
+        for (unsigned int i = 0; i < DEVNULL_COUNT; ++i) if (!devnull_fds[i]) {
+            devnull_fds[i] = 1;
+            return DEVNULL_FIRST + i;
+        }
+        return -24;
+    }
     int64_t pty_fd = linux_pty_open_path(path, flags);
     if (pty_fd != -38) return pty_fd;
     char canonical[128];
@@ -339,11 +364,16 @@ static linux_file_t *get_file(uint64_t fd)
 
 int linux_fs_fd_valid(uint64_t fd)
 {
-    return fd < 3 || get_file(fd) != 0;
+    return fd < 3 || get_file(fd) != 0 ||
+        (fd >= DEVNULL_FIRST && fd < DEVNULL_FIRST + DEVNULL_COUNT && devnull_fds[fd - DEVNULL_FIRST]);
 }
 
 int64_t linux_fs_close(uint64_t fd)
 {
+    if (fd >= DEVNULL_FIRST && fd < DEVNULL_FIRST + DEVNULL_COUNT && devnull_fds[fd - DEVNULL_FIRST]) {
+        devnull_fds[fd - DEVNULL_FIRST] = 0;
+        return 0;
+    }
     linux_file_t *file = get_file(fd);
     if (!file) return fd < 3 ? 0 : -LINUX_EBADF;
     int ok = flush_file(file);
@@ -354,6 +384,8 @@ int64_t linux_fs_close(uint64_t fd)
 int64_t linux_fs_read(uint64_t fd, uint64_t buffer, uint64_t count,
                       uint64_t offset, int positional)
 {
+    if (fd >= DEVNULL_FIRST && fd < DEVNULL_FIRST + DEVNULL_COUNT && devnull_fds[fd - DEVNULL_FIRST])
+        return 0;
     linux_file_t *file = get_file(fd);
     if (!file || !file->readable) return -LINUX_EBADF;
     if (file->directory) return -LINUX_EISDIR;
@@ -378,6 +410,8 @@ int64_t linux_fs_read(uint64_t fd, uint64_t buffer, uint64_t count,
 int64_t linux_fs_write(uint64_t fd, uint64_t buffer, uint64_t count,
                        uint64_t offset, int positional)
 {
+    if (fd >= DEVNULL_FIRST && fd < DEVNULL_FIRST + DEVNULL_COUNT && devnull_fds[fd - DEVNULL_FIRST])
+        return (int64_t)count;
     linux_file_t *file = get_file(fd);
     if (!file || !file->writable) return -LINUX_EBADF;
     if (file->directory) return -LINUX_EISDIR;
@@ -429,6 +463,12 @@ int64_t linux_fs_fstat(uint64_t fd, uint64_t user_stat)
         stat.st_dev = 1; stat.st_ino = fd + 1; stat.st_nlink = 1;
         stat.st_mode = 0020600; /* console descriptors are character terminals */
         stat.st_rdev = 0x880; stat.st_blksize = FILE_BLOCK_SIZE;
+        return memory_copy_to_user(user_stat, &stat, sizeof(stat)) ? 0 : -LINUX_EFAULT;
+    }
+    if (fd >= DEVNULL_FIRST && fd < DEVNULL_FIRST + DEVNULL_COUNT && devnull_fds[fd - DEVNULL_FIRST]) {
+        linux_stat_t stat = {0};
+        stat.st_dev = 1; stat.st_ino = fd; stat.st_nlink = 1; stat.st_mode = 0020666;
+        stat.st_rdev = 0x103; stat.st_blksize = FILE_BLOCK_SIZE;
         return memory_copy_to_user(user_stat, &stat, sizeof(stat)) ? 0 : -LINUX_EFAULT;
     }
     linux_file_t *file = get_file(fd);
@@ -586,6 +626,30 @@ int64_t linux_fs_unlink(uint64_t user_path, int directory)
     return ok ? 0 : -LINUX_EIO;
 }
 
+int64_t linux_fs_mkdir(uint64_t user_path)
+{
+    char old_directory[256], parent[128], leaf[64];
+    if (!resolve_parent(user_path, old_directory, parent, leaf)) return -LINUX_ENOENT;
+    if (!ext4_chdir(parent)) { ext4_chdir(old_directory); return -LINUX_ENOENT; }
+    int exists = ext4_entry_exists(leaf);
+    int ok = exists ? 0 : ext4_mkdir(leaf);
+    ext4_chdir(old_directory);
+    return ok ? 0 : exists ? -17 : -LINUX_EIO;
+}
+
+int64_t linux_fs_symlink(uint64_t user_target, uint64_t user_path)
+{
+    char target[128], old_directory[256], parent[128], leaf[64];
+    int copied = copy_user_string(user_target, target, sizeof(target));
+    if (copied) return copied;
+    if (!resolve_parent(user_path, old_directory, parent, leaf)) return -LINUX_ENOENT;
+    if (!ext4_chdir(parent)) { ext4_chdir(old_directory); return -LINUX_ENOENT; }
+    int exists = ext4_entry_exists(leaf);
+    int ok = exists ? 0 : ext4_symlink(target, leaf);
+    ext4_chdir(old_directory);
+    return ok ? 0 : exists ? -17 : -LINUX_EIO;
+}
+
 int64_t linux_fs_rename(uint64_t old_user_path, uint64_t new_user_path)
 {
     char old_directory[256], old_parent[128], old_leaf[64];
@@ -607,6 +671,21 @@ int64_t linux_fs_readlink(uint64_t user_path, uint64_t user_buffer, uint64_t cou
     char path[128], target[512];
     int copied = copy_user_string(user_path, path, sizeof(path));
     if (copied) return copied;
+    static const char self_exe[] = "/proc/self/exe";
+    size_t path_length = 0;
+    while (path_length < sizeof(path) && path[path_length]) ++path_length;
+    size_t self_exe_length = sizeof(self_exe) - 1;
+    size_t match = path_length == self_exe_length;
+    for (size_t i = 0; match && i < self_exe_length; ++i)
+        if (path[i] != self_exe[i]) match = 0;
+    if (match) {
+        size_t length = 0;
+        while (process_executable_path[length]) ++length;
+        if (!length) return -LINUX_ENOENT;
+        if ((uint64_t)length > count) length = (size_t)count;
+        return memory_copy_to_user(user_buffer, process_executable_path, length)
+            ? (int64_t)length : -LINUX_EFAULT;
+    }
     int length = ext4_readlink(path, target, sizeof(target));
     if (length <= 0) {
         uint32_t inode;
