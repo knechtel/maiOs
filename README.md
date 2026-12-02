@@ -395,6 +395,17 @@ A janela exibe texto simples e o texto extraído de HTML, com limite de 16 KiB
 por resposta. Páginas que exigem HTTPS, JavaScript ou imagens
 precisam de outro navegador.
 
+O menu **Iniciar → NetSurf** aparece quando o pacote `netsurf-maios` está
+instalado. Use F10 para voltar ao desktop. Esta versão usa o frontend
+framebuffer de 640 × 400 e foi compilada com JavaScript desativado.
+
+Para gerar o pacote novamente num host Linux x86-64, baixe o arquivo
+`netsurf-all-3.11.tar.gz` da distribuição do NetSurf e execute
+`python3 tools/netsurf/build.py netsurf-all-3.11.tar.gz`. A compilação usa
+`gperf`, `bison`, `flex`, `pkg-config` e as bibliotecas de desenvolvimento
+de curl, OpenSSL, JPEG, PNG, Expat e zlib do host. O resultado em `build/`
+pode ser instalado no maiOS com `pacman -U ARQUIVO.pkg.tar.zst`.
+
 O alvo `grub-iso` gera `maios-grub.iso`; `run-grub` inicia essa ISO no QEMU e
 anexa a imagem ext4 do maiOS.
 # maiOs
