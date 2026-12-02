@@ -314,27 +314,37 @@ static int ext4_mount_impl(void){
     }
     for(uint32_t g=0;g<group_count;g++){
         uint8_t *desc=group_desc(g);
-        if(rd32(desc)>=blocks_count||rd32(desc+4)>=blocks_count||rd32(desc+8)>=blocks_count){mount_error=9;return 0;}
+        uint32_t first=first_data_block+g*blocks_per_group;
+        uint32_t end=first+group_block_limit(g);
+        uint32_t bitmap=rd32(desc),inodes=rd32(desc+4),table=rd32(desc+8);
+        uint32_t table_blocks=(inodes_per_group*inode_size+BLOCK_SIZE-1)/BLOCK_SIZE;
+        if(bitmap<first||bitmap>=end||inodes<first||inodes>=end||
+           table<first||table>=end||table_blocks>end-table){
+            mount_error=9;return 0;
+        }
     }
     cwd_depth=0;cwd_inode=ROOT_INODE;cwd_stack[0]=ROOT_INODE;
     mounted=1;return 1;
 }
 
-static int dir_find(uint32_t dir_ino,const char *name,uint32_t *ino,uint8_t *type){
+static int dir_lookup(uint32_t dir_ino,const char *name,uint32_t *ino,uint8_t *type){
     uint8_t raw[128],data[BLOCK_SIZE];
-    if(!inode_read(dir_ino,raw)||!rd32(raw+4))return 0;
+    if(!inode_read(dir_ino,raw))return -1;
     uint32_t blocks=(rd32(raw+4)+BLOCK_SIZE-1)/BLOCK_SIZE;
     for(uint32_t b=0;b<blocks;b++){
-        uint32_t physical;if(inode_map_block(dir_ino,raw,b,0,&physical)!=1||!block_read(physical,data))return 0;
+        uint32_t physical;if(inode_map_block(dir_ino,raw,b,0,&physical)!=1||!block_read(physical,data))return -1;
         for(uint32_t off=0;off+8<=BLOCK_SIZE;){
             uint32_t n=rd32(data+off);uint16_t rec=rd16(data+off+4);uint8_t len=data[off+6];
-            if(rec<8||off+rec>BLOCK_SIZE||len>rec-8)return 0;
+            if(rec<8||off+rec>BLOCK_SIZE||len>rec-8)return -1;
             size_t k=0;while(name[k]&&k<len&&name[k]==(char)data[off+8+k])k++;
             if(name[k]==0&&k==len&&n){*ino=n;*type=data[off+7];return 1;}
             off+=rec;
         }
     }
     return 0;
+}
+static int dir_find(uint32_t dir_ino,const char *name,uint32_t *ino,uint8_t *type){
+    return dir_lookup(dir_ino,name,ino,type)==1;
 }
 static int entry_find(const char *name,uint32_t *ino,uint8_t *type){return dir_find(cwd_inode,name,ino,type);}
 static int dir_add(uint32_t dir_ino,const char *name,uint32_t ino,uint8_t type){
@@ -721,6 +731,13 @@ static int ext4_entry_type_impl(const char *name){
     if(mode==0xA000)return 3;
     if(mode==0x8000)return 1;
     return 0;
+}
+int ext4_entry_exists(const char *name){
+    uint32_t ino;uint8_t type;
+    scheduler_critical_enter();
+    int result=mounted&&name&&*name?dir_lookup(cwd_inode,name,&ino,&type):-1;
+    scheduler_critical_leave();
+    return result;
 }
 int ext4_entry_type(const char *name){
     scheduler_critical_enter();int type=ext4_entry_type_impl(name);scheduler_critical_leave();return type;

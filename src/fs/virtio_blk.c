@@ -1,4 +1,5 @@
 #include "virtio_blk.h"
+#include "scheduler.h"
 
 #define PCI_ADDRESS 0x0CF8
 #define PCI_DATA 0x0CFC
@@ -10,6 +11,9 @@
 #define VIRTQ_MAX_SIZE 256
 #define DESC_NEXT 1
 #define DESC_WRITE 2
+#define IO_TIMEOUT_TICKS 800u /* 8 seconds with the 100 Hz PIT. */
+#define BOOT_POLL_LIMIT 100000000u
+#define RUNTIME_POLL_LIMIT 1000000000u
 
 typedef struct __attribute__((packed)) {
     uint64_t address;
@@ -116,14 +120,26 @@ static int transfer(uint32_t sector, uint8_t *data, uint32_t length, int write)
     __asm__ volatile("" : : : "memory");
     outw(io_base + 16, 0);
 
-    for (uint32_t spins = 0; spins < 100000000u; ++spins) {
-        __asm__ volatile("" : : : "memory");
+    /* A fixed spin count can expire before the QEMU I/O thread is scheduled.
+       The PIT may be unavailable during boot or in interrupt-masked syscalls. */
+    uint64_t flags;
+    __asm__ volatile("pushfq; popq %0" : "=r"(flags));
+    uint64_t started = scheduler_ticks();
+    int timed = started != 0 && (flags & 0x200u);
+    uint32_t poll_limit = timed ? RUNTIME_POLL_LIMIT : BOOT_POLL_LIMIT;
+    for (uint32_t spins = 0; spins < poll_limit; ++spins) {
+        __asm__ volatile("pause" : : : "memory");
         if (*used_index != previous) {
             if (request_status != 0) { last_error = 5; return 0; }
             if (!write) for (uint32_t i = 0; i < length; ++i) data[i] = request_data[i];
             return 1;
         }
+        if (timed && (spins & 1023u) == 1023u &&
+            scheduler_ticks() - started >= IO_TIMEOUT_TICKS) break;
     }
+    /* The device may still own the request and its DMA buffer. Later callers
+       must not rewrite them, even when retrying a different disk operation. */
+    ready = 0;
     last_error = 6;
     return 0;
 }
@@ -161,38 +177,32 @@ int virtio_blk_init(void)
     return 1;
 }
 
+static int transfer_with_retry(uint32_t sector, uint8_t *data, uint32_t length, int write)
+{
+    scheduler_critical_enter();
+    int result = 0;
+    for (uint8_t attempt = 0; ready && attempt < 3; ++attempt) {
+        result = transfer(sector, data, length, write);
+        if (result) break;
+    }
+    scheduler_critical_leave();
+    return result;
+}
+
 int virtio_blk_read_sector(uint32_t sector, uint8_t data[512])
 {
-    for (uint8_t attempt = 0; attempt < 3; ++attempt) {
-        if (transfer(sector, data, 512, 0)) return 1;
-        /* A completed I/O error is safe to retry; a timeout leaves ownership
-           of the descriptors uncertain, so do not submit them again. */
-        if (last_error == 6) break;
-    }
-    return 0;
+    return transfer_with_retry(sector, data, 512, 0);
 }
 int virtio_blk_write_sector(uint32_t sector, const uint8_t data[512])
 {
-    for (uint8_t attempt = 0; attempt < 3; ++attempt) {
-        if (transfer(sector, (uint8_t *)data, 512, 1)) return 1;
-        if (last_error == 6) break;
-    }
-    return 0;
+    return transfer_with_retry(sector, (uint8_t *)data, 512, 1);
 }
 int virtio_blk_read_block(uint32_t first_sector, uint8_t data[1024])
 {
-    for (uint8_t attempt = 0; attempt < 3; ++attempt) {
-        if (transfer(first_sector, data, 1024, 0)) return 1;
-        if (last_error == 6) break;
-    }
-    return 0;
+    return transfer_with_retry(first_sector, data, 1024, 0);
 }
 int virtio_blk_write_block(uint32_t first_sector, const uint8_t data[1024])
 {
-    for (uint8_t attempt = 0; attempt < 3; ++attempt) {
-        if (transfer(first_sector, (uint8_t *)data, 1024, 1)) return 1;
-        if (last_error == 6) break;
-    }
-    return 0;
+    return transfer_with_retry(first_sector, (uint8_t *)data, 1024, 1);
 }
 int virtio_blk_last_error(void) { return last_error; }

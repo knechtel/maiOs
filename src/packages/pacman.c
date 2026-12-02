@@ -45,7 +45,11 @@ static int read_current_file(const char *name, uint8_t *buffer, uint32_t capacit
 static int package_is_installed(const char *name)
 {
     uint32_t size = 0;
-    if (!ext4_read_start(PACMAN_DB_FILE, &size)) { database_error = 1; return -1; }
+    if (!ext4_read_start(PACMAN_DB_FILE, &size)) {
+        if (ext4_entry_exists(PACMAN_DB_FILE) == 0) return 0;
+        database_error = 1;
+        return -1;
+    }
     if (size > PACMAN_DB_LIMIT) { database_error = 2; ext4_read_end(); return -1; }
     for (uint32_t offset = 0; offset < size;) {
         uint8_t block[1024];
@@ -250,7 +254,7 @@ int pacman_package_installed(const char *name)
         }
         int result = package_is_installed(name);
         close_db(original);
-        if (result >= 0) return result;
+        if (result >= 0) { database_error = 0; return result; }
     }
     return -1;
 }

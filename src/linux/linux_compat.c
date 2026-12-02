@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include "linux_compat.h"
+#include "maios_display.h"
 #include "memory.h"
 #include "linux_fs.h"
 #include "linux_elf.h"
@@ -90,9 +91,57 @@ static int linux_random_u64(uint64_t *value)
     return 0;
 }
 
+/* Nonblocking event counters used by the curl multi event loop. */
+#define EVENTFD_FIRST 128u
+#define EVENTFD_COUNT 8u
+#define EVENTFD_NONBLOCK 0x800u
+#define EVENTFD_CLOEXEC 0x80000u
+static struct {
+    uint64_t value;
+    uint8_t used;
+} eventfds[EVENTFD_COUNT];
+
+static int eventfd_index(uint64_t fd)
+{
+    if (fd < EVENTFD_FIRST || fd >= EVENTFD_FIRST + EVENTFD_COUNT) return -1;
+    unsigned int index = (unsigned int)fd - EVENTFD_FIRST;
+    return eventfds[index].used ? (int)index : -1;
+}
+
+static int64_t eventfd_create(uint64_t initial, uint64_t flags)
+{
+    if (flags & ~(EVENTFD_NONBLOCK | EVENTFD_CLOEXEC)) return -22;
+    if (!(flags & EVENTFD_NONBLOCK)) return -95;
+    for (unsigned int i = 0; i < EVENTFD_COUNT; ++i) {
+        if (eventfds[i].used) continue;
+        eventfds[i].used = 1;
+        eventfds[i].value = (uint32_t)initial;
+        return EVENTFD_FIRST + i;
+    }
+    return -24;
+}
+
+static int64_t eventfd_io(int index, uint64_t address, uint64_t size, int write)
+{
+    if (size < sizeof(uint64_t)) return -22;
+    uint64_t value = eventfds[index].value;
+    if (write) {
+        uint64_t increment;
+        if (!memory_copy_from_user(&increment, address, sizeof(increment))) return -14;
+        if (increment == UINT64_MAX) return -22;
+        if (increment > UINT64_MAX - 1u - value) return -11;
+        eventfds[index].value += increment;
+    } else {
+        if (!value) return -11;
+        if (!memory_copy_to_user(address, &value, sizeof(value))) return -14;
+        eventfds[index].value = 0;
+    }
+    return sizeof(value);
+}
+
 static int linux_fd_valid(uint64_t fd)
 {
-    return fd < 3 || linux_socket_fd_valid(fd) || linux_pty_fd_valid(fd) ||
+    return fd < 3 || eventfd_index(fd) >= 0 || linux_socket_fd_valid(fd) || linux_pty_fd_valid(fd) ||
            linux_fs_fd_valid(fd);
 }
 
@@ -254,6 +303,7 @@ void linux_process_reset(void)
     __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
     task_kill_linux_threads();
     linux_socket_process_reset();
+    for (unsigned int i = 0; i < EVENTFD_COUNT; ++i) eventfds[i].used = 0;
     linux_pty_process_reset();
     linux_fs_process_reset();
     process_break = 0;
@@ -543,14 +593,21 @@ static int64_t linux_select_ready(uint64_t nfds, uint64_t read_set,
             *read_word &= ~bit; *write_word &= ~bit; *except_word &= ~bit;
             continue;
         }
+        int event = eventfd_index(fd);
         if (*read_word & bit) {
-            if (linux_socket_fd_valid(fd) ||
+            if (event >= 0) {
+                if (eventfds[event].value) ++ready;
+                else *read_word &= ~bit;
+            } else if (linux_socket_fd_valid(fd) ||
                 (linux_pty_fd_valid(fd) ? linux_pty_read_ready(fd) :
                  (fd == 0 ? maios_linux_console_input_ready() : fd >= 3))) ++ready;
             else *read_word &= ~bit;
         }
         if (*write_word & bit) {
-            if (linux_socket_fd_valid(fd) ||
+            if (event >= 0) {
+                if (eventfds[event].value < UINT64_MAX - 1u) ++ready;
+                else *write_word &= ~bit;
+            } else if (linux_socket_fd_valid(fd) ||
                 (linux_pty_fd_valid(fd) ? linux_pty_write_ready(fd) :
                  (fd == 1 || fd == 2 || fd >= 3))) ++ready;
             else *write_word &= ~bit;
@@ -563,6 +620,9 @@ static int64_t linux_select_ready(uint64_t nfds, uint64_t read_set,
     return (int64_t)ready;
 }
 
+extern int64_t maios_realtime_offset(void);
+extern int64_t maios_display_syscall(uint64_t number, uint64_t argument, uint64_t timeout);
+
 int64_t linux_syscall_dispatch(uint64_t *saved_registers)
 {
     if (maios_background_ssh_should_exit()) {
@@ -573,6 +633,8 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
     uint64_t a2 = saved_registers[9], a3 = saved_registers[11];
     uint64_t a4 = saved_registers[5], a5 = saved_registers[7];
     uint64_t a6 = saved_registers[6];
+    if (nr >= MAIOS_SYS_DISPLAY_PRESENT && nr <= MAIOS_SYS_RESOLVE_IPV4)
+        return maios_display_syscall(nr, a1, a2);
     if (nr == MAIOS_SYS_DJANGO_RUNSERVER || nr == MAIOS_SYS_DJANGO_STOP) {
         if (!linux_pty_fd_valid(0) || !linux_pty_fd_valid(1)) return -LINUX_EBADF;
         return nr == MAIOS_SYS_DJANGO_RUNSERVER
@@ -721,7 +783,12 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
             if (item.fd >= 0) {
                 if (!linux_fd_valid((uint64_t)item.fd)) item.revents = 0x20; /* POLLNVAL */
                 else {
-                    if (linux_socket_fd_valid((uint64_t)item.fd))
+                    int event = eventfd_index((uint64_t)item.fd);
+                    if (event >= 0) {
+                        if (eventfds[event].value) item.revents |= item.events & 0x001;
+                        if (eventfds[event].value < UINT64_MAX - 1u)
+                            item.revents |= item.events & 0x004;
+                    } else if (linux_socket_fd_valid((uint64_t)item.fd))
                         item.revents |= item.events & (0x001 | 0x004);
                     else if (linux_pty_fd_valid((uint64_t)item.fd)) {
                         if ((item.events & 0x001) && linux_pty_read_ready((uint64_t)item.fd)) item.revents |= 0x001;
@@ -862,10 +929,26 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
     if (nr == 87) return linux_fs_unlink(a1, 0);
     if (nr == 89) return linux_fs_readlink(a1, a2, a3);
     if (nr == 131) return 0; /* sigaltstack */
+    if (nr == 96 || nr == 201) { /* gettimeofday / time */
+        uint64_t ticks = scheduler_ticks();
+        int64_t time[2] = {
+            maios_realtime_offset() + (int64_t)(ticks / 100u),
+            (int64_t)(ticks % 100u) * 10000
+        };
+        if (nr == 201) {
+            if (a1 && !memory_copy_to_user(a1, time, sizeof(time[0]))) return -14;
+            return time[0];
+        }
+        if (a1 && !memory_copy_to_user(a1, time, sizeof(time))) return -14;
+        int32_t zone[2] = {0};
+        if (a2 && !memory_copy_to_user(a2, zone, sizeof(zone))) return -14;
+        return 0;
+    }
     if (nr == 228) { /* clock_gettime from the 100 Hz PIT */
         struct { int64_t seconds, nanoseconds; } time;
         uint64_t ticks = scheduler_ticks();
         time.seconds = (int64_t)(ticks / 100u);
+        if (a1 == 0) time.seconds += maios_realtime_offset();
         time.nanoseconds = (int64_t)(ticks % 100u) * 10000000;
         return memory_copy_to_user(a2, &time, sizeof(time)) ? 0 : -14;
     }
@@ -898,7 +981,11 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
     }
     if (nr == 2) return linux_fs_open(a1, a2, a3);
     if (nr == 257) return linux_fs_openat(a1, a2, a3, a4);
+    if (nr == 290) return eventfd_create(a1, a2);
+    int event = eventfd_index(a1);
+    if (event >= 0 && (nr == 0 || nr == 1)) return eventfd_io(event, a2, a3, nr == 1);
     if (nr == 3) {
+        if (event >= 0) { eventfds[event].used = 0; return 0; }
         if (linux_socket_fd_valid(a1)) return linux_socket_close(a1);
         if (linux_pty_fd_valid(a1)) return linux_pty_close(a1);
         return linux_fs_close(a1);

@@ -96,9 +96,8 @@ static int package_finish(package_writer_t *writer)
     if (writer->used && !writer->failed) {
         if (!ext4_write_block(writer->block_index, writer->block, writer->used)) writer->failed = 1;
     }
-    int ok = !writer->failed && writer->total != 0 && ext4_write_finish(writer->total);
-    if (!ok) (void)ext4_write_finish(0);
-    return ok;
+    int saved = ext4_write_finish(writer->total);
+    return !writer->failed && saved;
 }
 
 static const char *json_key(const char *json, const char *key)
@@ -298,7 +297,16 @@ static int install_one(const char *name, unsigned depth)
             int downloaded = net_https_request(mirror_hosts[mirror], request_path, "GET", 0, 0, 0,
                                                 package_sink, &writer, &received, &status);
             int saved = package_finish(&writer);
-            package_ready = downloaded && status == 200 && saved && received == writer.total;
+            package_ready = downloaded && status == 200 && saved &&
+                            writer.total != 0 && received == writer.total;
+            if (!package_ready) {
+                int removed = ext4_unlink(archive_path);
+                if (!saved || !removed) {
+                    (void)ext4_chdir(previous);
+                    set_error(ARCHREPO_ERROR_CACHE);
+                    return 0;
+                }
+            }
         }
         if (package_ready) break;
     }

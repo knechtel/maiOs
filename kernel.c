@@ -11,6 +11,7 @@
 #include "memory.h"
 #include "linux_elf.h"
 #include "linux_compat.h"
+#include "maios_display.h"
 #include "cpython_port.h"
 #include "scheduler.h"
 #include "terminal_auth.h"
@@ -104,6 +105,7 @@ static int starts_with(const char *text, const char *prefix);
 static void print(const char *text);
 static void put_char(char c);
 static char read_key(void);
+static char read_key_mode(int wait);
 static void prompt(void);
 static inline uint8_t inb(uint16_t port);
 static void update_hardware_cursor(void);
@@ -112,6 +114,7 @@ static void win_desktop(void);
 static void gui_console_char(char c);
 static uint8_t rtc_read_register(uint8_t reg);
 static void execute_command(char *command);
+static void run_linux_file(char *arguments, const char *missing_message);
 static void django_perf_begin(void);
 static void django_perf_report(void);
 void maios_django_perf_stage(unsigned int stage);
@@ -1024,6 +1027,22 @@ static void gui_mouse_init(void){
 enable_keyboard:
  if(gui_ps2_write_ready())outb(0x64,0xae);
 }
+enum { NETSURF_WIDTH = 640, NETSURF_HEIGHT = 400 };
+static int gui_netsurf_active;
+static int gui_netsurf_x, gui_netsurf_y;
+struct gui_netsurf_mouse_event { uint32_t type, value, pressed; int32_t x, y; };
+static struct gui_netsurf_mouse_event gui_netsurf_mouse_events[32];
+static unsigned int gui_netsurf_mouse_head, gui_netsurf_mouse_count;
+
+static void gui_netsurf_mouse_push(uint32_t type, int x, int y,
+                                   uint32_t value, uint32_t pressed)
+{
+ if(gui_netsurf_mouse_count==32)return;
+ unsigned int slot=(gui_netsurf_mouse_head+gui_netsurf_mouse_count)%32;
+ gui_netsurf_mouse_events[slot]=(struct gui_netsurf_mouse_event){type,value,pressed,x,y};
+ ++gui_netsurf_mouse_count;
+}
+
 static int gui_mouse_poll(void){
  int clicked=0;
  while(inb(0x64)&1){
@@ -1047,10 +1066,103 @@ static int gui_mouse_poll(void){
     if(gui_mouse_y>=(int)gui_height)gui_mouse_y=gui_height-1;
    }
    if((gui_mouse_buttons&1)&&!(old&1))clicked=1;
+   if(gui_netsurf_active){
+    int x=gui_mouse_x<NETSURF_WIDTH?gui_mouse_x:NETSURF_WIDTH-1;
+    int y=gui_mouse_y<NETSURF_HEIGHT?gui_mouse_y:NETSURF_HEIGHT-1;
+    if(x!=gui_netsurf_x||y!=gui_netsurf_y){
+     gui_cursor_restore();gui_cursor_draw();
+     gui_netsurf_mouse_push(MAIOS_DISPLAY_POINTER,x,y,0,0);
+     gui_netsurf_x=x;gui_netsurf_y=y;
+    }
+    uint8_t changed=(uint8_t)(old^gui_mouse_buttons);
+    for(int bit=0;bit<3;++bit)if(changed&(1u<<bit))
+     gui_netsurf_mouse_push(MAIOS_DISPLAY_BUTTON,x,y,bit==0?1:bit==1?2:4,
+                            (gui_mouse_buttons&(1u<<bit))!=0);
+    /* Keep packet order, including a quick press and release. */
+    break;
+   }
   }
  }
  return clicked;
 }
+static void gui_netsurf_draw_bar(void)
+{
+    int bar_top = (int)gui_height - 44;
+    gui_rect(0, bar_top, gui_width, 44, 0x00241c23);
+    gui_rect(8, bar_top + 5, 122, 34, 0x00bd3b12);
+    gui_text(24, bar_top + 15, "INICIAR", 0x00ffffff, 2);
+    gui_clock_draw();
+}
+
+int64_t maios_display_syscall(uint64_t number, uint64_t argument, uint64_t timeout)
+{
+    if (!gui_netsurf_active || task_current_id() != 0) return -38;
+    if (number == MAIOS_SYS_RESOLVE_IPV4) {
+        char host[254];
+        if (!timeout || timeout >= sizeof(host) ||
+            !memory_copy_from_user(host, argument, timeout)) return -14;
+        host[timeout] = 0;
+        uint32_t address;
+        if (!network_stack_ready ||
+            (!parse_ipv4(host, &address) && !net_dns_resolve(host, &address))) return -2;
+        return address;
+    }
+    if (number == MAIOS_SYS_DISPLAY_PRESENT) {
+        struct maios_display_update update;
+        if (!memory_copy_from_user(&update, argument, sizeof(update))) return -14;
+        if (update.x >= NETSURF_WIDTH || update.y >= NETSURF_HEIGHT ||
+            update.width > NETSURF_WIDTH - update.x ||
+            update.height > NETSURF_HEIGHT - update.y ||
+            update.stride != NETSURF_WIDTH * sizeof(uint32_t) ||
+            update.pixels >= MAIOS_USER_LIMIT - (uint64_t)update.stride * NETSURF_HEIGHT)
+            return -22;
+
+        uint32_t line[NETSURF_WIDTH];
+        gui_cursor_restore();
+        int result = 0;
+        for (uint32_t row = update.y; row < update.y + update.height; ++row) {
+            uint64_t start = update.pixels + (uint64_t)row * update.stride + 4u * update.x;
+            if (!memory_copy_from_user(line, start, update.width * sizeof(*line))) {
+                result = -14;
+                break;
+            }
+            for (uint32_t col = 0; col < update.width; ++col)
+                gui_pixel(update.x + col, row, line[col]);
+        }
+        gui_netsurf_draw_bar();
+        gui_cursor_draw();
+        return result;
+    }
+
+    struct maios_display_event event = {0};
+    uint64_t deadline = scheduler_ticks() + (timeout ? 1u : 0u);
+    do {
+        gui_mouse_poll();
+        if (gui_netsurf_mouse_count) {
+            struct gui_netsurf_mouse_event pending =
+                gui_netsurf_mouse_events[gui_netsurf_mouse_head];
+            gui_netsurf_mouse_head = (gui_netsurf_mouse_head + 1) % 32;
+            --gui_netsurf_mouse_count;
+            event.type = pending.type;
+            event.value = pending.value;
+            event.pressed = pending.pressed;
+            event.x = pending.x;
+            event.y = pending.y;
+        } else {
+            unsigned char key = (unsigned char)read_key_mode(0);
+            if (key) {
+                event.type = key == 0x8e ? MAIOS_DISPLAY_QUIT : MAIOS_DISPLAY_KEY;
+                event.value = key;
+            }
+        }
+        if (event.type)
+            return memory_copy_to_user(argument, &event, sizeof(event)) ? 1 : -14;
+        if (timeout && scheduler_ticks() < deadline)
+            __asm__ volatile("sti; hlt; cli" : : : "memory");
+    } while (scheduler_ticks() < deadline);
+    return 0;
+}
+
 static void gui_window(int x,int y,int w,int h,const char *title,int window)
 {
  int terminal=window==1;
@@ -1280,11 +1392,39 @@ static void gui_browser_key(char key)
  }
 }
 
-enum { GUI_MENU_COUNT = 5, GUI_MENU_HEIGHT = 240, GUI_MENU_FIRST_ROW = 37 };
-static const char *const gui_menu_labels[GUI_MENU_COUNT] = {
- "TERMINAL", "ARQUIVOS", "SOBRE", "NAVEGADOR HTTP", "FECHAR JANELA"
+static const char gui_netsurf_binary[] = "/apps/netsurf/bin/nsfb";
+static int gui_netsurf_available;
+
+static void gui_netsurf_launch(void)
+{
+    if (background_ssh_running) {
+        print("Use ssh-stop antes de abrir o NetSurf.\n");
+        return;
+    }
+    char invocation[] = "/apps/netsurf/bin/nsfb -f maios -w 640 -h 400 about:welcome";
+    gui_cursor_restore();
+    gui_rect(0,0,gui_width,gui_height,0x00241c23);
+    gui_netsurf_draw_bar();
+    gui_netsurf_x = gui_netsurf_y = -1;
+    gui_netsurf_mouse_head = gui_netsurf_mouse_count = 0;
+    gui_netsurf_active = 1;
+    run_linux_file(invocation, "Executavel do NetSurf nao encontrado.\n");
+    gui_netsurf_active = 0;
+    gui_cursor_restore();
+}
+
+enum { GUI_MENU_BASE_COUNT = 5, GUI_MENU_FIRST_ROW = 37 };
+static const char *const gui_menu_labels[] = {
+ "TERMINAL", "ARQUIVOS", "SOBRE", "NAVEGADOR HTTP", "FECHAR JANELA", "NETSURF"
 };
-static const int gui_menu_windows[GUI_MENU_COUNT] = {1, 2, 3, 5, 0};
+static const int gui_menu_windows[] = {1, 2, 3, 5, 0, 6};
+static int gui_menu_count(void){return GUI_MENU_BASE_COUNT+gui_netsurf_available;}
+static int gui_menu_height(void){return 240+35*gui_netsurf_available;}
+static void gui_menu_open(void){
+ uint32_t inode;
+ gui_menu_selection=0;
+ gui_netsurf_available=disk_ready&&ext4_inode_number(gui_netsurf_binary,&inode);
+}
 
 static void gui_draw(int menu,int window){
  gui_rect(0,0,gui_width,gui_height,0x0045213f);
@@ -1306,12 +1446,12 @@ static void gui_draw(int menu,int window){
  }
  gui_clock_draw();
  if(menu){
-  int top=bar_top-GUI_MENU_HEIGHT-1;
-  gui_rect(8,top,220,GUI_MENU_HEIGHT,0x002e242d);
+  int top=bar_top-gui_menu_height()-1;
+  gui_rect(8,top,220,gui_menu_height(),0x002e242d);
   gui_rect(8,top,220,30,0x00522d48);
   gui_text(20,top+9,"MENU INICIAR",0x00ffffff,2);
   gui_rect(14,top+GUI_MENU_FIRST_ROW+gui_menu_selection*35,208,31,0x00bd3b12);
-  for(int i=0;i<GUI_MENU_COUNT;++i)
+  for(int i=0;i<gui_menu_count();++i)
    gui_text(24,top+GUI_MENU_FIRST_ROW+13+i*35,gui_menu_labels[i],0x00ffffff,2);
  }
  gui_cursor_draw();
@@ -1342,13 +1482,14 @@ static void win_desktop(void){
   if(click){
    int x=gui_mouse_x,y=gui_mouse_y,wx=(int)gui_width/2-250,wy=(int)gui_height/2-170,ww=500,wh=340;
    if(window)gui_window_bounds(window,&wx,&wy,&ww,&wh);
-   int menu_row=y-((int)gui_height-45-GUI_MENU_HEIGHT+GUI_MENU_FIRST_ROW);
-   if(menu&&x>=8&&x<228&&menu_row>=0&&menu_row<GUI_MENU_COUNT*35){
+   int menu_row=y-((int)gui_height-45-gui_menu_height()+GUI_MENU_FIRST_ROW);
+   if(menu&&x>=8&&x<228&&menu_row>=0&&menu_row<gui_menu_count()*35){
     gui_menu_selection=menu_row/35;
     window=gui_menu_windows[gui_menu_selection];
     menu=0;
     if(!gui_terminal_minimized)command_length=0;
     gui_terminal_active=window==1;
+    if(window==6){gui_netsurf_launch();window=0;}
     if(window==2)gui_files_refresh(".");
     if(gui_terminal_active)gui_terminal_minimized=0;
     if(gui_terminal_active&&!gui_terminal_history_length)gui_terminal_prompt();
@@ -1373,7 +1514,7 @@ static void win_desktop(void){
    }
    else if(y>=(int)gui_height-44&&x>=280&&x<396&&(window==4||gui_editor_minimized)){if(window==4){window=0;gui_editor_minimized=1;}else{if(gui_terminal_active){gui_terminal_active=0;gui_terminal_minimized=1;}window=4;gui_editor_minimized=0;}menu=0;}
    else if(y>=(int)gui_height-44&&x>=140&&x<272&&(window==1||gui_terminal_minimized)){if(window==4)gui_editor_minimized=1;if(gui_terminal_minimized){window=1;gui_terminal_active=1;gui_terminal_minimized=0;}else{window=0;gui_terminal_active=0;gui_terminal_minimized=1;}menu=0;}
-   else if(y>=(int)gui_height-44&&x<140){if(window==4){gui_editor_minimized=1;window=0;}menu=!menu;if(menu)gui_menu_selection=0;}
+   else if(y>=(int)gui_height-44&&x<140){if(window==4){gui_editor_minimized=1;window=0;}menu=!menu;if(menu)gui_menu_open();}
    gui_cursor_restore();gui_draw(menu,window);old_x=gui_mouse_x;old_y=gui_mouse_y;
   }
   if(old_x!=gui_mouse_x||old_y!=gui_mouse_y){gui_cursor_restore();old_x=gui_mouse_x;old_y=gui_mouse_y;gui_cursor_draw();}
@@ -1390,7 +1531,7 @@ static void win_desktop(void){
    else if((uint8_t)key==0x1b && !window && gui_editor_minimized){window=4;gui_editor_minimized=0;gui_cursor_restore();gui_draw(menu,window);}
    else if((uint8_t)key==0x1b){if(window){if(window==1){gui_terminal_history_length=0;gui_terminal_maximized=0;command_length=0;}gui_terminal_active=0;window=0;gui_draw(menu,window);}else break;}
    else if(menu&&((uint8_t)key==0x80||(uint8_t)key==0x81)){
-    gui_menu_selection=(gui_menu_selection+((uint8_t)key==0x80?GUI_MENU_COUNT-1:1))%GUI_MENU_COUNT;
+    gui_menu_selection=(gui_menu_selection+((uint8_t)key==0x80?gui_menu_count()-1:1))%gui_menu_count();
     gui_cursor_restore();gui_draw(menu,window);
    }
    else if(menu&&key=='\n'){
@@ -1398,6 +1539,7 @@ static void win_desktop(void){
     menu=0;
     if(!gui_terminal_minimized)command_length=0;
     gui_terminal_active=window==1;
+    if(window==6){gui_netsurf_launch();window=0;}
     if(window==2)gui_files_refresh(".");
     if(gui_terminal_active){
      gui_terminal_minimized=0;
@@ -1458,7 +1600,7 @@ static void win_desktop(void){
     else if(key=='\b'&&command_length){--command_length;put_char('\b');}
     else if((uint8_t)key>=0x20&&(uint8_t)key<0x7f&&command_length<sizeof(command)-1){command[command_length++]=key;put_char(key);}
    }else if(key=='\n'&&!menu){
-    menu=1;gui_menu_selection=0;
+    menu=1;gui_menu_open();
    }
    if(!gui_terminal_active){gui_cursor_restore();gui_draw(menu,window);}
   }
@@ -2511,6 +2653,28 @@ static int read_local_date_time(local_date_time_t *time)
     return 0;
 }
 
+static int64_t realtime_offset_seconds;
+
+static void initialize_realtime(void)
+{
+    local_date_time_t time;
+    if (read_local_date_time(&time) || time.year < 1970) return;
+    static const uint16_t days_before_month[] = {0,31,59,90,120,151,181,212,243,273,304,334};
+    int64_t days = days_before_month[time.month - 1] + time.day - 1;
+    for (unsigned int year = 1970; year < time.year; ++year)
+        days += 365 + (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
+    if (time.month > 2 && time.year % 4 == 0 &&
+        (time.year % 100 != 0 || time.year % 400 == 0)) ++days;
+    realtime_offset_seconds = days * 86400 +
+        ((int)time.hour - LOCAL_UTC_OFFSET_HOURS) * 3600 +
+        time.minute * 60 + time.second - (int64_t)(scheduler_ticks() / 100u);
+}
+
+int64_t maios_realtime_offset(void)
+{
+    return realtime_offset_seconds;
+}
+
 static void show_date_time(void)
 {
     local_date_time_t time;
@@ -2614,7 +2778,14 @@ static void report_arch_install_error(void)
     }
     else if (error == ARCHREPO_ERROR_METADATA) print("consulta de metadados no Arch");
     else if (error == ARCHREPO_ERROR_DEPENDENCY) print("instalacao de uma dependencia");
-    else if (error == ARCHREPO_ERROR_CACHE) print("preparacao do cache em /var/cache/pacman/pkg");
+    else if (error == ARCHREPO_ERROR_CACHE) {
+        print("acesso ao cache em /var/cache/pacman/pkg");
+        int disk_error = virtio_blk_last_error();
+        if (disk_error == 6) print(" (timeout do disco VirtIO)");
+        else if (disk_error != 0) {
+            print(" (erro VirtIO "); print_u32((uint32_t)disk_error); put_char(')');
+        }
+    }
     else if (error == ARCHREPO_ERROR_DOWNLOAD) print("download do arquivo do repositorio");
     else if (error == ARCHREPO_ERROR_EXTRACT) {
         int detail = archpkg_last_error();
@@ -2752,7 +2923,8 @@ static void execute_command(char *command)
                 int installed = archrepo_install(name, report_arch_download);
                 archpkg_set_progress_callback(0);
                 if (!installed) {
-                    if (net_https_last_error() != NET_HTTPS_ERROR_NONE) print_https_failure();
+                    if (archrepo_last_error() != ARCHREPO_ERROR_CACHE &&
+                        net_https_last_error() != NET_HTTPS_ERROR_NONE) print_https_failure();
                     report_arch_install_error();
                     print("Falha ao baixar, resolver dependencias ou instalar: ");
                     print(name); put_char('\n');
@@ -3331,6 +3503,7 @@ static char read_key_mode(int wait)
             if (is_extended && code == 0x38) { altgr = !released; if(gui_desktop_active)return 0; continue; }
             if (!is_extended && code == 0x3A && !released) { caps_lock = !caps_lock; if(gui_desktop_active)return 0; continue; }
             if (released) { if(gui_desktop_active)return 0; continue; }
+            if (!is_extended && code == 0x44 && gui_netsurf_active) return (char)0x8e; /* F10 */
             if (!is_extended && code == 0x3c && gui_desktop_active) return (char)0x8b; /* F2 */
             if (!is_extended && code == 0x3d && gui_desktop_active) return (char)0x8c; /* F3 */
             if (!is_extended && code == 0x3e && gui_desktop_active) return (char)0x8d; /* F4 */
@@ -3915,6 +4088,7 @@ void kernel_main(uint32_t boot_magic_value, uint32_t boot_info_address)
         print("Placa E1000 nao encontrada ou falha na inicializacao.\n");
     }
     scheduler_init();
+    initialize_realtime();
     print("Escalonador de tarefas ativo (timer 100 Hz).\n");
     print("Preparando autenticacao...\n");
     if (gui_fb) {

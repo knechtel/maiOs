@@ -17,7 +17,7 @@
 #define LINUX_ENOTDIR 20
 #define FD_FIRST 3
 #define FD_COUNT 32
-#define FILE_PAGE_COUNT 1024u
+#define FILE_PAGE_COUNT 2048u
 #define FILE_MAX_SIZE (FILE_PAGE_COUNT * 4096u)
 #define FILE_BLOCK_SIZE 1024u
 #define O_ACCMODE 3u
@@ -608,7 +608,10 @@ int64_t linux_fs_readlink(uint64_t user_path, uint64_t user_buffer, uint64_t cou
     int copied = copy_user_string(user_path, path, sizeof(path));
     if (copied) return copied;
     int length = ext4_readlink(path, target, sizeof(target));
-    if (length <= 0) return -LINUX_ENOENT;
+    if (length <= 0) {
+        uint32_t inode;
+        return ext4_inode_number(path, &inode) ? -LINUX_EINVAL : -LINUX_ENOENT;
+    }
     if ((uint64_t)length > count) length = (int)count;
     return memory_copy_to_user(user_buffer, target, (size_t)length) ? length : -LINUX_EFAULT;
 }

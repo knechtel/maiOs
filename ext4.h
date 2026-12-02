@@ -23,6 +23,8 @@ int ext4_inode_number(const char *path, uint32_t *inode);
 int ext4_inode_size(uint32_t inode, uint32_t *size);
 int ext4_readlink(const char *path, char *target, size_t capacity);
 /* Returns 0 when absent, 1 for a file, 2 for a directory, or 3 for a symlink. */
+/* Look up a name in the current directory: found (1), absent (0), error (-1). */
+int ext4_entry_exists(const char *name);
 int ext4_entry_type(const char *name);
 int ext4_read_start(const char *name, uint32_t *size);
 int ext4_read_block(uint32_t index, uint8_t *data);
