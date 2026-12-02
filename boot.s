@@ -249,6 +249,9 @@ linux_exception_common:
     jne .Lreport_user_exception
     movq %cr2, %rcx
 .Lreport_user_exception:
+.Lreport_user_fault:
+    movq %r13, %r8                  /* diagnostic: user R13 */
+    movq %r15, %r9                  /* diagnostic: user R15 */
     andq $-16, %rsp
     call linux_report_user_exception
     cli

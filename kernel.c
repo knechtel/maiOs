@@ -165,7 +165,8 @@ static void background_python_worker(void *argument)
 {
     (void)argument;
     int from_ssh = background_django_from_ssh;
-    if (from_ssh) {
+    int owns_http_context = background_python_kind == 1;
+    if (owns_http_context) {
         ext4_use_background_directory();
         net_background_http_begin();
         if (background_python_stop) net_background_http_interrupt();
@@ -188,11 +189,13 @@ static void background_python_worker(void *argument)
     } else if (result == 0) {
         result = maios_cpython_run_file(background_python_filename);
     }
-    if (from_ssh) {
+    if (owns_http_context) {
         net_tcp_server_end();
         net_background_http_end();
-        maios_cpython_finalize();
         ext4_release_background_directory();
+    }
+    if (from_ssh) {
+        maios_cpython_finalize();
     }
     background_django_from_ssh = 0;
     background_python_result = result;
@@ -1029,22 +1032,68 @@ enable_keyboard:
 }
 enum { NETSURF_WIDTH = 640, NETSURF_HEIGHT = 400 };
 static int gui_netsurf_active;
+static int gui_netsurf_maximized;
 static int gui_netsurf_x, gui_netsurf_y;
+static uint32_t gui_netsurf_framebuffer[NETSURF_WIDTH * NETSURF_HEIGHT];
 struct gui_netsurf_mouse_event { uint32_t type, value, pressed; int32_t x, y; };
-static struct gui_netsurf_mouse_event gui_netsurf_mouse_events[32];
+enum { GUI_NETSURF_MOUSE_QUEUE_SIZE = 128 };
+static struct gui_netsurf_mouse_event gui_netsurf_mouse_events[GUI_NETSURF_MOUSE_QUEUE_SIZE];
 static unsigned int gui_netsurf_mouse_head, gui_netsurf_mouse_count;
+static void gui_netsurf_draw_bar(void);
+
+static void gui_netsurf_view_size(int *width, int *height)
+{
+    int available_height = (int)gui_height - 44;
+    if (available_height < 1) available_height = 1;
+    *width = gui_netsurf_maximized ? (int)gui_width : NETSURF_WIDTH;
+    *height = gui_netsurf_maximized ? available_height : NETSURF_HEIGHT;
+    if (*width > (int)gui_width) *width = gui_width;
+    if (*height > available_height) *height = available_height;
+}
+
+static void gui_netsurf_redraw_frame(void)
+{
+    int width, height;
+    gui_netsurf_view_size(&width, &height);
+    for (int y = 0; y < height; ++y) {
+        unsigned int source_y = (unsigned int)y * NETSURF_HEIGHT / (unsigned int)height;
+        for (int x = 0; x < width; ++x) {
+            unsigned int source_x = (unsigned int)x * NETSURF_WIDTH / (unsigned int)width;
+            gui_pixel(x, y, gui_netsurf_framebuffer[source_y * NETSURF_WIDTH + source_x]);
+        }
+    }
+}
+
+static void gui_netsurf_set_maximized(int maximized)
+{
+    maximized = !!maximized;
+    if (gui_netsurf_maximized == maximized) return;
+    gui_cursor_restore();
+    gui_netsurf_maximized = maximized;
+    gui_netsurf_x = gui_netsurf_y = -1;
+    gui_netsurf_redraw_frame();
+    gui_netsurf_draw_bar();
+    gui_cursor_draw();
+}
 
 static void gui_netsurf_mouse_push(uint32_t type, int x, int y,
                                    uint32_t value, uint32_t pressed)
 {
- if(gui_netsurf_mouse_count==32)return;
- unsigned int slot=(gui_netsurf_mouse_head+gui_netsurf_mouse_count)%32;
+ if(type==MAIOS_DISPLAY_POINTER&&gui_netsurf_mouse_count){
+  unsigned int last=(gui_netsurf_mouse_head+gui_netsurf_mouse_count-1)%GUI_NETSURF_MOUSE_QUEUE_SIZE;
+  if(gui_netsurf_mouse_events[last].type==MAIOS_DISPLAY_POINTER){
+   gui_netsurf_mouse_events[last]=(struct gui_netsurf_mouse_event){type,value,pressed,x,y};
+   return;
+  }
+ }
+ if(gui_netsurf_mouse_count==GUI_NETSURF_MOUSE_QUEUE_SIZE)return;
+ unsigned int slot=(gui_netsurf_mouse_head+gui_netsurf_mouse_count)%GUI_NETSURF_MOUSE_QUEUE_SIZE;
  gui_netsurf_mouse_events[slot]=(struct gui_netsurf_mouse_event){type,value,pressed,x,y};
  ++gui_netsurf_mouse_count;
 }
 
 static int gui_mouse_poll(void){
- int clicked=0;
+ int clicked=0,cursor_moved=0;
  while(inb(0x64)&1){
   uint8_t status=inb(0x64);if(!(status&0x20))break;
   uint8_t v=inb(0x60);
@@ -1052,7 +1101,7 @@ static int gui_mouse_poll(void){
   gui_mouse_packet[gui_mouse_packet_pos++]=v;
   if(gui_mouse_packet_pos==3){
    gui_mouse_packet_pos=0;uint8_t flags=gui_mouse_packet[0];
-   int old=gui_mouse_buttons;gui_mouse_buttons=flags&7;
+    int old=gui_mouse_buttons,old_x=gui_mouse_x,old_y=gui_mouse_y;gui_mouse_buttons=flags&7;
    if(!(flags&0xc0)){
     int dx=(int)gui_mouse_packet[1]-(flags&0x10?256:0);
     int dy=(int)gui_mouse_packet[2]-(flags&0x20?256:0);
@@ -1064,25 +1113,35 @@ static int gui_mouse_poll(void){
     if(gui_mouse_y<0)gui_mouse_y=0;
     if(gui_mouse_x>=(int)gui_width)gui_mouse_x=gui_width-1;
     if(gui_mouse_y>=(int)gui_height)gui_mouse_y=gui_height-1;
+    if(old_x!=gui_mouse_x||old_y!=gui_mouse_y)cursor_moved=1;
    }
    if((gui_mouse_buttons&1)&&!(old&1))clicked=1;
    if(gui_netsurf_active){
-    int x=gui_mouse_x<NETSURF_WIDTH?gui_mouse_x:NETSURF_WIDTH-1;
-    int y=gui_mouse_y<NETSURF_HEIGHT?gui_mouse_y:NETSURF_HEIGHT-1;
-    if(x!=gui_netsurf_x||y!=gui_netsurf_y){
-     gui_cursor_restore();gui_cursor_draw();
+    int view_width,view_height;
+    gui_netsurf_view_size(&view_width,&view_height);
+    int in_view=gui_mouse_x<view_width&&gui_mouse_y<view_height;
+    int on_max_button=gui_mouse_y>=(int)gui_height-44&&
+                      gui_mouse_x>=(int)gui_width-230&&
+                      gui_mouse_x<(int)gui_width-88;
+    int x=in_view?gui_mouse_x*NETSURF_WIDTH/view_width:-1;
+    int y=in_view?gui_mouse_y*NETSURF_HEIGHT/view_height:-1;
+    if(in_view&&(x!=gui_netsurf_x||y!=gui_netsurf_y)){
      gui_netsurf_mouse_push(MAIOS_DISPLAY_POINTER,x,y,0,0);
      gui_netsurf_x=x;gui_netsurf_y=y;
     }
     uint8_t changed=(uint8_t)(old^gui_mouse_buttons);
-    for(int bit=0;bit<3;++bit)if(changed&(1u<<bit))
-     gui_netsurf_mouse_push(MAIOS_DISPLAY_BUTTON,x,y,bit==0?1:bit==1?2:4,
-                            (gui_mouse_buttons&(1u<<bit))!=0);
-    /* Keep packet order, including a quick press and release. */
-    break;
+    if(on_max_button&&(changed&1u)&&(gui_mouse_buttons&1u)){
+     gui_netsurf_set_maximized(!gui_netsurf_maximized);
+    }else if(in_view){
+     for(int bit=0;bit<3;++bit)if(changed&(1u<<bit))
+      gui_netsurf_mouse_push(MAIOS_DISPLAY_BUTTON,x,y,bit==0?1:bit==1?2:4,
+                             (gui_mouse_buttons&(1u<<bit))!=0);
+    }
+    /* Drain queued packets promptly; adjacent pointer updates are coalesced. */
    }
   }
  }
+ if(cursor_moved&&gui_netsurf_active){gui_cursor_restore();gui_cursor_draw();}
  return clicked;
 }
 static void gui_netsurf_draw_bar(void)
@@ -1091,7 +1150,32 @@ static void gui_netsurf_draw_bar(void)
     gui_rect(0, bar_top, gui_width, 44, 0x00241c23);
     gui_rect(8, bar_top + 5, 122, 34, 0x00bd3b12);
     gui_text(24, bar_top + 15, "INICIAR", 0x00ffffff, 2);
+    int control_x = (int)gui_width - 230;
+    if (control_x < 140) control_x = 140;
+    gui_rect(control_x, bar_top + 5, 142, 34, 0x004b3945);
+    gui_text(control_x + 10, bar_top + 15,
+             gui_netsurf_maximized ? "RESTAURAR" : "MAXIMIZAR",
+             0x00ffffff, 2);
     gui_clock_draw();
+}
+
+static void gui_netsurf_render_region(int x0, int y0, int x1, int y1)
+{
+    int width, height;
+    gui_netsurf_view_size(&width, &height);
+    int draw_x0 = x0 * width / NETSURF_WIDTH;
+    int draw_y0 = y0 * height / NETSURF_HEIGHT;
+    int draw_x1 = (x1 * width + NETSURF_WIDTH - 1) / NETSURF_WIDTH;
+    int draw_y1 = (y1 * height + NETSURF_HEIGHT - 1) / NETSURF_HEIGHT;
+    if (draw_x1 > width) draw_x1 = width;
+    if (draw_y1 > height) draw_y1 = height;
+    for (int y = draw_y0; y < draw_y1; ++y) {
+        unsigned int source_y = (unsigned int)y * NETSURF_HEIGHT / (unsigned int)height;
+        for (int x = draw_x0; x < draw_x1; ++x) {
+            unsigned int source_x = (unsigned int)x * NETSURF_WIDTH / (unsigned int)width;
+            gui_pixel(x, y, gui_netsurf_framebuffer[source_y * NETSURF_WIDTH + source_x]);
+        }
+    }
 }
 
 int64_t maios_display_syscall(uint64_t number, uint64_t argument, uint64_t timeout)
@@ -1126,10 +1210,15 @@ int64_t maios_display_syscall(uint64_t number, uint64_t argument, uint64_t timeo
                 result = -14;
                 break;
             }
+            uint32_t *target = &gui_netsurf_framebuffer[row * NETSURF_WIDTH + update.x];
             for (uint32_t col = 0; col < update.width; ++col)
-                gui_pixel(update.x + col, row, line[col]);
+                target[col] = line[col];
         }
-        gui_netsurf_draw_bar();
+        if (!result)
+            gui_netsurf_render_region(update.x, update.y,
+                                      update.x + update.width,
+                                      update.y + update.height);
+        gui_clock_draw();
         gui_cursor_draw();
         return result;
     }
@@ -1141,7 +1230,7 @@ int64_t maios_display_syscall(uint64_t number, uint64_t argument, uint64_t timeo
         if (gui_netsurf_mouse_count) {
             struct gui_netsurf_mouse_event pending =
                 gui_netsurf_mouse_events[gui_netsurf_mouse_head];
-            gui_netsurf_mouse_head = (gui_netsurf_mouse_head + 1) % 32;
+            gui_netsurf_mouse_head = (gui_netsurf_mouse_head + 1) % GUI_NETSURF_MOUSE_QUEUE_SIZE;
             --gui_netsurf_mouse_count;
             event.type = pending.type;
             event.value = pending.value;
@@ -1151,6 +1240,11 @@ int64_t maios_display_syscall(uint64_t number, uint64_t argument, uint64_t timeo
         } else {
             unsigned char key = (unsigned char)read_key_mode(0);
             if (key) {
+                if (key == 0x8f) {
+                    gui_netsurf_set_maximized(!gui_netsurf_maximized);
+                    if (!timeout) return 0;
+                    continue;
+                }
                 event.type = key == 0x8e ? MAIOS_DISPLAY_QUIT : MAIOS_DISPLAY_KEY;
                 event.value = key;
             }
@@ -1404,6 +1498,9 @@ static void gui_netsurf_launch(void)
     char invocation[] = "/apps/netsurf/bin/nsfb -f maios -w 640 -h 400 about:welcome";
     gui_cursor_restore();
     gui_rect(0,0,gui_width,gui_height,0x00241c23);
+    gui_netsurf_maximized = 0;
+    for (size_t i = 0; i < sizeof(gui_netsurf_framebuffer) / sizeof(gui_netsurf_framebuffer[0]); ++i)
+        gui_netsurf_framebuffer[i] = 0;
     gui_netsurf_draw_bar();
     gui_netsurf_x = gui_netsurf_y = -1;
     gui_netsurf_mouse_head = gui_netsurf_mouse_count = 0;
@@ -2963,7 +3060,7 @@ static void execute_command(char *command)
     } else if (streq(command, "python-stop")) {
         if (background_python_state == 1) {
             background_python_stop = 1;
-            if (background_django_from_ssh) net_background_http_interrupt();
+            if (background_python_kind == 1) net_background_http_interrupt();
             else net_request_interrupt();
             print("Solicitado o encerramento do servidor Python.\n");
         } else {
@@ -3028,7 +3125,10 @@ static void execute_command(char *command)
                 print("Uso: django-admin runserver [OPCOES] &\n");
             } else {
                 background_django_arguments[length] = '\0';
-                if (streq(arguments[1], "runserver")) django_perf_begin();
+                if (streq(arguments[1], "runserver")) {
+                    ext4_capture_background_directory();
+                    django_perf_begin();
+                }
                 background_python_kind = 1;
                 background_python_stop = 0;
                 background_python_state = 1;
@@ -3504,6 +3604,7 @@ static char read_key_mode(int wait)
             if (!is_extended && code == 0x3A && !released) { caps_lock = !caps_lock; if(gui_desktop_active)return 0; continue; }
             if (released) { if(gui_desktop_active)return 0; continue; }
             if (!is_extended && code == 0x44 && gui_netsurf_active) return (char)0x8e; /* F10 */
+            if (!is_extended && code == 0x57 && gui_netsurf_active) return (char)0x8f; /* F11 */
             if (!is_extended && code == 0x3c && gui_desktop_active) return (char)0x8b; /* F2 */
             if (!is_extended && code == 0x3d && gui_desktop_active) return (char)0x8c; /* F3 */
             if (!is_extended && code == 0x3e && gui_desktop_active) return (char)0x8d; /* F4 */

@@ -4,7 +4,7 @@
 extern int maios_poll_keyboard_interrupt(void);
 extern void maios_clear_keyboard_interrupt(void);
 extern int maios_background_ssh_context(void);
-/* The SSH-launched HTTP worker owns a separate listener and packet queue. */
+/* A background Django worker owns a separate listener and packet queue. */
 static unsigned int background_http_task;
 static volatile int primary_interrupt, background_http_interrupt, background_ssh_interrupt;
 

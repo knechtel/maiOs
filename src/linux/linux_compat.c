@@ -496,9 +496,18 @@ static void linux_report_exception(const char *kind, uint64_t vector, uint64_t e
     maios_linux_console_write(suffix, sizeof(suffix) - 1);
 }
 
-void linux_report_user_exception(uint64_t vector, uint64_t error, uint64_t rip, uint64_t address)
+void linux_report_user_exception(uint64_t vector, uint64_t error, uint64_t rip,
+                                 uint64_t address, uint64_t user_r13,
+                                 uint64_t user_r15)
 {
     linux_report_exception("usuario Linux", vector, error, rip, address);
+    if (vector == 13) {
+        maios_linux_console_write("R13=0x", 6);
+        linux_print_hex64(user_r13);
+        maios_linux_console_write(" R15=0x", 7);
+        linux_print_hex64(user_r15);
+        maios_linux_console_write("\n", 1);
+    }
 }
 
 void linux_report_kernel_exception(uint64_t vector, uint64_t error, uint64_t rip, uint64_t address)

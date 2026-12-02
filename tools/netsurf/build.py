@@ -44,6 +44,8 @@ def add_resolver(source):
     shutil.copyfile(ROOT / "src/linux/maios_display.h", fetch.with_name("maios_display.h"))
     replace(fetch, '#include "content/urldb.h"', '#include "content/urldb.h"\n#include "maios_resolve.h"')
     replace(fetch, "struct curl_slist *headers;", "struct curl_slist *resolved;\n\tstruct curl_slist *headers;")
+    replace(fetch, "fetch->headers = NULL;",
+            "fetch->resolved = NULL;\n\tfetch->headers = NULL;")
     replace(fetch, "SETOPT(CURLOPT_URL, nsurl_access(f->url));", """SETOPT(CURLOPT_URL, nsurl_access(f->url));
 	if (f->resolved == NULL) {
 		f->resolved = maios_resolve(f->url, lwc_string_data(f->host));
