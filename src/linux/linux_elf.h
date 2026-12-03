@@ -4,8 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include <stddef.h>
-#include <stdint.h>
+#define LINUX_ELF_STACK_SIZE (1024u * 1024u)
+#define LINUX_ELF_STACK_TOP (MAIOS_USER_LIMIT - 4096u)
 
 /* Runs an x86_64 Linux ELF image, including a PT_INTERP interpreter if present. */
 int linux_elf_run(const void *image, size_t image_size,

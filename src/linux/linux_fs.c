@@ -2,7 +2,9 @@
 #include <stdint.h>
 #include <string.h>
 #include "ext4.h"
+#include "linux_elf.h"
 #include "linux_fs.h"
+#include "linux_memfd.h"
 #include "linux_pty.h"
 #include "memory.h"
 
@@ -21,7 +23,7 @@
 #define FILE_PAGE_COUNT 65536u
 #define FILE_MAX_SIZE (FILE_PAGE_COUNT * 4096u)
 #define FILE_BLOCK_SIZE 1024u
-#define DEVNULL_FIRST 160u
+#define DEVNULL_FIRST 512u
 #define DEVNULL_COUNT 8u
 #define O_ACCMODE 3u
 #define O_WRONLY 1u
@@ -225,6 +227,30 @@ void linux_fs_process_reset(void)
     }
 }
 
+static int64_t open_stack_map(uint64_t flags)
+{
+    if (flags & (O_ACCMODE | O_CREAT | O_TRUNC)) return -13;
+    if (flags & O_DIRECTORY) return -LINUX_ENOTDIR;
+    size_t index;
+    for (index = 0; index < FD_COUNT && files[index].used; ++index) { }
+    if (index == FD_COUNT) return -24;
+
+    uint8_t line[] = "0000000000000000-0000000000000000 rw-p 00000000 00:00 0 [stack]\n";
+    const char hex[] = "0123456789abcdef";
+    for (unsigned int i = 0; i < 16; ++i) {
+        unsigned int shift = (15u - i) * 4u;
+        line[i] = hex[((LINUX_ELF_STACK_TOP - LINUX_ELF_STACK_SIZE) >> shift) & 15u];
+        line[17u + i] = hex[(LINUX_ELF_STACK_TOP >> shift) & 15u];
+    }
+    linux_file_t *file = &files[index];
+    if (!reserve_pages(file, 1)) return -LINUX_ENOMEM;
+    file_store(file, 0, line, sizeof(line) - 1);
+    file->size = sizeof(line) - 1;
+    file->used = file->readable = 1;
+    file->flags = (uint32_t)flags;
+    return FD_FIRST + (int64_t)index;
+}
+
 int64_t linux_fs_openat(uint64_t dirfd, uint64_t user_path, uint64_t flags, uint64_t mode)
 {
     (void)mode;
@@ -232,6 +258,9 @@ int64_t linux_fs_openat(uint64_t dirfd, uint64_t user_path, uint64_t flags, uint
     char path[128];
     int copied = copy_user_string(user_path, path, sizeof(path));
     if (copied) return copied;
+    if (strcmp(path, "/proc/self/maps") == 0) return open_stack_map(flags);
+    int64_t memfd = linux_memfd_reopen(path, flags);
+    if (memfd != -38) return memfd;
     if (strcmp(path, "/dev/null") == 0) {
         for (unsigned int i = 0; i < DEVNULL_COUNT; ++i) if (!devnull_fds[i]) {
             devnull_fds[i] = 1;
@@ -370,6 +399,7 @@ int linux_fs_fd_valid(uint64_t fd)
 
 int64_t linux_fs_close(uint64_t fd)
 {
+    if (linux_memfd_fd_valid(fd)) return linux_memfd_close(fd);
     if (fd >= DEVNULL_FIRST && fd < DEVNULL_FIRST + DEVNULL_COUNT && devnull_fds[fd - DEVNULL_FIRST]) {
         devnull_fds[fd - DEVNULL_FIRST] = 0;
         return 0;
@@ -458,6 +488,7 @@ int64_t linux_fs_seek(uint64_t fd, int64_t offset, uint64_t whence)
 
 int64_t linux_fs_fstat(uint64_t fd, uint64_t user_stat)
 {
+    if (linux_memfd_fd_valid(fd)) return linux_memfd_fstat(fd, user_stat);
     if (fd < 3) {
         linux_stat_t stat = {0};
         stat.st_dev = 1; stat.st_ino = fd + 1; stat.st_nlink = 1;

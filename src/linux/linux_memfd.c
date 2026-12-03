@@ -1,12 +1,23 @@
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include "linux_memfd.h"
 #include "memory.h"
 
 #define MEMFD_FIRST 152u
-#define MEMFD_COUNT 32u
+#define MEMFD_COUNT 128u
+#define MEMFD_ALIAS_FIRST (MEMFD_FIRST + MEMFD_COUNT)
+#define MEMFD_ALIAS_COUNT 128u
 #define MEMFD_MAX_PAGES 8192u
 #define MEMFD_MAX_SIZE ((uint64_t)MEMFD_MAX_PAGES * 4096u)
+#define MEMFD_CLOEXEC 1u
+#define MEMFD_ALLOW_SEALING 2u
+#define MEMFD_NOEXEC_SEAL 8u
+#define MEMFD_SEAL_SEAL 1u
+#define MEMFD_SEAL_SHRINK 2u
+#define MEMFD_SEAL_GROW 4u
+#define MEMFD_SEAL_FUTURE_WRITE 16u
+#define MEMFD_SEAL_EXEC 32u
 
 typedef struct {
     uint64_t device, inode, links;
@@ -19,16 +30,31 @@ typedef struct {
     uint64_t pages[MEMFD_MAX_PAGES];
     uint64_t size, position;
     uint32_t page_count, references;
-    uint8_t used, sealed;
+    uint8_t used, original_open, seals;
 } linux_memfd_t;
 
 static linux_memfd_t memfds[MEMFD_COUNT];
+/* Keep duplicated descriptors separate from the original memfd descriptors. */
+static uint8_t memfd_aliases[MEMFD_ALIAS_COUNT];
+static uint8_t memfd_readonly[MEMFD_ALIAS_COUNT];
+
+static int memfd_is_readonly(uint64_t fd)
+{
+    return fd >= MEMFD_ALIAS_FIRST && fd < MEMFD_ALIAS_FIRST + MEMFD_ALIAS_COUNT &&
+           memfd_readonly[fd - MEMFD_ALIAS_FIRST];
+}
 
 static int memfd_index(uint64_t fd)
 {
-    if (fd < MEMFD_FIRST || fd >= MEMFD_FIRST + MEMFD_COUNT) return -1;
-    unsigned int index = (unsigned int)(fd - MEMFD_FIRST);
-    return memfds[index].used ? (int)index : -1;
+    if (fd >= MEMFD_FIRST && fd < MEMFD_FIRST + MEMFD_COUNT) {
+        unsigned int index = (unsigned int)(fd - MEMFD_FIRST);
+        return memfds[index].original_open ? (int)index : -1;
+    }
+    if (fd >= MEMFD_ALIAS_FIRST && fd < MEMFD_ALIAS_FIRST + MEMFD_ALIAS_COUNT) {
+        uint8_t reference = memfd_aliases[fd - MEMFD_ALIAS_FIRST];
+        if (reference && memfds[reference - 1u].used) return (int)reference - 1;
+    }
+    return -1;
 }
 
 int linux_memfd_fd_valid(uint64_t fd)
@@ -38,17 +64,32 @@ int linux_memfd_fd_valid(uint64_t fd)
 
 void linux_memfd_process_reset(void)
 {
+    for (unsigned int i = 0; i < MEMFD_ALIAS_COUNT; ++i)
+        memfd_aliases[i] = memfd_readonly[i] = 0;
     for (unsigned int i = 0; i < MEMFD_COUNT; ++i) {
         linux_memfd_t *file = &memfds[i];
-        for (uint32_t page = 0; page < file->page_count; ++page)
+        for (uint32_t page = 0; page < file->page_count; ++page) {
+            memory_reset_shared_page_mappings(file->pages[page]);
             memory_free_page(file->pages[page]);
+        }
         *file = (linux_memfd_t){0};
     }
 }
 
+static int reclaim_memfd(linux_memfd_t *file)
+{
+    if (file->references) return 0;
+    for (uint32_t page = 0; page < file->page_count; ++page)
+        if (memory_shared_page_mappings(file->pages[page])) return 0;
+    for (uint32_t page = 0; page < file->page_count; ++page) memory_free_page(file->pages[page]);
+    *file = (linux_memfd_t){0};
+    return 1;
+}
+
 int64_t linux_memfd_create(uint64_t user_name, uint64_t flags)
 {
-    if (flags & ~3ull) return -22; /* MFD_CLOEXEC and MFD_ALLOW_SEALING */
+    if (flags & ~(uint64_t)(MEMFD_CLOEXEC | MEMFD_ALLOW_SEALING | MEMFD_NOEXEC_SEAL))
+        return -22;
     char name[128];
     size_t length = 0;
     for (; length < sizeof(name); ++length) {
@@ -57,40 +98,115 @@ int64_t linux_memfd_create(uint64_t user_name, uint64_t flags)
     }
     if (length == sizeof(name)) return -22;
     for (unsigned int i = 0; i < MEMFD_COUNT; ++i) {
-        if (memfds[i].used) continue;
-        memfds[i].used = 1;
+        if (memfds[i].used && !reclaim_memfd(&memfds[i])) continue;
+        memfds[i].used = memfds[i].original_open = 1;
         memfds[i].references = 1;
-        memfds[i].sealed = (flags & 2u) == 0;
+        if (flags & MEMFD_NOEXEC_SEAL) memfds[i].seals = MEMFD_SEAL_EXEC;
+        else memfds[i].seals = flags & MEMFD_ALLOW_SEALING ? 0 : MEMFD_SEAL_SEAL;
         return MEMFD_FIRST + i;
     }
     return -24;
 }
 
-int linux_memfd_retain(uint64_t fd)
+int64_t linux_memfd_seals(uint64_t fd, uint64_t seals, int add)
 {
     int index = memfd_index(fd);
-    if (index < 0) return 0;
-    if (memfds[index].references == UINT32_MAX) return 0;
-    ++memfds[index].references;
-    return 1;
+    if (index < 0) return -9;
+    linux_memfd_t *file = &memfds[index];
+    if (!add) return file->seals;
+    if (memfd_is_readonly(fd)) return -1;
+    if (file->seals & MEMFD_SEAL_SEAL) return -1;
+    if (seals & ~(uint64_t)(MEMFD_SEAL_SEAL | MEMFD_SEAL_SHRINK |
+                            MEMFD_SEAL_GROW | MEMFD_SEAL_FUTURE_WRITE)) return -22;
+    file->seals |= (uint8_t)seals;
+    return 0;
 }
 
 int64_t linux_memfd_close(uint64_t fd)
 {
     int index = memfd_index(fd);
     if (index < 0) return -9;
+    if (fd >= MEMFD_ALIAS_FIRST && fd < MEMFD_ALIAS_FIRST + MEMFD_ALIAS_COUNT)
+        memfd_aliases[fd - MEMFD_ALIAS_FIRST] = 0;
+    else
+        memfds[index].original_open = 0;
     if (memfds[index].references) --memfds[index].references;
-    /* Keep the backing pages until process reset: MAP_SHARED mappings can
-       outlive the last descriptor, as they do on Linux. */
+    /* A later memfd_create can reuse the object after its mappings are gone. */
     return 0;
+}
+
+int64_t linux_memfd_dup_min(uint64_t fd, uint64_t minimum)
+{
+    int index = memfd_index(fd);
+    if (index < 0) return -9;
+    uint64_t candidate = minimum < MEMFD_ALIAS_FIRST ? MEMFD_ALIAS_FIRST : minimum;
+    if (candidate >= MEMFD_ALIAS_FIRST + MEMFD_ALIAS_COUNT) return -24;
+    for (; candidate < MEMFD_ALIAS_FIRST + MEMFD_ALIAS_COUNT; ++candidate) {
+        unsigned int slot = (unsigned int)(candidate - MEMFD_ALIAS_FIRST);
+        if (memfd_aliases[slot]) continue;
+        if (memfds[index].references == UINT32_MAX) return -24;
+        memfd_aliases[slot] = (uint8_t)(index + 1u);
+        memfd_readonly[slot] = memfd_is_readonly(fd);
+        ++memfds[index].references;
+        return (int64_t)candidate;
+    }
+    return -24;
+}
+
+int64_t linux_memfd_dup_to(uint64_t fd, uint64_t target)
+{
+    int index = memfd_index(fd);
+    if (index < 0) return -9;
+    if (target == fd) return (int64_t)target;
+    if (target < MEMFD_ALIAS_FIRST || target >= MEMFD_ALIAS_FIRST + MEMFD_ALIAS_COUNT)
+        return -9;
+    unsigned int slot = (unsigned int)(target - MEMFD_ALIAS_FIRST);
+    if (memfd_aliases[slot]) {
+        unsigned int previous = memfd_aliases[slot] - 1u;
+        memfd_aliases[slot] = 0;
+        if (memfds[previous].references) --memfds[previous].references;
+    }
+    if (memfds[index].references == UINT32_MAX) return -24;
+    memfd_aliases[slot] = (uint8_t)(index + 1u);
+    memfd_readonly[slot] = memfd_is_readonly(fd);
+    ++memfds[index].references;
+    return (int64_t)target;
+}
+
+int64_t linux_memfd_reopen(const char *path, uint64_t flags)
+{
+    const char prefix[] = "/proc/self/fd/";
+    if (strncmp(path, prefix, sizeof(prefix) - 1)) return -38;
+    const char *name = path + sizeof(prefix) - 1;
+    if (!*name) return -2;
+    uint64_t fd = 0;
+    for (; *name; ++name) {
+        if (*name < '0' || *name > '9' || fd >= MEMFD_ALIAS_FIRST + MEMFD_ALIAS_COUNT)
+            return -2;
+        fd = fd * 10u + (unsigned int)(*name - '0');
+    }
+    if (!linux_memfd_fd_valid(fd)) return -2;
+    if (flags & 0x10000u) return -20; /* O_DIRECTORY */
+    if (flags & (3u | 0x40u | 0x200u)) return -13;
+    int64_t reopened = linux_memfd_dup_min(fd, 0);
+    if (reopened >= 0) memfd_readonly[reopened - MEMFD_ALIAS_FIRST] = 1;
+    return reopened;
+}
+
+int linux_memfd_getfl(uint64_t fd)
+{
+    return memfd_is_readonly(fd) ? 0 : 2;
 }
 
 int64_t linux_memfd_ftruncate(uint64_t fd, int64_t length)
 {
     int index = memfd_index(fd);
     if (index < 0) return -9;
+    if (memfd_is_readonly(fd)) return -22;
     if (length < 0 || (uint64_t)length > MEMFD_MAX_SIZE) return -22;
     linux_memfd_t *file = &memfds[index];
+    if (((uint64_t)length < file->size && (file->seals & MEMFD_SEAL_SHRINK)) ||
+        ((uint64_t)length > file->size && (file->seals & MEMFD_SEAL_GROW))) return -1;
     uint32_t required = ((uint64_t)length + 4095u) / 4096u;
     if (required > file->page_count) {
         uint32_t prior = file->page_count;
@@ -117,6 +233,17 @@ int64_t linux_memfd_fstat(uint64_t fd, uint64_t user_stat)
     stat.device = 1; stat.inode = fd; stat.links = 1; stat.mode = 0100600;
     stat.size = file->size; stat.block_size = 4096; stat.blocks = (file->size + 511u) / 512u;
     return memory_copy_to_user(user_stat, &stat, sizeof(stat)) ? 0 : -14;
+}
+
+int64_t linux_memfd_fallocate(uint64_t fd, uint64_t offset, uint64_t length)
+{
+    int index = memfd_index(fd);
+    if (index < 0) return -9;
+    if (!length) return -22;
+    if (offset > MEMFD_MAX_SIZE || length > MEMFD_MAX_SIZE - offset) return -27;
+    uint64_t end = offset + length;
+    if (end <= memfds[index].size) return 0;
+    return linux_memfd_ftruncate(fd, (int64_t)end);
 }
 
 int64_t linux_memfd_read(uint64_t fd, uint64_t buffer, uint64_t count,
@@ -157,7 +284,9 @@ int64_t linux_memfd_write(uint64_t fd, uint64_t buffer, uint64_t count,
 {
     int index = memfd_index(fd);
     if (index < 0) return -9;
+    if (memfd_is_readonly(fd)) return -9;
     linux_memfd_t *file = &memfds[index];
+    if (count && (file->seals & MEMFD_SEAL_FUTURE_WRITE)) return -1;
     uint64_t pos = positional ? offset : file->position;
     if (pos >= file->size) return count ? -28 : 0;
     if (count > file->size - pos) count = file->size - pos;
@@ -182,14 +311,11 @@ int64_t linux_memfd_write(uint64_t fd, uint64_t buffer, uint64_t count,
     return (int64_t)done;
 }
 
-int64_t linux_memfd_map_shared(uint64_t fd, uint64_t offset,
-                               uint64_t address, uint64_t length,
-                               int writable)
+static int64_t map_shared(linux_memfd_t *file, uint64_t offset, uint64_t address,
+                          uint64_t length, int writable)
 {
-    int index = memfd_index(fd);
-    if (index < 0) return -9;
-    linux_memfd_t *file = &memfds[index];
-    if ((offset & 4095u) || !length || offset > file->size || length > file->size - offset)
+    uint64_t mapped_size = (file->size + 4095u) & ~4095ull;
+    if ((offset & 4095u) || !length || offset > mapped_size || length > mapped_size - offset)
         return -22;
     uint64_t end = address + length;
     if (end < address) return -22;
@@ -201,4 +327,109 @@ int64_t linux_memfd_map_shared(uint64_t fd, uint64_t offset,
         }
     }
     return 0;
+}
+
+int64_t linux_memfd_copy_mapping(uint64_t fd, uint64_t offset,
+                                uint64_t address, uint64_t length)
+{
+    int index = memfd_index(fd);
+    if (index < 0) return -9;
+    if (offset & 4095u) return -22;
+    linux_memfd_t *file = &memfds[index];
+    uint64_t remaining = offset < file->size ? file->size - offset : 0;
+    if (length > remaining) length = remaining;
+    for (uint64_t pos = 0; pos < length; pos += 4096u) {
+        const void *page = (const void *)(uintptr_t)file->pages[(offset + pos) / 4096u];
+        size_t count = length - pos < 4096u ? (size_t)(length - pos) : 4096u;
+        if (!memory_load_to_user(address + pos, page, count)) return -14;
+    }
+    return 0;
+}
+
+int64_t linux_memfd_map_shared(uint64_t fd, uint64_t offset,
+                               uint64_t address, uint64_t length, int writable)
+{
+    int index = memfd_index(fd);
+    if (index < 0) return -9;
+    if (writable && memfd_is_readonly(fd)) return -13;
+    if (writable && (memfds[index].seals & MEMFD_SEAL_FUTURE_WRITE)) return -1;
+    return map_shared(&memfds[index], offset, address, length, writable);
+}
+
+int linux_memfd_may_protect_writable(uint64_t address, size_t length)
+{
+    for (size_t pos = 0; pos < length; pos += 4096u) {
+        int writable;
+        uint64_t physical = memory_user_shared_page(address + pos, &writable);
+        if (!physical || writable) continue;
+        for (unsigned int i = 0; i < MEMFD_COUNT; ++i) {
+            const linux_memfd_t *file = &memfds[i];
+            if (!(file->seals & MEMFD_SEAL_FUTURE_WRITE)) continue;
+            for (uint32_t j = 0; j < file->page_count; ++j)
+                if (file->pages[j] == physical) return 0;
+        }
+    }
+    return 1;
+}
+
+int64_t linux_memfd_remap_shared(uint64_t address, uint64_t old_size,
+                                uint64_t new_size, uint64_t flags, uint64_t hint)
+{
+    const uint64_t ceiling = MAIOS_USER_LIMIT - 16u * 1024u * 1024u;
+    if ((address & 4095u) || address < MAIOS_USER_BASE || address >= ceiling ||
+        !old_size || !new_size || old_size > MEMFD_MAX_SIZE ||
+        new_size > MEMFD_MAX_SIZE || (flags & ~1ull)) return -22;
+    uint64_t old_length = (old_size + 4095u) & ~4095ull;
+    uint64_t new_length = (new_size + 4095u) & ~4095ull;
+    if (old_length > ceiling - address) return -14;
+
+    int writable;
+    uint64_t physical = memory_user_shared_page(address, &writable);
+    if (!physical) return -14;
+    linux_memfd_t *file = NULL;
+    uint32_t first = 0;
+    for (unsigned int i = 0; i < MEMFD_COUNT && !file; ++i) {
+        for (uint32_t j = 0; j < memfds[i].page_count; ++j) {
+            if (memfds[i].pages[j] != physical) continue;
+            file = &memfds[i];
+            first = j;
+            break;
+        }
+    }
+    if (!file || old_length / 4096u > file->page_count - first) return -14;
+    for (uint64_t pos = 0; pos < old_length; pos += 4096u) {
+        int page_writable;
+        if (memory_user_shared_page(address + pos, &page_writable) !=
+                file->pages[first + pos / 4096u] || page_writable != writable)
+            return -14;
+    }
+    if (new_length <= old_length) {
+        if (new_length < old_length)
+            memory_unmap_user(address + new_length, old_length - new_length);
+        return (int64_t)address;
+    }
+
+    uint64_t offset = (uint64_t)first * 4096u;
+    if (new_length <= ceiling - address) {
+        uint64_t pos = old_length;
+        while (pos < new_length && !memory_user_page_mapped(address + pos)) pos += 4096u;
+        if (pos == new_length) {
+            int64_t result = map_shared(file, offset + old_length, address + old_length,
+                                        new_length - old_length, writable);
+            return result < 0 ? result : (int64_t)address;
+        }
+    }
+    if (!(flags & 1u)) return -12; /* MREMAP_MAYMOVE */
+    while (hint < ceiling && new_length <= ceiling - hint) {
+        uint64_t pos = 0;
+        while (pos < new_length && !memory_user_page_mapped(hint + pos)) pos += 4096u;
+        if (pos == new_length) {
+            int64_t result = map_shared(file, offset, hint, new_length, writable);
+            if (result < 0) return result;
+            memory_unmap_user(address, old_length);
+            return (int64_t)hint;
+        }
+        hint += pos + 4096u;
+    }
+    return -12;
 }

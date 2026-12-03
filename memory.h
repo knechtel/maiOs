@@ -17,9 +17,13 @@ int memory_map_user_page(uint64_t virtual_address, uint64_t physical_address,
 int memory_map_user_page_shared(uint64_t virtual_address, uint64_t physical_address,
                                 int writable);
 int memory_user_page_mapped(uint64_t virtual_address);
+uint64_t memory_user_shared_page(uint64_t virtual_address, int *writable);
+unsigned int memory_shared_page_mappings(uint64_t physical_address);
+void memory_reset_shared_page_mappings(uint64_t physical_address);
+int memory_reserve_user(uint64_t address, size_t length);
 int memory_load_to_user(uint64_t destination, const void *source, size_t length);
 int memory_unmap_user(uint64_t address, size_t length);
-int memory_protect_user(uint64_t address, size_t length, int writable);
+int memory_protect_user(uint64_t address, size_t length, int protection);
 int memory_copy_from_user(void *destination, uint64_t source, size_t length);
 int memory_copy_to_user(uint64_t destination, const void *source, size_t length);
 uint64_t memory_current_address_space(void);

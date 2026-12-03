@@ -1033,9 +1033,13 @@ enable_keyboard:
 }
 enum { NETSURF_WIDTH = 640, NETSURF_HEIGHT = 400 };
 static int gui_netsurf_active;
+static int gui_firefox_task_owner = -1;
+static int gui_firefox_pending;
 static int gui_netsurf_maximized;
 static int gui_netsurf_x, gui_netsurf_y;
-static uint32_t gui_netsurf_framebuffer[NETSURF_WIDTH * NETSURF_HEIGHT];
+static uint32_t gui_browser_frame_width = NETSURF_WIDTH;
+static uint32_t gui_browser_frame_height = NETSURF_HEIGHT;
+static uint32_t gui_netsurf_framebuffer[MAIOS_FIREFOX_WIDTH * MAIOS_FIREFOX_HEIGHT];
 struct gui_netsurf_mouse_event { uint32_t type, value, pressed; int32_t x, y; };
 enum { GUI_NETSURF_MOUSE_QUEUE_SIZE = 128 };
 static struct gui_netsurf_mouse_event gui_netsurf_mouse_events[GUI_NETSURF_MOUSE_QUEUE_SIZE];
@@ -1046,8 +1050,8 @@ static void gui_netsurf_view_size(int *width, int *height)
 {
     int available_height = (int)gui_height - 44;
     if (available_height < 1) available_height = 1;
-    *width = gui_netsurf_maximized ? (int)gui_width : NETSURF_WIDTH;
-    *height = gui_netsurf_maximized ? available_height : NETSURF_HEIGHT;
+    *width = gui_netsurf_maximized ? (int)gui_width : (int)gui_browser_frame_width;
+    *height = gui_netsurf_maximized ? available_height : (int)gui_browser_frame_height;
     if (*width > (int)gui_width) *width = gui_width;
     if (*height > available_height) *height = available_height;
 }
@@ -1057,10 +1061,10 @@ static void gui_netsurf_redraw_frame(void)
     int width, height;
     gui_netsurf_view_size(&width, &height);
     for (int y = 0; y < height; ++y) {
-        unsigned int source_y = (unsigned int)y * NETSURF_HEIGHT / (unsigned int)height;
+        unsigned int source_y = (unsigned int)y * gui_browser_frame_height / (unsigned int)height;
         for (int x = 0; x < width; ++x) {
-            unsigned int source_x = (unsigned int)x * NETSURF_WIDTH / (unsigned int)width;
-            gui_pixel(x, y, gui_netsurf_framebuffer[source_y * NETSURF_WIDTH + source_x]);
+            unsigned int source_x = (unsigned int)x * gui_browser_frame_width / (unsigned int)width;
+            gui_pixel(x, y, gui_netsurf_framebuffer[source_y * gui_browser_frame_width + source_x]);
         }
     }
 }
@@ -1121,17 +1125,21 @@ static int gui_mouse_poll(void){
     int view_width,view_height;
     gui_netsurf_view_size(&view_width,&view_height);
     int in_view=gui_mouse_x<view_width&&gui_mouse_y<view_height;
+    int on_close_button=gui_mouse_y>=(int)gui_height-44&&
+                         gui_mouse_x>=8&&gui_mouse_x<130;
     int on_max_button=gui_mouse_y>=(int)gui_height-44&&
                       gui_mouse_x>=(int)gui_width-230&&
                       gui_mouse_x<(int)gui_width-88;
-    int x=in_view?gui_mouse_x*NETSURF_WIDTH/view_width:-1;
-    int y=in_view?gui_mouse_y*NETSURF_HEIGHT/view_height:-1;
+    int x=in_view?gui_mouse_x*(int)gui_browser_frame_width/view_width:-1;
+    int y=in_view?gui_mouse_y*(int)gui_browser_frame_height/view_height:-1;
     if(in_view&&(x!=gui_netsurf_x||y!=gui_netsurf_y)){
      gui_netsurf_mouse_push(MAIOS_DISPLAY_POINTER,x,y,0,0);
      gui_netsurf_x=x;gui_netsurf_y=y;
     }
     uint8_t changed=(uint8_t)(old^gui_mouse_buttons);
-    if(on_max_button&&(changed&1u)&&(gui_mouse_buttons&1u)){
+    if(on_close_button&&(changed&1u)&&(gui_mouse_buttons&1u)){
+     gui_netsurf_mouse_push(MAIOS_DISPLAY_QUIT,x,y,0,0);
+    }else if(on_max_button&&(changed&1u)&&(gui_mouse_buttons&1u)){
      gui_netsurf_set_maximized(!gui_netsurf_maximized);
     }else if(in_view){
      for(int bit=0;bit<3;++bit)if(changed&(1u<<bit))
@@ -1157,7 +1165,8 @@ static void gui_netsurf_draw_bar(void)
     int bar_top = (int)gui_height - 44;
     gui_rect(0, bar_top, gui_width, 44, 0x00241c23);
     gui_rect(8, bar_top + 5, 122, 34, 0x00bd3b12);
-    gui_text(24, bar_top + 15, "INICIAR", 0x00ffffff, 2);
+    gui_text(24, bar_top + 15, gui_netsurf_active ? "FECHAR" : "INICIAR",
+             0x00ffffff, 2);
     int control_x = (int)gui_width - 230;
     if (control_x < 140) control_x = 140;
     gui_rect(control_x, bar_top + 5, 142, 34, 0x004b3945);
@@ -1171,24 +1180,27 @@ static void gui_netsurf_render_region(int x0, int y0, int x1, int y1)
 {
     int width, height;
     gui_netsurf_view_size(&width, &height);
-    int draw_x0 = x0 * width / NETSURF_WIDTH;
-    int draw_y0 = y0 * height / NETSURF_HEIGHT;
-    int draw_x1 = (x1 * width + NETSURF_WIDTH - 1) / NETSURF_WIDTH;
-    int draw_y1 = (y1 * height + NETSURF_HEIGHT - 1) / NETSURF_HEIGHT;
+    int draw_x0 = x0 * width / gui_browser_frame_width;
+    int draw_y0 = y0 * height / gui_browser_frame_height;
+    int draw_x1 = (x1 * width + gui_browser_frame_width - 1) / gui_browser_frame_width;
+    int draw_y1 = (y1 * height + gui_browser_frame_height - 1) / gui_browser_frame_height;
     if (draw_x1 > width) draw_x1 = width;
     if (draw_y1 > height) draw_y1 = height;
     for (int y = draw_y0; y < draw_y1; ++y) {
-        unsigned int source_y = (unsigned int)y * NETSURF_HEIGHT / (unsigned int)height;
+        unsigned int source_y = (unsigned int)y * gui_browser_frame_height / (unsigned int)height;
         for (int x = draw_x0; x < draw_x1; ++x) {
-            unsigned int source_x = (unsigned int)x * NETSURF_WIDTH / (unsigned int)width;
-            gui_pixel(x, y, gui_netsurf_framebuffer[source_y * NETSURF_WIDTH + source_x]);
+            unsigned int source_x = (unsigned int)x * gui_browser_frame_width / (unsigned int)width;
+            gui_pixel(x, y, gui_netsurf_framebuffer[source_y * gui_browser_frame_width + source_x]);
         }
     }
 }
 
 int64_t maios_display_syscall(uint64_t number, uint64_t argument, uint64_t timeout)
 {
-    if (!gui_netsurf_active || task_current_id() != 0) return -38;
+    unsigned int task_id = task_current_id();
+    if (!gui_netsurf_active ||
+        (task_id != 0 && task_id != (unsigned int)gui_firefox_task_owner &&
+         !task_is_linux_user())) return -38;
     if (number == MAIOS_SYS_RESOLVE_IPV4) {
         char host[254];
         if (!timeout || timeout >= sizeof(host) ||
@@ -1202,14 +1214,14 @@ int64_t maios_display_syscall(uint64_t number, uint64_t argument, uint64_t timeo
     if (number == MAIOS_SYS_DISPLAY_PRESENT) {
         struct maios_display_update update;
         if (!memory_copy_from_user(&update, argument, sizeof(update))) return -14;
-        if (update.x >= NETSURF_WIDTH || update.y >= NETSURF_HEIGHT ||
-            update.width > NETSURF_WIDTH - update.x ||
-            update.height > NETSURF_HEIGHT - update.y ||
-            update.stride != NETSURF_WIDTH * sizeof(uint32_t) ||
-            update.pixels >= MAIOS_USER_LIMIT - (uint64_t)update.stride * NETSURF_HEIGHT)
+        if (update.x >= gui_browser_frame_width || update.y >= gui_browser_frame_height ||
+            update.width > gui_browser_frame_width - update.x ||
+            update.height > gui_browser_frame_height - update.y ||
+            update.stride != gui_browser_frame_width * sizeof(uint32_t) ||
+            update.pixels >= MAIOS_USER_LIMIT - (uint64_t)update.stride * gui_browser_frame_height)
             return -22;
 
-        uint32_t line[NETSURF_WIDTH];
+        uint32_t line[MAIOS_FIREFOX_WIDTH];
         gui_cursor_restore();
         int result = 0;
         for (uint32_t row = update.y; row < update.y + update.height; ++row) {
@@ -1218,7 +1230,7 @@ int64_t maios_display_syscall(uint64_t number, uint64_t argument, uint64_t timeo
                 result = -14;
                 break;
             }
-            uint32_t *target = &gui_netsurf_framebuffer[row * NETSURF_WIDTH + update.x];
+            uint32_t *target = &gui_netsurf_framebuffer[row * gui_browser_frame_width + update.x];
             for (uint32_t col = 0; col < update.width; ++col)
                 target[col] = line[col];
         }
@@ -1508,13 +1520,15 @@ static void gui_netsurf_launch(void)
     char invocation[] = "/apps/netsurf/bin/nsfb -f maios -w 640 -h 400 file:///apps/netsurf/share/netsurf/google-search.html";
     gui_cursor_restore();
     gui_rect(0,0,gui_width,gui_height,0x00241c23);
+    gui_browser_frame_width = NETSURF_WIDTH;
+    gui_browser_frame_height = NETSURF_HEIGHT;
     gui_netsurf_maximized = 0;
     for (size_t i = 0; i < sizeof(gui_netsurf_framebuffer) / sizeof(gui_netsurf_framebuffer[0]); ++i)
         gui_netsurf_framebuffer[i] = 0;
+    gui_netsurf_active = 1;
     gui_netsurf_draw_bar();
     gui_netsurf_x = gui_netsurf_y = -1;
     gui_netsurf_mouse_head = gui_netsurf_mouse_count = 0;
-    gui_netsurf_active = 1;
     run_linux_file(invocation, "Executavel do NetSurf nao encontrado.\n");
     gui_netsurf_active = 0;
     gui_cursor_restore();
@@ -1526,18 +1540,37 @@ static void gui_firefox_launch(void)
         print("Use ssh-stop antes de abrir o Firefox.\n");
         return;
     }
-    char invocation[] = "/apps/firefox/bin/maios-wayland /apps/firefox/firefox-bin";
     gui_cursor_restore();
     gui_rect(0,0,gui_width,gui_height,0x00241c23);
+    gui_browser_frame_width = MAIOS_FIREFOX_WIDTH;
+    gui_browser_frame_height = MAIOS_FIREFOX_HEIGHT;
     gui_netsurf_maximized = 0;
     for (size_t i = 0; i < sizeof(gui_netsurf_framebuffer) / sizeof(gui_netsurf_framebuffer[0]); ++i)
         gui_netsurf_framebuffer[i] = 0;
+    gui_netsurf_active = 1;
+    gui_firefox_pending = 1;
     gui_netsurf_draw_bar();
     gui_netsurf_x = gui_netsurf_y = -1;
     gui_netsurf_mouse_head = gui_netsurf_mouse_count = 0;
-    gui_netsurf_active = 1;
+    extern void gui_firefox_worker(void *argument);
+    if (task_create(gui_firefox_worker, 0) < 0) {
+        gui_firefox_pending = 0;
+        gui_netsurf_active = 0;
+        print("Nao foi possivel criar a tarefa do Firefox.\n");
+        gui_cursor_restore();
+    }
+}
+
+void gui_firefox_worker(void *argument)
+{
+    (void)argument;
+    gui_firefox_task_owner = (int)task_current_id();
+    char invocation[] = "/apps/firefox/bin/maios-wayland /apps/firefox/firefox-bin";
     run_linux_file(invocation, "Compositor Wayland ou Firefox nao instalado.\n");
+    gui_firefox_task_owner = -1;
+    gui_firefox_pending = 0;
     gui_netsurf_active = 0;
+    gui_netsurf_draw_bar();
     gui_cursor_restore();
 }
 
@@ -1609,6 +1642,9 @@ static void win_desktop(void){
  char command[INPUT_SIZE];size_t command_length=0;int old_x=gui_mouse_x,old_y=gui_mouse_y;
  while(local_session_active){
   int click=gui_mouse_poll();
+  /* Once Firefox or NetSurf owns the display, the desktop must not repaint
+   * over its framebuffer or consume clicks intended for the Wayland client. */
+  if(gui_netsurf_active){__asm__ volatile("hlt");continue;}
   if(gui_dragging_window&&!(gui_mouse_buttons&1))gui_dragging_window=0;
   if(gui_dragging_window&&(gui_mouse_buttons&1)){
    int dx=gui_mouse_x-gui_drag_last_x,dy=gui_mouse_y-gui_drag_last_y;
@@ -1665,7 +1701,7 @@ static void win_desktop(void){
   }
   if(old_x!=gui_mouse_x||old_y!=gui_mouse_y){gui_cursor_restore();old_x=gui_mouse_x;old_y=gui_mouse_y;gui_cursor_draw();}
   if ((scheduler_ticks() % 100) == 0) { gui_cursor_restore(); gui_clock_draw(); gui_cursor_draw(); }
-  if((inb(0x64)&1)&&!(inb(0x64)&0x20)){
+  if(!gui_netsurf_active&&(inb(0x64)&1)&&!(inb(0x64)&0x20)){
    char key=read_key();
    if(!key)continue;
    if((uint8_t)key==0x8b && window==4){gui_editor_maximized=!gui_editor_maximized;gui_cursor_restore();gui_draw(menu,window);}
@@ -1749,7 +1785,7 @@ static void win_desktop(void){
    }else if(key=='\n'&&!menu){
     menu=1;gui_menu_open();
    }
-   if(!gui_terminal_active){gui_cursor_restore();gui_draw(menu,window);}
+   if(!gui_terminal_active&&!gui_netsurf_active){gui_cursor_restore();gui_draw(menu,window);}
   }
   if(serial_console_ready&&(inb(0x3FD)&1)){if(inb(0x3F8)==27)break;}
   __asm__ volatile("hlt");
@@ -2207,6 +2243,10 @@ static void run_linux_file(char *command_arguments, const char *missing_message)
 {
     if (background_ssh_running) {
         print("Use ssh-stop antes de iniciar outro executavel Linux.\n");
+        return;
+    }
+    if (gui_firefox_pending && task_current_id() == 0) {
+        print("Feche o Firefox antes de iniciar outro executavel Linux.\n");
         return;
     }
     enum { MAX_ELF_SIZE = 8u * 1024u * 1024u };

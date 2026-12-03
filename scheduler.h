@@ -3,6 +3,8 @@
 
 #include <stdint.h>
 
+#define MAIOS_TASK_LIMIT 128u
+
 typedef void (*task_entry_t)(void *argument);
 
 /* Cria uma tarefa de kernel. Retorna seu identificador ou -1 se a tabela lotou. */
@@ -13,6 +15,10 @@ int task_create_linux_user(const uint64_t registers[15], uint64_t rip,
                            uint64_t kernel_gs_base, uint64_t kernel_stack_top,
                            uint64_t address_space);
 unsigned int task_current_id(void);
+unsigned int task_linux_files_group(unsigned int task);
+void task_linux_files_clone(unsigned int parent, unsigned int child, int share);
+int task_linux_files_exit(unsigned int task, unsigned int *group);
+void task_linux_files_reset(void);
 void task_set_current_kernel_stack(uint64_t top);
 void task_set_current_address_space(uint64_t address_space);
 void task_set_current_cpu_context(uint64_t fs_base, uint64_t gs_base,
@@ -22,6 +28,8 @@ int task_is_linux_user(void);
 void task_block_on(uint64_t key);
 int task_block_on_if_unchanged(uint64_t key, volatile uint64_t *generation,
                                uint64_t observed_generation);
+int task_block_on_if_u32_unchanged(uint64_t key, volatile uint32_t *value,
+                                   uint32_t expected_value, uint64_t deadline);
 unsigned int task_wake_key(uint64_t key, unsigned int maximum);
 void task_exit_current(void);
 void task_exit_current_waitable(void);

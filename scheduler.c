@@ -4,7 +4,6 @@
 #include "memory.h"
 
 
-#define MAX_TASKS 64
 #define STACK_SIZE 1048576
 #define TASK_UNUSED 0
 #define TASK_READY 1
@@ -20,11 +19,14 @@ typedef struct {
     uint8_t state;
     uint8_t linux_user;
     uint64_t wait_key, fs_base, gs_base, kernel_gs_base, kernel_stack_top, address_space;
+    uint64_t wait_deadline;
     uint8_t fpu_state[512] __attribute__((aligned(16)));
     uint64_t storage[STACK_SIZE / sizeof(uint64_t)];
 } task_t;
 
-static task_t tasks[MAX_TASKS];
+static task_t tasks[MAIOS_TASK_LIMIT];
+static uint8_t linux_file_groups[MAIOS_TASK_LIMIT];
+static uint8_t linux_file_group_refs[MAIOS_TASK_LIMIT];
 static unsigned int current_task;
 static unsigned int next_id = 1;
 static volatile unsigned int critical_depth;
@@ -96,13 +98,14 @@ static void task_bootstrap(void)
 
 void scheduler_init(void)
 {
+    task_linux_files_reset();
     idt_set_gate(0x20, irq0_stub, 0x8E);
     idt_set_gate(0x30, yield_stub, 0x8E);
     for (unsigned int vector = 0; vector < 32; ++vector)
         idt_set_gate(vector, (void (*)(void))linux_exception_stub_table[vector], 0x8E);
     linux_compat_init();
     __asm__ volatile("fninit; fxsave %0" : "=m"(initial_fpu_state));
-    for (unsigned int i = 0; i < MAX_TASKS; ++i)
+    for (unsigned int i = 0; i < MAIOS_TASK_LIMIT; ++i)
         for (unsigned int j = 0; j < sizeof(initial_fpu_state); ++j)
             tasks[i].fpu_state[j] = initial_fpu_state[j];
     idt_pointer_t pointer = { sizeof(idt) - 1, (uint64_t)(uintptr_t)idt };
@@ -134,7 +137,7 @@ int task_create(task_entry_t entry, void *argument)
     uint64_t flags;
     __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
     int id = -1;
-    for (unsigned int i = 1; i < MAX_TASKS; ++i) {
+    for (unsigned int i = 1; i < MAIOS_TASK_LIMIT; ++i) {
         if (tasks[i].state == TASK_UNUSED) {
             task_t *task = &tasks[i];
             uint64_t *sp = task->storage + STACK_SIZE / sizeof(uint64_t) - 1;
@@ -150,6 +153,7 @@ int task_create(task_entry_t entry, void *argument)
             task->argument = argument;
             task->linux_user = 0;
             task->wait_key = 0;
+            task->wait_deadline = 0;
             task->fs_base = task->gs_base = task->kernel_gs_base = 0;
             task->kernel_stack_top = (uint64_t)(uintptr_t)kernel_stack_top;
             task->address_space = memory_kernel_address_space();
@@ -174,8 +178,12 @@ int task_create_linux_user(const uint64_t registers[15], uint64_t rip,
     uint64_t flags;
     __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
     int id = -1;
-    for (unsigned int i = 1; i < MAX_TASKS; ++i) {
+    for (unsigned int i = 1; i < MAIOS_TASK_LIMIT; ++i) {
         if (tasks[i].state != TASK_UNUSED) continue;
+        unsigned int group;
+        for (group = 0; group < MAIOS_TASK_LIMIT; ++group)
+            if (!linux_file_group_refs[group]) break;
+        if (group == MAIOS_TASK_LIMIT) break;
         task_t *task = &tasks[i];
         uint64_t *sp = task->storage + STACK_SIZE / sizeof(uint64_t);
         *--sp = 0x2b; *--sp = rsp; *--sp = rflags | 0x200;
@@ -184,11 +192,14 @@ int task_create_linux_user(const uint64_t registers[15], uint64_t rip,
         task->stack = sp;
         task->linux_user = 1;
         task->wait_key = 0;
+        task->wait_deadline = 0;
         task->fs_base = fs_base;
         task->gs_base = gs_base;
         task->kernel_gs_base = kernel_gs_base;
         task->kernel_stack_top = linux_kernel_stack;
         task->address_space = address_space;
+        linux_file_groups[i] = (uint8_t)group;
+        linux_file_group_refs[group] = 1;
         __asm__ volatile("fxsave %0" : "=m"(tasks[current_task].fpu_state));
         for (unsigned int n = 0; n < sizeof(initial_fpu_state); ++n)
             task->fpu_state[n] = tasks[current_task].fpu_state[n];
@@ -201,6 +212,48 @@ int task_create_linux_user(const uint64_t registers[15], uint64_t rip,
 }
 
 unsigned int task_current_id(void) { return current_task; }
+unsigned int task_linux_files_group(unsigned int task)
+{
+    if (task >= MAIOS_TASK_LIMIT) return MAIOS_TASK_LIMIT;
+    unsigned int group = linux_file_groups[task];
+    if (group >= MAIOS_TASK_LIMIT || !linux_file_group_refs[group]) return MAIOS_TASK_LIMIT;
+    return group;
+}
+void task_linux_files_clone(unsigned int parent, unsigned int child, int share)
+{
+    if (parent >= MAIOS_TASK_LIMIT || child >= MAIOS_TASK_LIMIT) return;
+    unsigned int parent_group = task_linux_files_group(parent);
+    unsigned int child_group = task_linux_files_group(child);
+    if (parent_group >= MAIOS_TASK_LIMIT || child_group >= MAIOS_TASK_LIMIT) return;
+    if (!share) return;
+    if (linux_file_group_refs[child_group]) --linux_file_group_refs[child_group];
+    linux_file_groups[child] = (uint8_t)parent_group;
+    if (linux_file_group_refs[parent_group] != UINT8_MAX)
+        ++linux_file_group_refs[parent_group];
+}
+int task_linux_files_exit(unsigned int task, unsigned int *group)
+{
+    if (task >= MAIOS_TASK_LIMIT) return 1;
+    unsigned int id = task_linux_files_group(task);
+    if (id >= MAIOS_TASK_LIMIT) return 1;
+    if (group) *group = id;
+    linux_file_groups[task] = 0xffu;
+    if (linux_file_group_refs[id]) --linux_file_group_refs[id];
+    return linux_file_group_refs[id] == 0;
+}
+void task_linux_files_reset(void)
+{
+    for (unsigned int i = 0; i < MAIOS_TASK_LIMIT; ++i) {
+        linux_file_groups[i] = 0xffu;
+        linux_file_group_refs[i] = 0;
+    }
+    /* Linux ELF applications may run on a dedicated kernel task while the
+     * desktop remains on task 0. Give the invoking task its own fd group. */
+    if (current_task < MAIOS_TASK_LIMIT) {
+        linux_file_groups[current_task] = 0;
+        linux_file_group_refs[0] = 1;
+    }
+}
 void task_set_current_kernel_stack(uint64_t top)
 {
     if (top) tasks[current_task].kernel_stack_top = top;
@@ -218,7 +271,7 @@ void task_set_current_cpu_context(uint64_t fs_base, uint64_t gs_base,
 }
 int task_slot_available(unsigned int id)
 {
-    return id > 0 && id < MAX_TASKS && tasks[id].state == TASK_UNUSED;
+    return id > 0 && id < MAIOS_TASK_LIMIT && tasks[id].state == TASK_UNUSED;
 }
 int task_is_linux_user(void) { return tasks[current_task].linux_user != 0; }
 
@@ -247,13 +300,39 @@ int task_block_on_if_unchanged(uint64_t key, volatile uint64_t *generation,
     return 1;
 }
 
+int task_block_on_if_u32_unchanged(uint64_t key, volatile uint32_t *value,
+                                   uint32_t expected_value, uint64_t deadline)
+{
+    if (!key || !value) return 0;
+    uint64_t flags;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
+    if (*value != expected_value) {
+        if (flags & 0x200) __asm__ volatile("sti" : : : "memory");
+        return 0;
+    }
+    if (deadline <= pit_ticks) {
+        if (flags & 0x200) __asm__ volatile("sti" : : : "memory");
+        return -1;
+    }
+    task_t *task = &tasks[current_task];
+    task->wait_key = key;
+    task->wait_deadline = deadline;
+    task->state = TASK_BLOCKED;
+    if (flags & 0x200) __asm__ volatile("sti" : : : "memory");
+    task_yield();
+    int result = task->wait_deadline ? -1 : 1;
+    task->wait_deadline = 0;
+    return result;
+}
+
 unsigned int task_wake_key(uint64_t key, unsigned int maximum)
 {
     unsigned int woke = 0;
     if (!key || !maximum) return 0;
-    for (unsigned int i = 0; i < MAX_TASKS && woke < maximum; ++i) {
+    for (unsigned int i = 0; i < MAIOS_TASK_LIMIT && woke < maximum; ++i) {
         if (tasks[i].state == TASK_BLOCKED && tasks[i].wait_key == key) {
             tasks[i].wait_key = 0;
+            tasks[i].wait_deadline = 0;
             tasks[i].state = TASK_READY;
             ++woke;
         }
@@ -279,7 +358,7 @@ void task_exit_current_waitable(void)
 
 void task_reap(unsigned int id)
 {
-    if (id == TASK_MAIN || id >= MAX_TASKS || tasks[id].state != TASK_EXITED) return;
+    if (id == TASK_MAIN || id >= MAIOS_TASK_LIMIT || tasks[id].state != TASK_EXITED) return;
     tasks[id].state = TASK_UNUSED;
     tasks[id].linux_user = 0;
     tasks[id].wait_key = 0;
@@ -288,7 +367,7 @@ void task_reap(unsigned int id)
 
 void task_kill_linux_threads(void)
 {
-    for (unsigned int i = 1; i < MAX_TASKS; ++i) {
+    for (unsigned int i = 1; i < MAIOS_TASK_LIMIT; ++i) {
         if (!tasks[i].linux_user) continue;
         tasks[i].state = TASK_UNUSED;
         tasks[i].linux_user = 0;
@@ -323,7 +402,7 @@ void scheduler_critical_leave(void)
 unsigned int task_count(void)
 {
     unsigned int count = 0;
-    for (unsigned int i = 1; i < MAX_TASKS; ++i)
+    for (unsigned int i = 1; i < MAIOS_TASK_LIMIT; ++i)
         if (tasks[i].state != TASK_UNUSED) ++count;
     return count;
 }
@@ -338,6 +417,14 @@ uint64_t *scheduler_tick(uint64_t *saved_stack, uint64_t hardware_irq)
     if (hardware_irq) {
         ++pit_ticks;
         linux_timer_tick(pit_ticks);
+        for (unsigned int i = 0; i < MAIOS_TASK_LIMIT; ++i) {
+            task_t *task = &tasks[i];
+            if (task->state == TASK_BLOCKED && task->wait_deadline &&
+                task->wait_deadline <= pit_ticks) {
+                task->wait_key = 0;
+                task->state = TASK_READY;
+            }
+        }
     }
     if (hardware_irq) outb(0x20, 0x20);
     if (critical_depth) return saved_stack;
@@ -349,8 +436,8 @@ uint64_t *scheduler_tick(uint64_t *saved_stack, uint64_t hardware_irq)
     tasks[current_task].gs_base = read_msr(MSR_GS_BASE);
     tasks[current_task].kernel_gs_base = read_msr(MSR_KERNEL_GS_BASE);
 
-    for (unsigned int step = 1; step <= MAX_TASKS; ++step) {
-        unsigned int candidate = (current_task + step) % MAX_TASKS;
+    for (unsigned int step = 1; step <= MAIOS_TASK_LIMIT; ++step) {
+        unsigned int candidate = (current_task + step) % MAIOS_TASK_LIMIT;
         if (tasks[candidate].state == TASK_READY) {
             current_task = candidate;
             tasks[candidate].state = TASK_RUNNING;

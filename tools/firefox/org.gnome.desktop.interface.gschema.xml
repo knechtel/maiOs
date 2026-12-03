@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.desktop.interface" path="/org/gnome/desktop/interface/">
+    <key name="gtk-theme" type="s"><default>'Adwaita'</default></key>
+    <key name="icon-theme" type="s"><default>'Adwaita'</default></key>
+    <key name="cursor-theme" type="s"><default>'Adwaita'</default></key>
+    <key name="cursor-size" type="i"><default>24</default></key>
+    <key name="font-name" type="s"><default>'Sans 10'</default></key>
+    <key name="cursor-blink" type="b"><default>true</default></key>
+    <key name="cursor-blink-time" type="i"><default>1200</default></key>
+    <key name="cursor-blink-timeout" type="i"><default>3600</default></key>
+    <key name="gtk-im-module" type="s"><default>'simple'</default></key>
+    <key name="enable-animations" type="b"><default>true</default></key>
+    <key name="text-scaling-factor" type="d"><default>1.0</default></key>
+  </schema>
+</schemalist>

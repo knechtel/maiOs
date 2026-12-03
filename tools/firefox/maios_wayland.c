@@ -1,44 +1,117 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
-#include <xkbcommon/xkbcommon.h>
 
 #include <wayland-server-core.h>
 #include <wayland-server-protocol.h>
+#include <xkbcommon/xkbcommon.h>
 #include "xdg-shell-server-protocol.h"
 #include "../../src/linux/maios_display.h"
 
-enum { SURFACE_WIDTH = 640, SURFACE_HEIGHT = 400, MAX_SURFACES = 8, MAX_FRAMES = 16 };
+enum { SURFACE_WIDTH = MAIOS_FIREFOX_WIDTH, SURFACE_HEIGHT = MAIOS_FIREFOX_HEIGHT, MAX_SURFACES = 16, MAX_FRAMES = 16 };
 typedef struct { uint32_t events; uint64_t data; } __attribute__((packed)) epoll_abi_event_t;
 typedef struct { uint64_t pixels; uint32_t stride, x, y, width, height; } display_update_t;
 
-typedef struct {
-    struct wl_resource *resource, *pending_buffer, *buffer;
+typedef struct surface {
+    struct wl_resource *resource, *pending_buffer, *subsurface;
     struct wl_resource *xdg_surface, *toplevel;
+    struct wl_listener buffer_destroy;
+    struct wl_list children, sibling;
+    struct surface *parent;
     struct wl_resource *frames[MAX_FRAMES];
     unsigned int frame_count;
-    int configured, mapped;
+    uint64_t map_order;
+    int configured, mapped, attached, synchronized, above_parent;
+    int width, height;
+    int32_t x, y, pending_x, pending_y;
 } surface_t;
 
 static struct wl_display *display;
 static surface_t surfaces[MAX_SURFACES];
 static uint32_t frame[SURFACE_WIDTH * SURFACE_HEIGHT];
+static uint32_t surface_pixels[MAX_SURFACES][SURFACE_WIDTH * SURFACE_HEIGHT];
 static uint32_t serial_number = 1;
 static int browser_status;
 static pid_t browser_pid = -1;
+static unsigned int startup_surface_count, startup_commit_count;
+static int first_frame_presented;
 static struct wl_resource *keyboard_resource, *pointer_resource, *seat_resource;
 static struct wl_resource *pointer_focus;
-static int pointer_entered;
+static struct wl_resource *keyboard_focus;
+static uint64_t next_map_order;
 static uint32_t input_time;
 static int quit_requested;
+static unsigned int protocol_trace_count;
+static unsigned int dispatch_trace_count;
+static unsigned int client_trace_count;
+static int wayland_client_seen;
+static struct wl_listener client_created_listener;
+
+static void trace_client_created(struct wl_listener *listener, void *data)
+{
+    (void)listener;
+    (void)data;
+    wayland_client_seen = 1;
+    if (client_trace_count++ < 8)
+        fprintf(stderr, "maiOS Wayland: cliente Wayland registrado\n");
+}
+
+static void trace_wayland_protocol(void *data, enum wl_protocol_logger_type direction,
+                                   const struct wl_protocol_logger_message *message)
+{
+    (void)data;
+    if (protocol_trace_count >= 512) return;
+    const char *resource = message->resource ? wl_resource_get_class(message->resource) : "display";
+    fprintf(stderr, "maiOS Wayland trace: %s %s.%s\n",
+            direction == WL_PROTOCOL_LOGGER_REQUEST ? "pedido" : "evento",
+            resource, message->message->name);
+    if (!strcmp(resource, "wl_registry") &&
+        !strcmp(message->message->name, "global") &&
+        direction == WL_PROTOCOL_LOGGER_EVENT && message->arguments_count >= 3)
+        fprintf(stderr, "maiOS Wayland trace: global anunciado '%s' versao %u\n",
+                message->arguments[1].s, message->arguments[2].u);
+    if (!strcmp(resource, "wl_registry") &&
+        !strcmp(message->message->name, "bind") &&
+        direction == WL_PROTOCOL_LOGGER_REQUEST && message->arguments_count >= 2)
+        fprintf(stderr, "maiOS Wayland trace: global solicitado '%s'\n",
+                message->arguments[1].s);
+    ++protocol_trace_count;
+}
 
 static void keyboard_enter(struct wl_resource *resource, struct wl_resource *surface);
+static void render_surface(surface_t *surface);
+
+static surface_t *visible_toplevel(void)
+{
+    surface_t *visible = NULL;
+    for (unsigned int i = 0; i < MAX_SURFACES; ++i) {
+        surface_t *surface = &surfaces[i];
+        if (surface->toplevel && surface->mapped &&
+            (!visible || surface->map_order > visible->map_order))
+            visible = surface;
+    }
+    return visible;
+}
+
+static void update_keyboard_focus(void)
+{
+    surface_t *visible = visible_toplevel();
+    struct wl_resource *focus = visible ? visible->resource : NULL;
+    if (!keyboard_resource || focus == keyboard_focus) return;
+    if (keyboard_focus)
+        wl_keyboard_send_leave(keyboard_resource, ++serial_number, keyboard_focus);
+    keyboard_focus = focus;
+    keyboard_enter(keyboard_resource, focus);
+}
+
 
 static long maios_call(long number, uintptr_t a1, uintptr_t a2)
 {
@@ -48,13 +121,33 @@ static long maios_call(long number, uintptr_t a1, uintptr_t a2)
     return result;
 }
 
-static void present_frame(void)
+static void prepare_gtk_cursor_settings(void)
+{
+    static const char path[] = "/tmp/.config/gtk-3.0/settings.ini";
+    static const char settings[] =
+        "[Settings]\n"
+        "gtk-cursor-theme-name=Adwaita\n"
+        "gtk-cursor-theme-size=24\n";
+    (void)maios_call(83, (uintptr_t)"/tmp/.config", 0755);
+    (void)maios_call(83, (uintptr_t)"/tmp/.config/gtk-3.0", 0755);
+    setenv("XDG_CONFIG_HOME", "/tmp/.config", 1);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        fprintf(stderr, "maiOS Firefox: nao foi possivel gravar settings.ini do GTK\n");
+        return;
+    }
+    if (write(fd, settings, sizeof(settings) - 1) != (ssize_t)(sizeof(settings) - 1))
+        fprintf(stderr, "maiOS Firefox: falha ao gravar tema do cursor no GTK\n");
+    close(fd);
+}
+
+static int present_frame(void)
 {
     display_update_t update = {
         .pixels = (uintptr_t)frame, .stride = SURFACE_WIDTH * sizeof(uint32_t),
         .width = SURFACE_WIDTH, .height = SURFACE_HEIGHT
     };
-    (void)maios_call(MAIOS_SYS_DISPLAY_PRESENT, (uintptr_t)&update, 0);
+    return maios_call(MAIOS_SYS_DISPLAY_PRESENT, (uintptr_t)&update, 0) == 0;
 }
 
 static surface_t *surface_from_resource(struct wl_resource *resource)
@@ -62,16 +155,47 @@ static surface_t *surface_from_resource(struct wl_resource *resource)
     return wl_resource_get_user_data(resource);
 }
 
+static void clear_pending_buffer(surface_t *surface)
+{
+    if (surface->pending_buffer) wl_list_remove(&surface->buffer_destroy.link);
+    surface->pending_buffer = NULL;
+}
+
+static void pending_buffer_destroyed(struct wl_listener *listener, void *data)
+{
+    (void)data;
+    surface_t *surface = wl_container_of(listener, surface, buffer_destroy);
+    clear_pending_buffer(surface);
+}
+
+static void surface_resource_destroy(struct wl_resource *resource)
+{
+    surface_t *surface = surface_from_resource(resource);
+    if (surface->pending_buffer) wl_buffer_send_release(surface->pending_buffer);
+    clear_pending_buffer(surface);
+    if (surface->subsurface) wl_resource_set_user_data(surface->subsurface, NULL);
+    if (surface->xdg_surface) wl_resource_set_user_data(surface->xdg_surface, NULL);
+    if (surface->toplevel) wl_resource_set_user_data(surface->toplevel, NULL);
+    if (pointer_focus == resource) pointer_focus = NULL;
+    if (keyboard_focus == resource) keyboard_focus = NULL;
+    wl_list_remove(&surface->sibling);
+    surface_t *child, *next;
+    wl_list_for_each_safe(child, next, &surface->children, sibling) {
+        wl_list_remove(&child->sibling);
+        wl_list_init(&child->sibling);
+        child->parent = NULL;
+    }
+    int was_visible = visible_toplevel() == surface;
+    *surface = (surface_t){0};
+    if (was_visible) {
+        update_keyboard_focus();
+        render_surface(visible_toplevel());
+    }
+}
+
 static void surface_destroy(struct wl_client *client, struct wl_resource *resource)
 {
     (void)client;
-    surface_t *surface = surface_from_resource(resource);
-    if (surface) {
-        if (surface->buffer) wl_buffer_send_release(surface->buffer);
-        if (surface->pending_buffer && surface->pending_buffer != surface->buffer)
-            wl_buffer_send_release(surface->pending_buffer);
-        *surface = (surface_t){0};
-    }
     wl_resource_destroy(resource);
 }
 
@@ -79,7 +203,11 @@ static void surface_attach(struct wl_client *client, struct wl_resource *resourc
                            struct wl_resource *buffer, int32_t x, int32_t y)
 {
     (void)client; (void)x; (void)y;
-    surface_from_resource(resource)->pending_buffer = buffer;
+    surface_t *surface = surface_from_resource(resource);
+    clear_pending_buffer(surface);
+    surface->attached = 1;
+    surface->pending_buffer = buffer;
+    if (buffer) wl_resource_add_destroy_listener(buffer, &surface->buffer_destroy);
 }
 
 static void surface_damage(struct wl_client *client, struct wl_resource *resource,
@@ -136,65 +264,125 @@ static const struct wl_surface_interface surface_impl = {
     .get_release = surface_release_callback
 };
 
-static void render_surface(surface_t *surface)
+static void apply_buffer(surface_t *surface)
 {
-    if (!surface->buffer) return;
-    struct wl_shm_buffer *shm = wl_shm_buffer_get(surface->buffer);
-    if (!shm) return;
-    int width = wl_shm_buffer_get_width(shm);
-    int height = wl_shm_buffer_get_height(shm);
-    int stride = wl_shm_buffer_get_stride(shm);
-    uint32_t format = wl_shm_buffer_get_format(shm);
-    if (width < 1 || height < 1 || width > 2048 || height > 2048 ||
-        stride < width * 4 ||
-        (format != WL_SHM_FORMAT_ARGB8888 && format != WL_SHM_FORMAT_XRGB8888)) return;
-    uint8_t *pixels = wl_shm_buffer_get_data(shm);
-    wl_shm_buffer_begin_access(shm);
-    for (int y = 0; y < SURFACE_HEIGHT; ++y) {
-        for (int x = 0; x < SURFACE_WIDTH; ++x) {
-            uint32_t color = 0x00241c23u;
-            if (x < width && y < height) {
-                const uint8_t *src = pixels + (size_t)y * (size_t)stride + (size_t)x * 4u;
-                uint32_t value = (uint32_t)src[0] | ((uint32_t)src[1] << 8) |
-                                 ((uint32_t)src[2] << 16) | ((uint32_t)src[3] << 24);
-                color = format == WL_SHM_FORMAT_XRGB8888 ? value & 0x00ffffffu : value;
+    if (!surface->attached) return;
+    surface->attached = 0;
+    struct wl_resource *buffer = surface->pending_buffer;
+    clear_pending_buffer(surface);
+    surface->mapped = 0;
+    if (!buffer) return;
+    struct wl_shm_buffer *shm = wl_shm_buffer_get(buffer);
+    if (shm) {
+        int width = wl_shm_buffer_get_width(shm);
+        int height = wl_shm_buffer_get_height(shm);
+        int stride = wl_shm_buffer_get_stride(shm);
+        uint32_t format = wl_shm_buffer_get_format(shm);
+        if (width > 0 && width <= 2048 && height > 0 && height <= 2048 &&
+            stride >= width * 4 &&
+            (format == WL_SHM_FORMAT_ARGB8888 || format == WL_SHM_FORMAT_XRGB8888)) {
+            surface->width = width < SURFACE_WIDTH ? width : SURFACE_WIDTH;
+            surface->height = height < SURFACE_HEIGHT ? height : SURFACE_HEIGHT;
+            wl_shm_buffer_begin_access(shm);
+            const uint8_t *pixels = wl_shm_buffer_get_data(shm);
+            uint32_t *copy = surface_pixels[surface - surfaces];
+            for (int y = 0; y < surface->height; ++y) {
+                memcpy(copy + y * SURFACE_WIDTH, pixels + (size_t)y * stride,
+                       (size_t)surface->width * sizeof(*copy));
+                if (format == WL_SHM_FORMAT_XRGB8888)
+                    for (int x = 0; x < surface->width; ++x)
+                        copy[y * SURFACE_WIDTH + x] |= 0xff000000u;
             }
-            frame[y * SURFACE_WIDTH + x] = color;
+            wl_shm_buffer_end_access(shm);
+            surface->mapped = 1;
         }
     }
-    wl_shm_buffer_end_access(shm);
-    present_frame();
-    surface->mapped = 1;
-    wl_buffer_send_release(surface->buffer);
+    wl_buffer_send_release(buffer);
+}
+
+static void draw_surface_tree(surface_t *surface, int64_t x, int64_t y, uint32_t timestamp)
+{
+    if (!surface->mapped) return;
+    surface_t *child;
+    wl_list_for_each(child, &surface->children, sibling)
+        if (!child->above_parent) draw_surface_tree(child, x + child->x, y + child->y, timestamp);
+
+    const uint32_t *pixels = surface_pixels[surface - surfaces];
+    for (int row = 0; row < surface->height; ++row) {
+        if (y + row < 0 || y + row >= SURFACE_HEIGHT) continue;
+        for (int col = 0; col < surface->width; ++col) {
+            if (x + col < 0 || x + col >= SURFACE_WIDTH) continue;
+            uint32_t source = pixels[row * SURFACE_WIDTH + col];
+            uint32_t *target = &frame[(y + row) * SURFACE_WIDTH + x + col];
+            unsigned int inverse_alpha = 255u - (source >> 24);
+            uint32_t rb = ((*target & 0x00ff00ffu) * inverse_alpha >> 8) & 0x00ff00ffu;
+            uint32_t g = ((*target & 0x0000ff00u) * inverse_alpha >> 8) & 0x0000ff00u;
+            if (inverse_alpha != 255u)
+                *target = (source & 0x00ffffffu) + rb + g;
+        }
+    }
+
+    wl_list_for_each(child, &surface->children, sibling)
+        if (child->above_parent) draw_surface_tree(child, x + child->x, y + child->y, timestamp);
     for (unsigned int i = 0; i < surface->frame_count; ++i) {
-        wl_callback_send_done(surface->frames[i], serial_number);
+        wl_callback_send_done(surface->frames[i], timestamp);
         wl_resource_destroy(surface->frames[i]);
     }
     surface->frame_count = 0;
+}
+
+static void render_surface(surface_t *surface)
+{
+    if (!surface) return;
+    while (surface->parent) surface = surface->parent;
+    if (!surface->toplevel || !surface->mapped) return;
+    for (size_t i = 0; i < sizeof(frame) / sizeof(frame[0]); ++i)
+        frame[i] = 0x00241c23u;
+    struct timespec now = {0};
+    (void)clock_gettime(CLOCK_MONOTONIC, &now);
+    uint32_t timestamp = (uint32_t)((uint64_t)now.tv_sec * 1000u + now.tv_nsec / 1000000u);
+    draw_surface_tree(surface, 0, 0, timestamp);
+    if (surface == visible_toplevel() && present_frame() && !first_frame_presented) {
+        first_frame_presented = 1;
+        fprintf(stderr, "maiOS Wayland: primeiro buffer exibido (%dx%d)\n",
+                surface->width, surface->height);
+    }
 }
 
 static void surface_commit(struct wl_client *client, struct wl_resource *resource)
 {
     (void)client;
     surface_t *surface = surface_from_resource(resource);
-    int was_mapped = surface->mapped;
-    if (surface->pending_buffer != surface->buffer) {
-        if (surface->buffer) wl_buffer_send_release(surface->buffer);
-        surface->buffer = surface->pending_buffer;
-        surface->pending_buffer = NULL;
+    if (startup_commit_count < 12) {
+        fprintf(stderr, "maiOS Wayland: commit #%u buffer=%s configurada=%d\n",
+                startup_commit_count + 1, surface->pending_buffer ? "sim" : "nao",
+                surface->configured);
+        ++startup_commit_count;
     }
-    if (surface->xdg_surface && !surface->configured) {
+    int was_mapped = surface->mapped;
+    int was_visible = visible_toplevel() == surface;
+    apply_buffer(surface);
+    if (surface->toplevel && !was_mapped && surface->mapped)
+        surface->map_order = ++next_map_order;
+    surface_t *child;
+    wl_list_for_each(child, &surface->children, sibling) {
+        child->x = child->pending_x;
+        child->y = child->pending_y;
+    }
+    if (surface->toplevel && !surface->configured) {
         surface->configured = 1;
         uint32_t serial = ++serial_number;
         struct wl_array states;
         wl_array_init(&states);
-        xdg_toplevel_send_configure(surface->toplevel, SURFACE_WIDTH, SURFACE_HEIGHT, &states);
+        /* Leave room for GTK client-side decorations outside the window geometry. */
+        xdg_toplevel_send_configure(surface->toplevel, SURFACE_WIDTH - 48,
+                                    SURFACE_HEIGHT - 48, &states);
         xdg_surface_send_configure(surface->xdg_surface, serial);
         wl_array_release(&states);
     }
-    render_surface(surface);
-    if (!was_mapped && surface->mapped)
-        keyboard_enter(keyboard_resource, surface->resource);
+    if (!surface->parent || !surface->synchronized) render_surface(surface);
+    update_keyboard_focus();
+    if (was_visible && !surface->mapped) render_surface(visible_toplevel());
 }
 
 static void compositor_create_surface(struct wl_client *client,
@@ -208,12 +396,139 @@ static void compositor_create_surface(struct wl_client *client,
     struct wl_resource *created = wl_resource_create(client, &wl_surface_interface, 4, id);
     if (!created) { wl_client_post_no_memory(client); return; }
     *surface = (surface_t){ .resource = created };
-    wl_resource_set_implementation(created, &surface_impl, surface, NULL);
+    wl_list_init(&surface->children);
+    wl_list_init(&surface->sibling);
+    surface->buffer_destroy.notify = pending_buffer_destroyed;
+    wl_resource_set_implementation(created, &surface_impl, surface, surface_resource_destroy);
+    if (startup_surface_count < 8) {
+        fprintf(stderr, "maiOS Wayland: superficie #%u criada\n", startup_surface_count + 1);
+        ++startup_surface_count;
+    }
 }
 
 static void noop_destroy(struct wl_client *client, struct wl_resource *resource)
 {
     (void)client; wl_resource_destroy(resource);
+}
+
+static void subsurface_destroyed(struct wl_resource *resource)
+{
+    surface_t *surface = wl_resource_get_user_data(resource);
+    if (!surface) return;
+    wl_list_remove(&surface->sibling);
+    wl_list_init(&surface->sibling);
+    surface->subsurface = NULL;
+    surface->parent = NULL;
+}
+
+static void subsurface_position(struct wl_client *client, struct wl_resource *resource,
+                                int32_t x, int32_t y)
+{
+    (void)client;
+    surface_t *surface = wl_resource_get_user_data(resource);
+    if (!surface) return;
+    surface->pending_x = x;
+    surface->pending_y = y;
+}
+
+static void subsurface_place(struct wl_resource *resource, struct wl_resource *reference,
+                             int above)
+{
+    surface_t *surface = wl_resource_get_user_data(resource);
+    if (!surface || !surface->parent) return;
+    surface_t *other = surface_from_resource(reference);
+    if (other == surface || (other != surface->parent && other->parent != surface->parent)) {
+        wl_resource_post_error(resource, WL_SUBSURFACE_ERROR_BAD_SURFACE,
+                               "invalid subsurface sibling");
+        return;
+    }
+    wl_list_remove(&surface->sibling);
+    if (other == surface->parent) {
+        struct wl_list *head = &other->children;
+        struct wl_list *after = head;
+        surface_t *child;
+        wl_list_for_each(child, head, sibling) {
+            if (child->above_parent) break;
+            after = &child->sibling;
+        }
+        surface->above_parent = above;
+        wl_list_insert(after, &surface->sibling);
+    } else {
+        surface->above_parent = other->above_parent;
+        wl_list_insert(above ? &other->sibling : other->sibling.prev, &surface->sibling);
+    }
+}
+
+static void subsurface_above(struct wl_client *client, struct wl_resource *resource,
+                             struct wl_resource *reference)
+{ (void)client; subsurface_place(resource, reference, 1); }
+
+static void subsurface_below(struct wl_client *client, struct wl_resource *resource,
+                             struct wl_resource *reference)
+{ (void)client; subsurface_place(resource, reference, 0); }
+
+static void subsurface_sync(struct wl_client *client, struct wl_resource *resource)
+{
+    (void)client;
+    surface_t *surface = wl_resource_get_user_data(resource);
+    if (surface) surface->synchronized = 1;
+}
+
+static void subsurface_desync(struct wl_client *client, struct wl_resource *resource)
+{
+    (void)client;
+    surface_t *surface = wl_resource_get_user_data(resource);
+    if (surface) {
+        surface->synchronized = 0;
+        render_surface(surface);
+    }
+}
+
+static const struct wl_subsurface_interface subsurface_impl = {
+    .destroy = noop_destroy, .set_position = subsurface_position,
+    .place_above = subsurface_above, .place_below = subsurface_below,
+    .set_sync = subsurface_sync, .set_desync = subsurface_desync
+};
+
+static void subcompositor_get_subsurface(struct wl_client *client, struct wl_resource *resource,
+                                         uint32_t id, struct wl_resource *child_resource,
+                                         struct wl_resource *parent_resource)
+{
+    surface_t *child = surface_from_resource(child_resource);
+    surface_t *parent = surface_from_resource(parent_resource);
+    for (surface_t *ancestor = parent; ancestor; ancestor = ancestor->parent) {
+        if (ancestor == child) {
+            wl_resource_post_error(resource, WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE,
+                                   "subsurface would create a cycle");
+            return;
+        }
+    }
+    if (child->subsurface || child->xdg_surface) {
+        wl_resource_post_error(resource, WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE,
+                               "surface already has a role");
+        return;
+    }
+    child->subsurface = wl_resource_create(client, &wl_subsurface_interface, 1, id);
+    if (!child->subsurface) { wl_client_post_no_memory(client); return; }
+    child->parent = parent;
+    child->synchronized = 1;
+    child->above_parent = 1;
+    wl_list_insert(parent->children.prev, &child->sibling);
+    wl_resource_set_implementation(child->subsurface, &subsurface_impl, child,
+                                   subsurface_destroyed);
+}
+
+static const struct wl_subcompositor_interface subcompositor_impl = {
+    .destroy = noop_destroy, .get_subsurface = subcompositor_get_subsurface
+};
+
+static void bind_subcompositor(struct wl_client *client, void *data, uint32_t version, uint32_t id)
+{
+    (void)data;
+    struct wl_resource *resource = wl_resource_create(client, &wl_subcompositor_interface,
+                                                       version, id);
+    if (!resource) { wl_client_post_no_memory(client); return; }
+    wl_resource_set_implementation(resource, &subcompositor_impl, NULL, NULL);
 }
 
 static void region_add(struct wl_client *client, struct wl_resource *resource,
@@ -239,23 +554,6 @@ static const struct wl_compositor_interface compositor_impl = {
     .release = noop_destroy
 };
 
-static char *make_keymap(size_t *size)
-{
-    struct xkb_context *context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-    if (!context) return NULL;
-    const struct xkb_rule_names rules = {
-        .rules = "evdev", .model = "pc105", .layout = "us"
-    };
-    struct xkb_keymap *keymap = xkb_keymap_new_from_names(context, &rules,
-                                                           XKB_KEYMAP_COMPILE_NO_FLAGS);
-    xkb_context_unref(context);
-    if (!keymap) return NULL;
-    char *text = xkb_keymap_get_as_string(keymap, XKB_KEYMAP_FORMAT_TEXT_V1);
-    xkb_keymap_unref(keymap);
-    if (text) *size = strlen(text) + 1;
-    return text;
-}
-
 static void keyboard_enter(struct wl_resource *resource, struct wl_resource *surface)
 {
     if (!resource || !surface) return;
@@ -269,11 +567,30 @@ static void keyboard_enter(struct wl_resource *resource, struct wl_resource *sur
 static void keyboard_release(struct wl_client *client, struct wl_resource *resource)
 {
     (void)client;
-    if (keyboard_resource == resource) keyboard_resource = NULL;
+    if (keyboard_resource == resource) {
+        keyboard_resource = NULL;
+        keyboard_focus = NULL;
+    }
     wl_resource_destroy(resource);
 }
 
 static const struct wl_keyboard_interface keyboard_impl = { .release = keyboard_release };
+
+static char *make_keymap(void)
+{
+    struct xkb_context *context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    if (!context) return NULL;
+    const struct xkb_rule_names rules = {
+        .rules = "evdev", .model = "pc105", .layout = "us"
+    };
+    struct xkb_keymap *keymap = xkb_keymap_new_from_names(
+        context, &rules, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    xkb_context_unref(context);
+    if (!keymap) return NULL;
+    char *text = xkb_keymap_get_as_string(keymap, XKB_KEYMAP_FORMAT_TEXT_V1);
+    xkb_keymap_unref(keymap);
+    return text;
+}
 
 static void seat_get_keyboard(struct wl_client *client, struct wl_resource *seat, uint32_t id)
 {
@@ -282,26 +599,24 @@ static void seat_get_keyboard(struct wl_client *client, struct wl_resource *seat
     if (!resource) { wl_client_post_no_memory(client); return; }
     wl_resource_set_implementation(resource, &keyboard_impl, NULL, NULL);
     keyboard_resource = resource;
-    size_t size = 0;
-    char *text = make_keymap(&size);
-    if (text) {
-        const char name[] = "maiOS-xkb-keymap";
-        int fd = (int)maios_call(319, (uintptr_t)name, 1);
-        if (fd >= 0 && maios_call(77, (uintptr_t)fd, size) == 0 &&
-            write(fd, text, size) == (ssize_t)size) {
-            wl_keyboard_send_keymap(resource, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1,
-                                    fd, (uint32_t)size);
-            (void)maios_call(3, (uintptr_t)fd, 0);
-        } else {
-            if (fd >= 0) (void)maios_call(3, (uintptr_t)fd, 0);
-            wl_keyboard_send_keymap(resource, WL_KEYBOARD_KEYMAP_FORMAT_NO_KEYMAP, -1, 0);
-        }
-        free(text);
-    } else {
-        wl_keyboard_send_keymap(resource, WL_KEYBOARD_KEYMAP_FORMAT_NO_KEYMAP, -1, 0);
+    const char name[] = "maiOS-xkb-keymap";
+    int fd = (int)maios_call(319, (uintptr_t)name, 1);
+    if (fd < 0) {
+        wl_client_post_no_memory(client);
+        return;
     }
-    for (unsigned int i = 0; i < MAX_SURFACES; ++i)
-        if (surfaces[i].mapped) { keyboard_enter(resource, surfaces[i].resource); break; }
+    char *text = make_keymap();
+    size_t size = text ? strlen(text) + 1 : 0;
+    if (size && (maios_call(77, (uintptr_t)fd, size) < 0 ||
+                 write(fd, text, size) != (ssize_t)size))
+        size = 0;
+    wl_keyboard_send_keymap(resource, size ? WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1
+                                         : WL_KEYBOARD_KEYMAP_FORMAT_NO_KEYMAP,
+                            fd, (uint32_t)size);
+    free(text);
+    close(fd);
+    keyboard_focus = NULL;
+    update_keyboard_focus();
 }
 
 static void seat_get_pointer(struct wl_client *client, struct wl_resource *seat, uint32_t id);
@@ -486,26 +801,23 @@ static void deliver_character(uint32_t character)
 static void deliver_pointer(const struct maios_display_event *input)
 {
     if (!pointer_resource) return;
-    surface_t *surface = NULL;
-    for (unsigned int i = 0; i < MAX_SURFACES; ++i)
-        if (surfaces[i].mapped) { surface = &surfaces[i]; break; }
-    if (!surface) return;
-    if (input->type == MAIOS_DISPLAY_POINTER) {
-        wl_fixed_t x = wl_fixed_from_int(input->x), y = wl_fixed_from_int(input->y);
-        if (!pointer_entered || pointer_focus != surface->resource) {
-            if (pointer_entered && pointer_focus)
-                wl_pointer_send_leave(pointer_resource, ++serial_number, pointer_focus);
-            wl_pointer_send_enter(pointer_resource, ++serial_number, surface->resource, x, y);
-            pointer_focus = surface->resource;
-            pointer_entered = 1;
-        } else wl_pointer_send_motion(pointer_resource, input_time, x, y);
-        if (wl_resource_get_version(pointer_resource) >= 5) wl_pointer_send_frame(pointer_resource);
-    } else if (input->type == MAIOS_DISPLAY_BUTTON && pointer_entered) {
+    surface_t *surface = visible_toplevel();
+    if (!surface || input->x < 0 || input->y < 0) return;
+    wl_fixed_t x = wl_fixed_from_int(input->x), y = wl_fixed_from_int(input->y);
+    if (pointer_focus != surface->resource) {
+        if (pointer_focus)
+            wl_pointer_send_leave(pointer_resource, ++serial_number, pointer_focus);
+        wl_pointer_send_enter(pointer_resource, ++serial_number, surface->resource, x, y);
+        pointer_focus = surface->resource;
+    } else {
+        wl_pointer_send_motion(pointer_resource, input_time, x, y);
+    }
+    if (input->type == MAIOS_DISPLAY_BUTTON) {
         uint32_t button = input->value == 1 ? 0x110u : input->value == 2 ? 0x111u : 0x112u;
         wl_pointer_send_button(pointer_resource, ++serial_number, input_time, button,
             input->pressed ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED);
-        if (wl_resource_get_version(pointer_resource) >= 5) wl_pointer_send_frame(pointer_resource);
     }
+    if (wl_resource_get_version(pointer_resource) >= 5) wl_pointer_send_frame(pointer_resource);
 }
 
 static void dispatch_input(void)
@@ -532,6 +844,7 @@ static void bind_compositor(struct wl_client *client, void *data,
     struct wl_resource *resource = wl_resource_create(client, &wl_compositor_interface,
                                                        version > 4 ? 4 : version, id);
     if (resource) wl_resource_set_implementation(resource, &compositor_impl, NULL, NULL);
+    fprintf(stderr, "maiOS Wayland: cliente associou wl_compositor\n");
 }
 
 static void xdg_wm_destroy(struct wl_client *client, struct wl_resource *resource)
@@ -551,12 +864,14 @@ static void xdg_get_surface(struct wl_client *client, struct wl_resource *resour
     (void)resource;
     surface_t *surface = surface_from_resource(wl_surface);
     if (!surface) return;
-    struct wl_resource *xdg = wl_resource_create(client, &xdg_surface_interface, 1, id);
+    struct wl_resource *xdg = wl_resource_create(client, &xdg_surface_interface,
+                                                 wl_resource_get_version(resource), id);
     if (!xdg) { wl_client_post_no_memory(client); return; }
     surface->xdg_surface = xdg;
     wl_resource_set_user_data(xdg, surface);
     extern const struct xdg_surface_interface maios_xdg_surface_impl;
     wl_resource_set_implementation(xdg, &maios_xdg_surface_impl, surface, NULL);
+    fprintf(stderr, "maiOS Wayland: xdg_surface associado a uma superficie\n");
 }
 
 static void xdg_pong(struct wl_client *client, struct wl_resource *resource, uint32_t serial)
@@ -599,8 +914,13 @@ static void toplevel_destroy(struct wl_client *client, struct wl_resource *resou
 {
     (void)client;
     surface_t *surface = wl_resource_get_user_data(resource);
+    int was_visible = surface && surface == visible_toplevel();
     if (surface) surface->toplevel = NULL;
     wl_resource_destroy(resource);
+    if (was_visible) {
+        update_keyboard_focus();
+        render_surface(visible_toplevel());
+    }
 }
 static void toplevel_parent(struct wl_client *c, struct wl_resource *r, struct wl_resource *p)
 { (void)c; (void)r; (void)p; }
@@ -635,10 +955,18 @@ static const struct xdg_toplevel_interface toplevel_impl = {
 static void xdg_get_toplevel(struct wl_client *client, struct wl_resource *resource, uint32_t id)
 {
     surface_t *surface = wl_resource_get_user_data(resource);
-    struct wl_resource *toplevel = wl_resource_create(client, &xdg_toplevel_interface, 1, id);
+    struct wl_resource *toplevel = wl_resource_create(client, &xdg_toplevel_interface,
+                                                       wl_resource_get_version(resource), id);
     if (!toplevel) { wl_client_post_no_memory(client); return; }
     surface->toplevel = toplevel;
     wl_resource_set_implementation(toplevel, &toplevel_impl, surface, NULL);
+    if (wl_resource_get_version(toplevel) >= XDG_TOPLEVEL_WM_CAPABILITIES_SINCE_VERSION) {
+        struct wl_array capabilities;
+        wl_array_init(&capabilities);
+        xdg_toplevel_send_wm_capabilities(toplevel, &capabilities);
+        wl_array_release(&capabilities);
+    }
+    fprintf(stderr, "maiOS Wayland: xdg_toplevel criado\n");
 }
 
 static void output_release(struct wl_client *client, struct wl_resource *resource)
@@ -656,40 +984,65 @@ static void bind_output(struct wl_client *client, void *data, uint32_t version, 
                             "maiOS", "Framebuffer", WL_OUTPUT_TRANSFORM_NORMAL);
     wl_output_send_mode(resource, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
                         SURFACE_WIDTH, SURFACE_HEIGHT, 60000);
-    wl_output_send_done(resource);
-    wl_output_send_scale(resource, 1);
+    if (wl_resource_get_version(resource) >= WL_OUTPUT_SCALE_SINCE_VERSION) {
+        wl_output_send_scale(resource, 1);
+        wl_output_send_done(resource);
+    }
 }
 
 static void bind_xdg_wm(struct wl_client *client, void *data, uint32_t version, uint32_t id)
 {
     (void)data;
     struct wl_resource *resource = wl_resource_create(client, &xdg_wm_base_interface,
-                                                       version > 1 ? 1 : version, id);
+                                                       version > 7 ? 7 : version, id);
     if (resource) wl_resource_set_implementation(resource, &xdg_wm_impl, NULL, NULL);
+    fprintf(stderr, "maiOS Wayland: cliente associou xdg_wm_base\n");
 }
 
 int main(int argc, char **argv)
 {
-    const char *browser = argc > 1 ? argv[1] : "/apps/firefox/firefox-bin";
+    const char *browser = argc > 1 ? argv[1] : "/apps/firefox/firefox";
     setenv("XDG_RUNTIME_DIR", "/tmp", 1);
     setenv("WAYLAND_DISPLAY", "wayland-0", 1);
     setenv("HOME", "/tmp", 1);
+    long tmp_result = maios_call(83, (uintptr_t)"/tmp", 01777);
+    long cache_result = maios_call(83, (uintptr_t)"/tmp/fontconfig", 01777);
+    /* mkdir returns -EEXIST when a directory was left by a previous run. */
+    if ((tmp_result < 0 && tmp_result != -17) ||
+        (cache_result < 0 && cache_result != -17))
+        fprintf(stderr, "maiOS Firefox: nao foi possivel preparar /tmp/fontconfig\n");
+    /* A forced QEMU reset can leave Wayland's lockfile on the maiOS disk. */
+    (void)maios_call(87, (uintptr_t)"/tmp/wayland-0.lock", 0);
     display = wl_display_create();
-    if (!display) return 2;
+    if (!display) {
+        fprintf(stderr, "maiOS Wayland: wl_display_create failed, errno=%d (%s)\n",
+                errno, strerror(errno));
+        return 2;
+    }
     struct wl_event_loop *loop = wl_display_get_event_loop(display);
+    wl_list_init(&client_created_listener.link);
+    client_created_listener.notify = trace_client_created;
+    wl_display_add_client_created_listener(display, &client_created_listener);
     if (!wl_global_create(display, &wl_compositor_interface, 4, NULL, bind_compositor) ||
+        !wl_global_create(display, &wl_subcompositor_interface, 1, NULL, bind_subcompositor) ||
         !wl_global_create(display, &wl_data_device_manager_interface, 4, NULL, bind_data_manager) ||
         !wl_global_create(display, &wl_seat_interface, 7, NULL, bind_seat) ||
         !wl_global_create(display, &wl_output_interface, 2, NULL, bind_output) ||
-        !wl_global_create(display, &xdg_wm_base_interface, 1, NULL, bind_xdg_wm) ||
+        !wl_global_create(display, &xdg_wm_base_interface, 7, NULL, bind_xdg_wm) ||
         wl_display_init_shm(display) < 0) return 3;
+    if (!wl_display_add_protocol_logger(display, trace_wayland_protocol, NULL)) {
+        fprintf(stderr, "maiOS Wayland: nao foi possivel ativar rastreamento do protocolo\n");
+        return 3;
+    }
     if (wl_display_add_socket(display, "wayland-0") < 0) {
         fprintf(stderr, "maiOS Wayland: could not create /tmp/wayland-0 socket\n");
         return 4;
     }
+    fprintf(stderr, "maiOS Wayland: compositor pronto; iniciando Firefox\n");
     setenv("GDK_BACKEND", "wayland", 1);
     setenv("MOZ_ENABLE_WAYLAND", "1", 1);
     setenv("MOZ_DISABLE_WAYLAND_PROXY", "1", 1);
+    setenv("MOZ_LOG", "timestamp,sync,Widget:5,WidgetWayland:5,nsAppRunner:5,nsWindow:5", 1);
     setenv("DBUS_SESSION_BUS_ADDRESS", "disabled:", 1);
     setenv("DBUS_SYSTEM_BUS_ADDRESS", "disabled:", 1);
     setenv("MOZ_DBUS_REMOTE", "0", 1);
@@ -697,11 +1050,16 @@ int main(int argc, char **argv)
     setenv("GIO_USE_PORTALS", "0", 1);
     setenv("GIO_USE_VFS", "local", 1);
     setenv("GSETTINGS_BACKEND", "memory", 1);
+    setenv("GSETTINGS_SCHEMA_DIR", "/apps/firefox/schemas", 1);
     setenv("NO_AT_BRIDGE", "1", 1);
     setenv("GTK_A11Y", "none", 1);
     setenv("XKB_CONFIG_ROOT", "/apps/firefox/xkb", 1);
     setenv("XDG_RUNTIME_DIR", "/tmp", 1);
     setenv("LD_LIBRARY_PATH", "/apps/firefox/lib:/apps/firefox", 1);
+    setenv("FONTCONFIG_FILE", "/apps/firefox/fonts.conf", 1);
+    setenv("XCURSOR_THEME", "Adwaita", 1);
+    setenv("XCURSOR_PATH", "/apps/firefox/icons", 1);
+    prepare_gtk_cursor_settings();
 
     const char profile[] = "/tmp/firefox-profile";
     const char profile_lock[] = "/tmp/firefox-profile/parent.lock";
@@ -718,13 +1076,20 @@ int main(int argc, char **argv)
         char *const args[] = { (char *)browser, (char *)"--new-instance",
                                (char *)"--no-remote", (char *)"--profile",
                                (char *)profile, (char *)"--new-window",
-                               (char *)"https://www.google.com/search?q=Firefox+maiOS", NULL };
+                               (char *)"about:blank", NULL };
         execv(browser, args);
         fprintf(stderr, "maiOS Wayland: exec of Firefox failed, errno=%d\n", errno);
         _exit(127);
     }
+    fprintf(stderr, "maiOS Wayland: processo Firefox iniciado (pid=%d)\n", (int)browser_pid);
     while (waitpid(browser_pid, &browser_status, WNOHANG) == 0) {
-        (void)wl_event_loop_dispatch(loop, 15);
+        errno = 0;
+        int dispatch_result = wl_event_loop_dispatch(loop, 15);
+        if (wayland_client_seen && dispatch_trace_count < 24) {
+            fprintf(stderr, "maiOS Wayland: despacho apos cliente #%u resultado=%d errno=%d\n",
+                    dispatch_trace_count + 1, dispatch_result, errno);
+            ++dispatch_trace_count;
+        }
         wl_display_flush_clients(display);
         dispatch_input();
         if (quit_requested) break;

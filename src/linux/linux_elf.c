@@ -18,7 +18,6 @@ extern void maios_linux_console_process_active(int active);
 #define ELF_ET_DYN 3u
 #define ELF_EM_X86_64 62u
 #define ELF_MAX_PROGRAM_HEADERS 64u
-#define ELF_STACK_PAGES 256u
 #define EXEC_VECTOR_LIMIT 64u
 #define PAGE_SIZE 4096u
 #define MAX_ELF_IMAGE (8u * 1024u * 1024u)
@@ -177,8 +176,7 @@ static int load_segments(const void *image, size_t image_size, uint64_t bias,
         uint64_t segment_start = bias + ph->vaddr;
         uint64_t segment_end = segment_start + ph->memsz;
         if (segment_start < MAIOS_USER_BASE ||
-            segment_end > MAIOS_USER_LIMIT -
-                          (ELF_STACK_PAGES + 1u) * PAGE_SIZE)
+            segment_end > LINUX_ELF_STACK_TOP - LINUX_ELF_STACK_SIZE)
             return 0;
         uint64_t first = segment_start & ~(uint64_t)(PAGE_SIZE - 1);
         uint64_t end = (segment_end + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
@@ -314,8 +312,8 @@ int linux_elf_run(const void *image, size_t image_size,
             highest_address = interpreter_image.highest_address;
     }
 
-    uint64_t stack_top = MAIOS_USER_LIMIT - PAGE_SIZE;
-    uint64_t stack_bottom = stack_top - ELF_STACK_PAGES * PAGE_SIZE;
+    uint64_t stack_top = LINUX_ELF_STACK_TOP;
+    uint64_t stack_bottom = stack_top - LINUX_ELF_STACK_SIZE;
     for (uint64_t address = stack_bottom; address < stack_top; address += PAGE_SIZE) {
         uint64_t physical = memory_alloc_page();
         if (!physical || !memory_map_user_page(address, physical, 1)) goto done;
@@ -524,8 +522,8 @@ int64_t linux_elf_execve(uint64_t user_path, uint64_t user_argv,
         interpreter_page = 0;
     }
 
-    uint64_t stack_top = MAIOS_USER_LIMIT - PAGE_SIZE;
-    uint64_t stack_bottom = stack_top - ELF_STACK_PAGES * PAGE_SIZE;
+    uint64_t stack_top = LINUX_ELF_STACK_TOP;
+    uint64_t stack_bottom = stack_top - LINUX_ELF_STACK_SIZE;
     for (uint64_t address = stack_bottom; address < stack_top; address += PAGE_SIZE) {
         uint64_t physical = memory_alloc_page();
         if (!physical || !memory_map_user_page(address, physical, 1)) goto exec_failed;

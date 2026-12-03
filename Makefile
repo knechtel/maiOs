@@ -48,6 +48,7 @@ SSH_SHELL_BINARY = $(CURDIR)/build/maios-ssh-shell
 SSH_SHELL_OBJECT = $(CURDIR)/build/maios_ssh_shell.o
 MAIOS_DISK ?= ext4-2g.netsurf.img
 FIREFOX_ARCHIVE ?= /tmp/maios-firefox/firefox-latest.tar.bz2
+FIREFOX_PIXBUF_ARCHIVE = build/gdk-pixbuf-2.44.8.tar.xz
 FIREFOX_PACKAGE = build/firefox-maios-161.0.1-1-x86_64.pkg.tar.zst
 GRUB_ISO = maios-grub.iso
 GRUB_ISO_ROOT = build/grub/iso
@@ -202,8 +203,14 @@ ext4-2g.img:
 install-python-stdlib: ext4-2g.img $(PYTHON_STDLIB_ZIP)
 	python3 tools/install_python_stdlib.py ext4-2g.img $(PYTHON_STDLIB_ZIP)
 
-$(FIREFOX_PACKAGE): tools/firefox/build.py tools/firefox/maios_wayland.c $(FIREFOX_ARCHIVE)
-	python3 tools/firefox/build.py $(FIREFOX_ARCHIVE) --output $@
+$(FIREFOX_PIXBUF_ARCHIVE):
+	mkdir -p $(dir $@)
+	curl -fsSL --retry 2 https://download.gnome.org/sources/gdk-pixbuf/2.44/gdk-pixbuf-2.44.8.tar.xz -o $@.tmp
+	printf '%s  %s\n' 919f529512961a12e81cd4b4b466a48c3933469e7f9a310c6513cd4fb252ba3c $@.tmp | sha256sum --check
+	mv $@.tmp $@
+
+$(FIREFOX_PACKAGE): tools/firefox/build.py tools/firefox/maios_wayland.c src/linux/maios_display.h tools/firefox/fonts.conf tools/firefox/org.gnome.desktop.interface.gschema.xml $(FIREFOX_ARCHIVE) $(FIREFOX_PIXBUF_ARCHIVE)
+	python3 tools/firefox/build.py $(FIREFOX_ARCHIVE) --pixbuf-archive $(FIREFOX_PIXBUF_ARCHIVE) --output $@
 
 firefox-package: $(FIREFOX_PACKAGE)
 
@@ -226,7 +233,8 @@ grub-iso: $(KERNEL_IMAGE) grub/grub.cfg
 	cp grub/grub.cfg $(GRUB_ISO_ROOT)/boot/grub/grub.cfg
 	grub-mkrescue -o $(GRUB_ISO) $(GRUB_ISO_ROOT)
 
-run-grub: grub-iso $(MAIOS_DISK)
+run-grub: grub-iso $(MAIOS_DISK) $(FIREFOX_PACKAGE)
+	tools/firefox/update-run-image.sh $(MAIOS_DISK) $(FIREFOX_PACKAGE) $(CURDIR)/build/maios-wayland-run-image
 	qemu-system-x86_64 $(QEMU_ACCEL_FLAGS) $(QEMU_DISPLAY_FLAGS) -m 4096M -cpu max -k pt-br -cdrom $(GRUB_ISO) -boot d -drive if=none,id=maiosdisk,file=$(MAIOS_DISK),format=raw -device virtio-blk-pci,drive=maiosdisk,disable-modern=on -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8070-:8070,hostfwd=tcp:127.0.0.1:2222-:22 -serial stdio -no-reboot
 
 clean:

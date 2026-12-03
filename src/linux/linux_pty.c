@@ -9,7 +9,6 @@
 #define PTY_FD_FIRST 35u
 #define PTY_FD_LIMIT 64u
 #define PTY_FD_MAX 128u
-#define PTY_TASK_LIMIT 8u
 #define PTY_BUFFER_SIZE 8192u
 #define EAGAIN 11
 #define EBADF 9
@@ -41,7 +40,7 @@ typedef struct {
     int64_t ctime_sec, ctime_nsec, reserved[3];
 } pty_stat_t;
 
-static uint8_t task_fd_pty[PTY_TASK_LIMIT][PTY_FD_MAX];
+static uint8_t task_fd_pty[MAIOS_TASK_LIMIT][PTY_FD_MAX];
 static uint16_t pty_references[3];
 static pty_ring_t master_to_slave, slave_to_master;
 static pty_termios_t termios_state;
@@ -50,8 +49,8 @@ static uint8_t pty_active, pty_locked = 1;
 
 static uint8_t endpoint_for_fd(uint64_t fd)
 {
-    unsigned int task = task_current_id();
-    if (task >= PTY_TASK_LIMIT || fd >= PTY_FD_MAX) return PTY_NONE;
+    unsigned int task = task_linux_files_group(task_current_id());
+    if (task >= MAIOS_TASK_LIMIT || fd >= PTY_FD_MAX) return PTY_NONE;
     return task_fd_pty[task][fd];
 }
 
@@ -111,8 +110,8 @@ static int buffer_line_length(const pty_ring_t *ring, uint16_t *length)
 
 static int64_t endpoint_allocate(uint8_t endpoint)
 {
-    unsigned int task = task_current_id();
-    if (task >= PTY_TASK_LIMIT) return -EMFILE;
+    unsigned int task = task_linux_files_group(task_current_id());
+    if (task >= MAIOS_TASK_LIMIT) return -EMFILE;
     for (uint64_t fd = PTY_FD_FIRST; fd < PTY_FD_LIMIT; ++fd) {
         if (task_fd_pty[task][fd]) continue;
         task_fd_pty[task][fd] = endpoint;
@@ -124,7 +123,7 @@ static int64_t endpoint_allocate(uint8_t endpoint)
 
 void linux_pty_process_reset(void)
 {
-    for (unsigned int task = 0; task < PTY_TASK_LIMIT; ++task)
+    for (unsigned int task = 0; task < MAIOS_TASK_LIMIT; ++task)
         for (unsigned int fd = 0; fd < PTY_FD_MAX; ++fd)
             task_fd_pty[task][fd] = PTY_NONE;
     pty_references[PTY_MASTER] = pty_references[PTY_SLAVE] = 0;
@@ -141,7 +140,10 @@ void linux_pty_process_reset(void)
 
 void linux_pty_process_fork(unsigned int parent_task, unsigned int child_task)
 {
-    if (parent_task >= PTY_TASK_LIMIT || child_task >= PTY_TASK_LIMIT) return;
+    if (parent_task >= MAIOS_TASK_LIMIT || child_task >= MAIOS_TASK_LIMIT) return;
+    parent_task = task_linux_files_group(parent_task);
+    child_task = task_linux_files_group(child_task);
+    if (parent_task >= MAIOS_TASK_LIMIT || child_task >= MAIOS_TASK_LIMIT) return;
     for (unsigned int fd = 0; fd < PTY_FD_MAX; ++fd) {
         uint8_t endpoint = task_fd_pty[parent_task][fd];
         task_fd_pty[child_task][fd] = endpoint;
@@ -149,9 +151,9 @@ void linux_pty_process_fork(unsigned int parent_task, unsigned int child_task)
     }
 }
 
-void linux_pty_process_exit(unsigned int task)
+void linux_pty_process_exit(unsigned int task, int last_group_reference)
 {
-    if (task >= PTY_TASK_LIMIT) return;
+    if (task >= MAIOS_TASK_LIMIT || !last_group_reference) return;
     for (unsigned int fd = 0; fd < PTY_FD_MAX; ++fd) {
         uint8_t endpoint = task_fd_pty[task][fd];
         if (!endpoint) continue;
@@ -192,8 +194,8 @@ int64_t linux_pty_open_path(const char *path, uint64_t flags)
         return endpoint_allocate(PTY_SLAVE);
     }
     if (!__builtin_strcmp(path, "/dev/tty")) {
-        unsigned int task = task_current_id();
-        if (task >= PTY_TASK_LIMIT) return -ENOENT;
+        unsigned int task = task_linux_files_group(task_current_id());
+        if (task >= MAIOS_TASK_LIMIT) return -ENOENT;
         for (uint64_t fd = 0; fd < PTY_FD_MAX; ++fd)
             if (task_fd_pty[task][fd] == PTY_SLAVE)
                 return endpoint_allocate(PTY_SLAVE);
@@ -206,7 +208,7 @@ int64_t linux_pty_close(uint64_t fd)
 {
     uint8_t endpoint = endpoint_for_fd(fd);
     if (!endpoint) return -EBADF;
-    unsigned int task = task_current_id();
+    unsigned int task = task_linux_files_group(task_current_id());
     task_fd_pty[task][fd] = PTY_NONE;
     if (pty_references[endpoint]) --pty_references[endpoint];
     if (!pty_references[PTY_MASTER] && !pty_references[PTY_SLAVE]) {
@@ -223,7 +225,7 @@ int64_t linux_pty_dup_min(uint64_t fd, uint64_t minimum)
     uint8_t endpoint = endpoint_for_fd(fd);
     if (!endpoint) return -EBADF;
     if (pty_references[endpoint] == UINT16_MAX) return -EMFILE;
-    unsigned int task = task_current_id();
+    unsigned int task = task_linux_files_group(task_current_id());
     uint64_t candidate = minimum < PTY_FD_FIRST ? PTY_FD_FIRST : minimum;
     while (candidate < PTY_FD_LIMIT && task_fd_pty[task][candidate]) ++candidate;
     if (candidate >= PTY_FD_LIMIT) return -EMFILE;
@@ -239,8 +241,9 @@ int64_t linux_pty_dup_to(uint64_t fd, uint64_t target)
     if (target >= PTY_FD_MAX || (target >= 3 && target < PTY_FD_FIRST)) return -EBADF;
     if (fd == target) return (int64_t)fd;
     if (pty_references[endpoint] == UINT16_MAX) return -EMFILE;
-    if (task_fd_pty[task_current_id()][target]) (void)linux_pty_close(target);
-    task_fd_pty[task_current_id()][target] = endpoint;
+    unsigned int task = task_linux_files_group(task_current_id());
+    if (task_fd_pty[task][target]) (void)linux_pty_close(target);
+    task_fd_pty[task][target] = endpoint;
     ++pty_references[endpoint];
     return (int64_t)target;
 }
