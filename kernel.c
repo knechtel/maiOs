@@ -68,6 +68,12 @@ static uint8_t gui_window_positioned[6];
 static int gui_menu_selection;
 /* Taskbar along the top edge; windows and the browser view live below it. */
 enum { GUI_BAR_HEIGHT = 44 };
+/* macOS-like dock along the bottom edge (logical units). */
+enum {
+ GUI_DOCK_BASE = 48, GUI_DOCK_GROW = 26, GUI_DOCK_RANGE = 120, GUI_DOCK_GAP = 10,
+ GUI_DOCK_PAD = 12, GUI_DOCK_PANEL = 66, GUI_DOCK_MARGIN = 8, GUI_DOCK_SEPARATOR = 14,
+ GUI_DOCK_RESERVE = GUI_DOCK_PANEL + GUI_DOCK_MARGIN + 6, GUI_DOCK_MAX_ITEMS = 8
+};
 enum { GUI_CURSOR_SAVE = 64 }; /* largest cursor area saved under the pointer */
 static uint32_t gui_cursor_saved[GUI_CURSOR_SAVE * GUI_CURSOR_SAVE];
 static int gui_cursor_saved_x, gui_cursor_saved_y, gui_cursor_is_drawn;
@@ -824,7 +830,7 @@ static void gui_window_bounds(int window,int *x,int *y,int *w,int *h)
 {
  *w=500;*h=340;
  if((window==1&&gui_terminal_maximized)||(window==4&&gui_editor_maximized)){
-  *x=0;*y=GUI_BAR_HEIGHT;*w=gui_ui_width;*h=gui_ui_height-GUI_BAR_HEIGHT;return;
+  *x=0;*y=GUI_BAR_HEIGHT;*w=gui_ui_width;*h=gui_ui_height-GUI_BAR_HEIGHT-GUI_DOCK_RESERVE;return;
  }
  if(window>0&&window<6&&gui_window_positioned[window]){
   *x=gui_window_pos_x[window];*y=gui_window_pos_y[window];
@@ -1861,6 +1867,143 @@ static void gui_about_draw(int x,int y,int w){
  for(int i=0;i<3;++i)
   theme_text(x+w/2-theme_text_width(lines[i],14)/2,y+218+i*24,lines[i],14,i==2?THEME_TEXT_MUTED:THEME_TEXT);
 }
+
+typedef struct { int target, icon, separator; const char *label; } gui_dock_item_t;
+typedef struct {
+ int count, hovered, panel_x, panel_y, panel_w;
+ int left[GUI_DOCK_MAX_ITEMS], size[GUI_DOCK_MAX_ITEMS];
+ gui_dock_item_t items[GUI_DOCK_MAX_ITEMS];
+} gui_dock_layout_t;
+
+static int gui_dock_running(int target, int window)
+{
+ switch (target) {
+ case 1: return window == 1 || gui_terminal_minimized;
+ case 4: return window == 4 || gui_editor_minimized;
+ case 2: case 3: case 5: return window == target;
+ default: return 0;
+ }
+}
+
+static void gui_dock_add(gui_dock_layout_t *dock, int target, int icon, const char *label, int separator)
+{
+ if (dock->count == GUI_DOCK_MAX_ITEMS) return;
+ dock->items[dock->count++] = (gui_dock_item_t){target, icon, separator, label};
+}
+
+/* Icons grow near the pointer (quadratic falloff) and the panel widens with them. */
+static void gui_dock_layout(gui_dock_layout_t *dock, int window, int mouse_x, int mouse_y)
+{
+ dock->count = 0;
+ dock->hovered = -1;
+ gui_dock_add(dock, 1, THEME_ICON_TERMINAL, "Terminal", 0);
+ gui_dock_add(dock, 2, THEME_ICON_FOLDER, "Arquivos", 0);
+ gui_dock_add(dock, 5, THEME_ICON_GLOBE, "Navegador HTTP", 0);
+ if (gui_netsurf_available) gui_dock_add(dock, 6, THEME_ICON_NETSURF, "NetSurf", 0);
+ if (gui_firefox_available) gui_dock_add(dock, 7, THEME_ICON_FIREFOX, "Firefox", 0);
+ int trailing = 1;
+ if (window == 4 || gui_editor_minimized) { gui_dock_add(dock, 4, THEME_ICON_EDITOR, "Editor de texto", 1); trailing = 0; }
+ gui_dock_add(dock, 3, THEME_ICON_INFO, "Sobre o maiOS", trailing);
+
+ int separators = 0;
+ for (int i = 0; i < dock->count; ++i) separators += dock->items[i].separator;
+ int base_total = dock->count * GUI_DOCK_BASE + (dock->count - 1) * GUI_DOCK_GAP +
+                  separators * GUI_DOCK_SEPARATOR;
+ dock->panel_y = gui_ui_height - GUI_DOCK_MARGIN - GUI_DOCK_PANEL;
+ int hovering = mouse_y >= dock->panel_y - GUI_DOCK_GROW - 8 && mouse_y < gui_ui_height &&
+                mouse_x >= gui_ui_width / 2 - base_total / 2 - GUI_DOCK_RANGE / 2 &&
+                mouse_x < gui_ui_width / 2 + base_total / 2 + GUI_DOCK_RANGE / 2;
+ int cursor = gui_ui_width / 2 - base_total / 2, total = 0;
+ for (int i = 0; i < dock->count; ++i) {
+  if (dock->items[i].separator) cursor += GUI_DOCK_SEPARATOR;
+  int center = cursor + GUI_DOCK_BASE / 2, distance = mouse_x > center ? mouse_x - center : center - mouse_x;
+  int grow = hovering && distance < GUI_DOCK_RANGE ?
+             GUI_DOCK_GROW * (GUI_DOCK_RANGE - distance) * (GUI_DOCK_RANGE - distance) /
+             (GUI_DOCK_RANGE * GUI_DOCK_RANGE) : 0;
+  dock->size[i] = GUI_DOCK_BASE + grow;
+  total += dock->size[i];
+  cursor += GUI_DOCK_BASE + GUI_DOCK_GAP;
+ }
+ total += (dock->count - 1) * GUI_DOCK_GAP + separators * GUI_DOCK_SEPARATOR;
+ int left = gui_ui_width / 2 - total / 2;
+ dock->panel_x = left - GUI_DOCK_PAD;
+ dock->panel_w = total + 2 * GUI_DOCK_PAD;
+ int bottom = dock->panel_y + GUI_DOCK_PANEL - 9;
+ for (int i = 0; i < dock->count; ++i) {
+  if (dock->items[i].separator) left += GUI_DOCK_SEPARATOR;
+  dock->left[i] = left;
+  if (hovering && mouse_x >= left - GUI_DOCK_GAP / 2 && mouse_x < left + dock->size[i] + GUI_DOCK_GAP / 2 &&
+      mouse_y >= bottom - dock->size[i] && mouse_y < gui_ui_height)
+   dock->hovered = i;
+  left += dock->size[i] + GUI_DOCK_GAP;
+ }
+}
+
+/* Top of the area the dock may paint (magnified icons and the name label). */
+static int gui_dock_band_top(void)
+{
+ return gui_ui_height - GUI_DOCK_MARGIN - GUI_DOCK_PANEL - GUI_DOCK_GROW - 44;
+}
+
+static void gui_dock_draw(int window)
+{
+ gui_dock_layout_t dock;
+ gui_dock_layout(&dock, window, gui_logical(gui_mouse_x), gui_logical(gui_mouse_y));
+ theme_shadow(dock.panel_x, dock.panel_y, dock.panel_w, GUI_DOCK_PANEL, 20, 18, 120);
+ theme_fill(dock.panel_x, dock.panel_y, dock.panel_w, GUI_DOCK_PANEL, 20, 0x2a2730, 200);
+ theme_outline(dock.panel_x, dock.panel_y, dock.panel_w, GUI_DOCK_PANEL, 20, 0xffffff, 40);
+ int bottom = dock.panel_y + GUI_DOCK_PANEL - 9;
+ for (int i = 0; i < dock.count; ++i) {
+  if (dock.items[i].separator)
+   theme_fill(dock.left[i] - GUI_DOCK_SEPARATOR / 2 - GUI_DOCK_GAP / 2, dock.panel_y + 14, 1,
+              GUI_DOCK_PANEL - 28, 0, 0xffffff, 60);
+  theme_icon(dock.items[i].icon, dock.left[i], bottom - dock.size[i], dock.size[i]);
+  if (gui_dock_running(dock.items[i].target, window))
+   theme_disk(dock.left[i] + dock.size[i] / 2, dock.panel_y + GUI_DOCK_PANEL - 4, 2, 0xffffff, 230);
+ }
+ if (dock.hovered >= 0) {
+  int i = dock.hovered, text_w = theme_text_width(dock.items[i].label, 13);
+  int box_x = dock.left[i] + dock.size[i] / 2 - text_w / 2 - 10;
+  int box_y = bottom - dock.size[i] - 36;
+  theme_fill(box_x, box_y, text_w + 20, 26, 8, 0x2a2730, 235);
+  theme_text(box_x + 10, box_y + 4, dock.items[i].label, 13, 0xffffff);
+ }
+}
+
+/* Redraws only the dock band, unless a window reaches into it. */
+static void gui_draw(int menu,int window);
+static void gui_dock_refresh(int menu, int window)
+{
+ int band_top = gui_dock_band_top();
+ if (window) {
+  int wx, wy, ww, wh;
+  gui_window_bounds(window, &wx, &wy, &ww, &wh);
+  if (wy + wh > band_top) { gui_cursor_restore(); gui_draw(menu, window); return; }
+ }
+ gui_cursor_restore();
+ theme_wallpaper(0, band_top, gui_ui_width, gui_ui_height - band_top);
+ gui_dock_draw(window);
+ gui_cursor_draw();
+}
+
+static int gui_dock_hit(int window, int x, int y)
+{
+ gui_dock_layout_t dock;
+ gui_dock_layout(&dock, window, x, y);
+ return dock.hovered >= 0 ? dock.items[dock.hovered].target : -1;
+}
+
+/* Hover key: changes whenever the magnification would look different. */
+static int gui_dock_hover_key(int window)
+{
+ int x = gui_logical(gui_mouse_x), y = gui_logical(gui_mouse_y);
+ if (y < gui_dock_band_top()) return -1;
+ gui_dock_layout_t dock;
+ gui_dock_layout(&dock, window, x, y);
+ if (x < dock.panel_x - GUI_DOCK_RANGE || x > dock.panel_x + dock.panel_w + GUI_DOCK_RANGE) return -1;
+ return (x / 3) * 64 + dock.hovered + 1;
+}
+
 static void gui_draw(int menu,int window){
  gui_theme();
  theme_wallpaper(0,GUI_BAR_HEIGHT,gui_ui_width,gui_ui_height-GUI_BAR_HEIGHT);
@@ -1882,11 +2025,8 @@ static void gui_draw(int menu,int window){
  }
  gui_panel_background(0,gui_ui_width);
  gui_panel_button(8,122,THEME_ICON_GRID,"Iniciar",menu?THEME_ACCENT_DARK:THEME_ACCENT);
- if(window==1||gui_terminal_minimized)
-  gui_panel_button(140,132,THEME_ICON_TERMINAL,"Terminal",gui_terminal_minimized?0x2f2c35:0x4a4552);
- if(window==4||gui_editor_minimized)
-  gui_panel_button(280,116,THEME_ICON_EDITOR,"Editor",gui_editor_minimized?0x2f2c35:0x4a4552);
  gui_clock_draw();
+ gui_dock_draw(window);
  if(menu){
   int height=gui_menu_height(),top=GUI_BAR_HEIGHT+4; /* drops down from the bar */
   theme_shadow(8,top,220,height,14,16,150);
@@ -1906,7 +2046,8 @@ static void win_desktop(void){
  if(gui_desktop_active)return;
  if(!gui_fb||gui_width<640||gui_height<480){print("Framebuffer grafico indisponivel; inicie pelo alvo run-grub.\n");return;}
  gui_desktop_active=1;
- gui_mouse_x=(int)gui_width/2;gui_mouse_y=(int)gui_height/2;gui_mouse_init();gui_theme();int menu=0,window=0,browser_was_open=0;gui_draw(menu,window);
+ gui_mouse_x=(int)gui_width/2;gui_mouse_y=(int)gui_height/2;gui_mouse_init();gui_theme();int menu=0,window=0,browser_was_open=0;gui_menu_open();gui_draw(menu,window);
+ int dock_key=-1;uint64_t dock_next=0;
  char command[INPUT_SIZE];size_t command_length=0;int old_x=gui_mouse_x,old_y=gui_mouse_y;
  while(local_session_active){
   int click=gui_mouse_poll();
@@ -1945,6 +2086,26 @@ static void win_desktop(void){
     if(gui_terminal_active)gui_terminal_minimized=0;
     if(gui_terminal_active&&!gui_terminal_history_length)gui_terminal_prompt();
    }
+   else if(!menu&&gui_dock_hit(window,x,y)>=0){
+    int target=gui_dock_hit(window,x,y);
+    if(target==window){}
+    else if(target==1){
+     if(window==4)gui_editor_minimized=1;
+     window=1;gui_terminal_active=1;gui_terminal_minimized=0;
+     if(!gui_terminal_history_length)gui_terminal_prompt();
+    }else if(target==4){
+     if(window==1){gui_terminal_active=0;gui_terminal_minimized=1;}
+     window=4;gui_editor_minimized=0;
+    }else{
+     /* Switching apps keeps the terminal and editor around, minimized. */
+     if(window==1){gui_terminal_active=0;gui_terminal_minimized=1;}
+     if(window==4)gui_editor_minimized=1;
+     window=target;
+     if(window==6){gui_netsurf_launch();window=0;}
+     if(window==7){gui_firefox_launch();window=0;}
+     if(window==2)gui_files_refresh(".");
+    }
+   }
    else if(window&&x>=wx+ww-30&&x<wx+ww&&y>=wy&&y<wy+28){if(window==4){if(gui_editor_close()){window=gui_editor_return_window;if(window==1){gui_terminal_active=1;gui_terminal_minimized=0;}}}else {if(window==1){command_length=0;gui_terminal_history_length=0;gui_terminal_maximized=0;gui_terminal_minimized=0;}window=0;menu=0;gui_terminal_active=0;}}
    else if(window==4&&x>=wx+ww-86&&x<wx+ww-58&&y>=wy&&y<wy+28){window=0;gui_editor_minimized=1;}
    else if(window==4&&x>=wx+ww-58&&x<wx+ww-30&&y>=wy&&y<wy+28){gui_editor_maximized=!gui_editor_maximized;}
@@ -1963,12 +2124,21 @@ static void win_desktop(void){
            !((window==1&&gui_terminal_maximized)||(window==4&&gui_editor_maximized))){
     gui_dragging_window=window;gui_drag_last_x=x;gui_drag_last_y=y;
    }
-   else if(y<GUI_BAR_HEIGHT&&x>=280&&x<396&&(window==4||gui_editor_minimized)){if(window==4){window=0;gui_editor_minimized=1;}else{if(gui_terminal_active){gui_terminal_active=0;gui_terminal_minimized=1;}window=4;gui_editor_minimized=0;}menu=0;}
-   else if(y<GUI_BAR_HEIGHT&&x>=140&&x<272&&(window==1||gui_terminal_minimized)){if(window==4)gui_editor_minimized=1;if(gui_terminal_minimized){window=1;gui_terminal_active=1;gui_terminal_minimized=0;}else{window=0;gui_terminal_active=0;gui_terminal_minimized=1;}menu=0;}
    else if(y<GUI_BAR_HEIGHT&&x<140){if(window==4){gui_editor_minimized=1;window=0;}menu=!menu;if(menu)gui_menu_open();}
    gui_cursor_restore();gui_draw(menu,window);old_x=gui_mouse_x;old_y=gui_mouse_y;
   }
-  if(old_x!=gui_mouse_x||old_y!=gui_mouse_y){gui_cursor_restore();old_x=gui_mouse_x;old_y=gui_mouse_y;gui_cursor_draw();}
+  if(old_x!=gui_mouse_x||old_y!=gui_mouse_y){
+   gui_cursor_restore();old_x=gui_mouse_x;old_y=gui_mouse_y;gui_cursor_draw();
+   /* Dock magnification follows the pointer, at most every other tick. */
+   int key=gui_dock_hover_key(window);
+   if(key!=dock_key&&scheduler_ticks()>=dock_next){
+    dock_key=key;dock_next=scheduler_ticks()+2;
+    if(!gui_dragging_window)gui_dock_refresh(menu,window);
+   }
+  }else if(dock_key!=gui_dock_hover_key(window)&&scheduler_ticks()>=dock_next){
+   dock_key=gui_dock_hover_key(window);dock_next=scheduler_ticks()+2;
+   if(!gui_dragging_window)gui_dock_refresh(menu,window);
+  }
   if ((scheduler_ticks() % 100) == 0) { gui_cursor_restore(); gui_clock_draw(); gui_cursor_draw(); }
   if(!gui_netsurf_active&&(inb(0x64)&1)&&!(inb(0x64)&0x20)){
    char key=read_key();
