@@ -56,3 +56,17 @@ pref("network.http.http3.enable", false);
 pref("network.trr.mode", 5);
 pref("network.captive-portal-service.enabled", false);
 pref("network.connectivity-service.enabled", false);
+
+// Every Linux thread is a maiOs kernel task (MAIOS_TASK_LIMIT). Firefox's
+// per-site processes each start dozens of threads; past the limit clone()
+// fails and new processes crash. Keep the process and thread count small.
+pref("fission.autostart", false);
+pref("dom.ipc.processCount", 2);
+pref("dom.ipc.processCount.webIsolated", 1);
+pref("extensions.webextensions.remote", false);
+pref("browser.tabs.remote.separatePrivilegedContentProcess", false);
+pref("browser.tabs.remote.separatePrivilegedMozillaWebContentProcess", false);
+pref("media.rdd-process.enabled", false);
+pref("media.utility-process.enabled", false);
+pref("layout.css.stylo-threads", 2);
+pref("image.multithreaded_decoding.limit", 1);

@@ -36,7 +36,8 @@ int memory_copy_from_user(void *destination, uint64_t source, size_t length);
 int memory_copy_to_user(uint64_t destination, const void *source, size_t length);
 uint64_t memory_current_address_space(void);
 uint64_t memory_kernel_address_space(void);
-int memory_handle_user_write_fault(uint64_t address);
+/* User page fault: lazily reserved page (not present) or copy-on-write. */
+int memory_handle_user_write_fault(uint64_t address, uint64_t error);
 int memory_create_address_space(uint64_t *address_space);
 int memory_clone_address_space(uint64_t *address_space);
 void memory_switch_address_space(uint64_t address_space);

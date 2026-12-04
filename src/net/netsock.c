@@ -67,35 +67,6 @@ typedef struct {
     ns_datagram_t queue[NS_UDP_QUEUE];
 } ns_udp_t;
 
-extern void maios_linux_console_write(const char *text, size_t length);
-static unsigned int claude_traces;
-static void claude_trace(const char *what, uint32_t ip, uint16_t port, int value)
-{
-    if (claude_traces++ > 300) return;
-    char line[96]; size_t n = 0;
-    const char *prefix = "CLAUDEDBG udp ";
-    while (*prefix) line[n++] = *prefix++;
-    while (*what) line[n++] = *what++;
-    line[n++] = ' ';
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        unsigned int octet = (ip >> shift) & 255u;
-        if (octet >= 100) line[n++] = (char)('0' + octet / 100);
-        if (octet >= 10) line[n++] = (char)('0' + octet / 10 % 10);
-        line[n++] = (char)('0' + octet % 10);
-        line[n++] = shift ? '.' : ':';
-    }
-    char digits[12]; int d = 0; unsigned int v = port;
-    do { digits[d++] = (char)('0' + v % 10); v /= 10; } while (v);
-    while (d) line[n++] = digits[--d];
-    line[n++] = ' ';
-    if (value < 0) { line[n++] = '-'; value = -value; }
-    v = (unsigned int)value; d = 0;
-    do { digits[d++] = (char)('0' + v % 10); v /= 10; } while (v);
-    while (d) line[n++] = digits[--d];
-    line[n++] = '\n';
-    maios_linux_console_write(line, n);
-}
-
 static ns_tcp_t tcp[NS_TCP_COUNT];
 static ns_udp_t udp[NS_UDP_COUNT];
 static uint16_t next_port = NS_PORT_FIRST;
@@ -377,9 +348,8 @@ static void udp_input(uint32_t source, const uint8_t *datagram, uint16_t length)
     for (unsigned int i = 0; i < NS_UDP_COUNT; ++i) {
         ns_udp_t *u = &udp[i];
         if (!u->used || u->local_port != destination_port) continue;
-        if (u->connected && (u->peer_ip != source || u->peer_port != source_port)) { claude_trace("drop-peer", source, source_port, destination_port); return; }
-        if (u->count == NS_UDP_QUEUE || udp_length - 8u > NS_UDP_PAYLOAD) { claude_trace("drop-full", source, source_port, u->count); return; }
-        claude_trace("queued", source, destination_port, udp_length - 8);
+        if (u->connected && (u->peer_ip != source || u->peer_port != source_port)) return;
+        if (u->count == NS_UDP_QUEUE || udp_length - 8u > NS_UDP_PAYLOAD) return;
         ns_datagram_t *entry = &u->queue[(u->head + u->count) % NS_UDP_QUEUE];
         entry->address = source;
         entry->port = source_port;
@@ -388,7 +358,6 @@ static void udp_input(uint32_t source, const uint8_t *datagram, uint16_t length)
         ++u->count;
         return;
     }
-    claude_trace("no-socket", source, destination_port, udp_length);
 }
 
 int netsock_input(uint32_t source, uint8_t protocol, const uint8_t *payload, uint16_t length)
@@ -634,9 +603,8 @@ int netsock_udp_send(int handle, uint32_t address, uint16_t port,
         port = u->peer_port;
     }
     if (length > NS_UDP_PAYLOAD) return -NS_EMSGSIZE;
-    int ok = net_udp_send(local_address(), address, u->local_port, port, data, length);
-    claude_trace(ok ? "sent" : "send-fail", address, u->local_port, length);
-    return ok ? (int)length : -NS_ENOMEM;
+    return net_udp_send(local_address(), address, u->local_port, port, data, length)
+        ? (int)length : -NS_ENOMEM;
 }
 
 int netsock_udp_recv(int handle, uint8_t *data, uint32_t capacity, uint32_t *address,

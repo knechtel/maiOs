@@ -245,8 +245,13 @@ linux_exception_common:
     jne .Linspect_user_exception
     pushq %rax
     movq 16(%rsp), %rax
+    andq $13, %rax                  /* present, user and reserved-bit flags */
+    cmpq $4, %rax                   /* not-present user page: maybe lazily reserved */
+    je 1f
+    movq 16(%rsp), %rax
     andq $15, %rax
     cmpq $7, %rax                   /* present user page, write, valid PTE */
+1:
     popq %rax
     je .Ltry_cow_fault
 .Linspect_user_exception:
@@ -279,6 +284,7 @@ linux_exception_common:
     pushq %r11
     pushq %r12
     movq %rsp, %r12
+    movq 88(%r12), %rsi             /* page-fault error code (after 10 pushes) */
     andq $-16, %rsp
     subq $512, %rsp
     fxsave (%rsp)

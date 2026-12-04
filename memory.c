@@ -12,6 +12,10 @@
 #define PAGE_PREPARING 0x800ull
 #define PAGE_COW (1ull << 52)
 #define PAGE_COW_WRITABLE (1ull << 53)
+/* Reserved pages that may be touched: a zero page is allocated on first access
+ * (page fault, or a kernel copy to/from user memory). */
+#define PAGE_LAZY (1ull << 54)
+#define PAGE_LAZY_WRITABLE (1ull << 55)
 #define PAGE_ADDRESS 0x000ffffffffff000ull
 #define IDENTITY_MAPPED_MEMORY_LIMIT 0x100000000ull
 #define FREE_PAGE_CAPACITY (IDENTITY_MAPPED_MEMORY_LIMIT / PAGE_SIZE)
@@ -322,6 +326,21 @@ static uint64_t *user_pte(uint64_t virtual_address, int create)
     return &pt[pt_index];
 }
 
+/* Gives a lazily reserved page its zero-filled physical page. */
+static int materialize_lazy(uint64_t *entry, uint64_t virtual_address, int write)
+{
+    uint64_t mapping = *entry;
+    if ((mapping & PAGE_PRESENT) || !(mapping & PAGE_USER) || !(mapping & PAGE_RESERVED) ||
+        !(mapping & PAGE_LAZY) || (mapping & PAGE_ADDRESS)) return 0;
+    if (write && !(mapping & PAGE_LAZY_WRITABLE)) return 0;
+    uint64_t physical = memory_alloc_page();
+    if (!physical) return 0;
+    *entry = physical | PAGE_PRESENT | PAGE_USER | PAGE_RESERVED |
+             ((mapping & PAGE_LAZY_WRITABLE) ? PAGE_WRITABLE : 0);
+    __asm__ volatile("invlpg (%0)" : : "r"((uintptr_t)virtual_address) : "memory");
+    return 1;
+}
+
 static int make_private(uint64_t *entry, uint64_t virtual_address)
 {
     if (!(*entry & PAGE_COW)) return 1;
@@ -351,11 +370,14 @@ static int make_private(uint64_t *entry, uint64_t virtual_address)
     return 1;
 }
 
-int memory_handle_user_write_fault(uint64_t address)
+int memory_handle_user_write_fault(uint64_t address, uint64_t error)
 {
-    uint64_t *entry = user_pte(address, 0);
+    uint64_t page = address & ~(PAGE_SIZE - 1);
+    uint64_t *entry = user_pte(page, 0);
+    if (!entry) return 0;
+    if (!(error & 1u)) return materialize_lazy(entry, page, (error & 2u) != 0);
     const uint64_t required = PAGE_PRESENT | PAGE_USER | PAGE_COW | PAGE_COW_WRITABLE;
-    return entry && (*entry & required) == required && make_private(entry, address);
+    return (*entry & required) == required && make_private(entry, page);
 }
 
 int memory_map_user_page(uint64_t virtual_address, uint64_t physical_address,
@@ -463,6 +485,7 @@ int memory_load_to_user(uint64_t destination, const void *source, size_t length)
     while (length) {
         uint64_t virtual_page = destination & ~(PAGE_SIZE - 1);
         uint64_t *entry = user_pte(virtual_page, 0);
+        if (entry && !(*entry & PAGE_PRESENT)) (void)materialize_lazy(entry, virtual_page, 1);
         if (!entry || !(*entry & PAGE_PRESENT) || !(*entry & PAGE_USER) ||
             !make_private(entry, virtual_page)) return 0;
         size_t offset = (size_t)(destination & (PAGE_SIZE - 1));
@@ -521,25 +544,15 @@ int memory_protect_user(uint64_t address, size_t length, int protection)
     for (uint64_t current = address; current < end; current += PAGE_SIZE)
         if (!memory_user_page_mapped(current)) return 0;
 
-    if (protection) {
-        for (uint64_t current = address; current < end; current += PAGE_SIZE) {
-            uint64_t *entry = user_pte(current, 0);
-            if (!(*entry & PAGE_RESERVED) || (*entry & PAGE_ADDRESS)) continue;
-            uint64_t physical = memory_alloc_page();
-            if (!physical) {
-                for (uint64_t rollback = address; rollback < current; rollback += PAGE_SIZE) {
-                    uint64_t *pending = user_pte(rollback, 0);
-                    if (!(*pending & PAGE_PREPARING)) continue;
-                    memory_free_page(*pending & PAGE_ADDRESS);
-                    *pending = PAGE_USER | PAGE_RESERVED;
-                }
-                return 0;
-            }
-            *entry |= physical | PAGE_PREPARING;
-        }
-    }
     for (uint64_t current = address; current < end; current += PAGE_SIZE) {
         uint64_t *entry = user_pte(current, 0);
+        if ((*entry & PAGE_RESERVED) && !(*entry & PAGE_ADDRESS)) {
+            /* Never touched: just record what a first access may do. */
+            *entry &= ~(PAGE_LAZY | PAGE_LAZY_WRITABLE | PAGE_PRESENT);
+            if (protection) *entry |= PAGE_LAZY | ((protection & 2) ? PAGE_LAZY_WRITABLE : 0);
+            __asm__ volatile("invlpg (%0)" : : "r"((uintptr_t)current) : "memory");
+            continue;
+        }
         if (*entry & PAGE_RESERVED) {
             if (protection) *entry |= PAGE_PRESENT;
             else *entry &= ~PAGE_PRESENT;
@@ -562,6 +575,7 @@ static int user_copy(void *kernel_buffer, uint64_t user_address, size_t length,
     while (length) {
         uint64_t virtual_page = user_address & ~(PAGE_SIZE - 1);
         uint64_t *entry = user_pte(virtual_page, 0);
+        if (entry && !(*entry & PAGE_PRESENT)) (void)materialize_lazy(entry, virtual_page, to_user);
         if (!entry || !(*entry & PAGE_PRESENT) || !(*entry & PAGE_USER)) return 0;
         if (to_user && !(*entry & PAGE_WRITABLE) &&
             (!(*entry & PAGE_COW_WRITABLE) || !make_private(entry, virtual_page))) return 0;

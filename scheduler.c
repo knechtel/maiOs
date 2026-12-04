@@ -207,6 +207,13 @@ int task_create_linux_user(const uint64_t registers[15], uint64_t rip,
         id = (int)i;
         break;
     }
+    if (id < 0) {
+        /* Every Linux thread is a task; say so instead of failing silently. */
+        extern void maios_linux_console_write(const char *text, size_t length);
+        static unsigned int reported;
+        static const char message[] = "maiOS: limite de tarefas atingido (MAIOS_TASK_LIMIT)\n";
+        if (reported++ < 4) maios_linux_console_write(message, sizeof(message) - 1);
+    }
     if (flags & 0x200) __asm__ volatile("sti" : : : "memory");
     return id;
 }

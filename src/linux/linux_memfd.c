@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "linux_memfd.h"
+#include "linux_compat.h"
 #include "memory.h"
 #include "scheduler.h"
 
@@ -137,7 +138,11 @@ int64_t linux_memfd_create(uint64_t user_name, uint64_t flags)
     if (!table) return -9;
     unsigned int fd = MEMFD_FIRST;
     while (fd < MEMFD_ALIAS_FIRST && table[fd]) ++fd;
-    if (fd == MEMFD_ALIAS_FIRST) return -24;
+    static unsigned int fd_reported, object_reported;
+    if (fd == MEMFD_ALIAS_FIRST) {
+        linux_report_limit("descritores memfd do processo (MEMFD_COUNT)", &fd_reported);
+        return -24;
+    }
     for (unsigned int i = 0; i < MEMFD_COUNT; ++i) {
         if (memfds[i].used && !reclaim_memfd(&memfds[i])) continue;
         memfds[i].used = 1;
@@ -147,6 +152,7 @@ int64_t linux_memfd_create(uint64_t user_name, uint64_t flags)
         else memfds[i].seals = flags & MEMFD_ALLOW_SEALING ? 0 : MEMFD_SEAL_SEAL;
         return fd;
     }
+    linux_report_limit("objetos memfd (MEMFD_COUNT)", &object_reported);
     return -24;
 }
 
@@ -253,6 +259,9 @@ int64_t linux_memfd_ftruncate(uint64_t fd, int64_t length)
     int index = memfd_index(fd);
     if (index < 0) return -9;
     if (memfd_is_readonly(fd)) return -22;
+    static unsigned int size_reported;
+    if ((uint64_t)length > MEMFD_MAX_SIZE && length >= 0)
+        linux_report_limit("tamanho de memfd (MEMFD_MAX_PAGES)", &size_reported);
     if (length < 0 || (uint64_t)length > MEMFD_MAX_SIZE) return -22;
     linux_memfd_t *file = &memfds[index];
     if (((uint64_t)length < file->size && (file->seals & MEMFD_SEAL_SHRINK)) ||

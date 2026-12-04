@@ -1157,6 +1157,17 @@ static int64_t linux_select_ready(uint64_t nfds, uint64_t read_set,
 extern int64_t maios_realtime_offset(void);
 extern int64_t maios_display_syscall(uint64_t number, uint64_t argument, uint64_t timeout);
 
+/* close() for any kind of descriptor. */
+static int64_t linux_close_any(uint64_t fd)
+{
+    if (eventfd_index(fd) >= 0) return eventfd_close(fd);
+    if (epoll_index(fd) >= 0) return epoll_close_linux(fd);
+    if (linux_memfd_fd_valid(fd)) return linux_memfd_close(fd);
+    if (linux_socket_fd_valid(fd)) return linux_socket_close(fd);
+    if (linux_pty_fd_valid(fd)) return linux_pty_close(fd);
+    return linux_fs_close(fd);
+}
+
 int64_t linux_syscall_dispatch(uint64_t *saved_registers)
 {
     if (maios_background_ssh_should_exit()) {
@@ -1209,6 +1220,7 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
     }
     if (nr == 59) {
         int64_t result = linux_elf_execve(a1, a2, a3, saved_registers);
+        if (result == 0) linux_fs_exec_close();
         if (result == 0) linux_vfork_complete(task_current_id());
         return result;
     }
@@ -1509,6 +1521,8 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
         }
         if (slot == MAIOS_TASK_LIMIT) {
             scheduler_critical_leave();
+            static unsigned int reported;
+            linux_report_limit("tarefas para novas threads (MAIOS_TASK_LIMIT)", &reported);
             linux_trace_thread_clone(a1, -11);
             return -11;
         }
@@ -1812,13 +1826,16 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
     if (nr == 290) return eventfd_create(a1, a2);
     int event = eventfd_index(a1);
     if (event >= 0 && (nr == 0 || nr == 1)) return eventfd_io(event, a2, a3, nr == 1);
-    if (nr == 3) {
-        if (event >= 0) return eventfd_close(a1);
-        if (epoll_index(a1) >= 0) return epoll_close_linux(a1);
-        if (linux_memfd_fd_valid(a1)) return linux_memfd_close(a1);
-        if (linux_socket_fd_valid(a1)) return linux_socket_close(a1);
-        if (linux_pty_fd_valid(a1)) return linux_pty_close(a1);
-        return linux_fs_close(a1);
+    if (nr == 3) return linux_close_any(a1);
+    if (nr == 436) { /* close_range(first, last, flags) */
+        const uint64_t close_range_unshare = 2u, close_range_cloexec = 4u;
+        if ((a3 & ~(close_range_unshare | close_range_cloexec)) || a1 > a2) return -22;
+        uint64_t last = a2 > 1023u ? 1023u : a2;
+        for (uint64_t fd = a1; fd <= last; ++fd) {
+            if (a3 & close_range_cloexec) linux_fs_set_cloexec(fd); /* files only */
+            else (void)linux_close_any(fd);
+        }
+        return 0;
     }
     if (nr == 32) {
         if (linux_memfd_fd_valid(a1)) return linux_memfd_dup_min(a1, 0);
@@ -1970,8 +1987,12 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
         }
         if (cached_file) {
             /* already mapped */
-        } else if (anonymous && !a3) {
+        } else if (anonymous) {
+            /* Physical pages arrive on first touch (memory_protect_user only
+             * records the permissions of untouched reserved pages): thread
+             * stacks and allocator arenas are mostly never used. */
             if (!memory_reserve_user(address, (size_t)length)) return -12;
+            if (a3) (void)memory_protect_user(address, (size_t)length, (int)a3);
         } else if (shared_memfd) {
             int64_t result = linux_memfd_map_shared(a5, a6, address, length,
                                                      (a3 & 2u) != 0);
@@ -2163,4 +2184,15 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
         ++linux_enosys_trace_count;
     }
     return -LINUX_ENOSYS;
+}
+
+void linux_report_limit(const char *what, unsigned int *reported)
+{
+    if ((*reported)++ >= 3) return;
+    static const char prefix[] = "maiOS: limite atingido: ";
+    maios_linux_console_write(prefix, sizeof(prefix) - 1);
+    size_t length = 0;
+    while (what[length]) ++length;
+    maios_linux_console_write(what, length);
+    maios_linux_console_write("\n", 1);
 }

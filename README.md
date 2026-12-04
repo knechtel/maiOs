@@ -58,8 +58,15 @@ de syscalls inclui memória (`brk`, `mmap` anônimo e de arquivo, `mprotect`,
 setas e um subconjunto ANSI. O Vim 9.2 do Arch foi testado no console serial
 do QEMU, incluindo a gravação de um arquivo. A ABI Linux continua incompleta.
 Para programas Linux, `/tmp` é um tmpfs em memória (até 512 MiB): arquivos ali
-não tocam o ext4 e somem no reboot. O perfil do Firefox fica em
-`/tmp/firefox-profile`, então ele é recriado a cada boot.
+não tocam o ext4 e duram uma sessão Linux (o programa iniciado pelo shell ou
+pelo desktop e seus filhos). O perfil do Firefox fica em `/tmp/firefox-profile`,
+então ele é recriado a cada vez que o Firefox é aberto.
+Programas Linux têm rede IPv4: sockets TCP (vários simultâneos, não
+bloqueantes) e UDP usam portas 40000-48999, e o resolvedor do glibc lê um
+`/etc/resolv.conf` gerado com o DNS do kernel. Não há IPv6 nem loopback.
+`/dev/urandom` e `/dev/random` existem. Arquivos ext4 abertos só para leitura
+ficam num cache de páginas compartilhado (mapeado copy-on-write), e `mmap`
+anônimo recebe páginas físicas só no primeiro acesso.
 `make run` configura 256 MiB para o pool de páginas de usuário.
 
 Para gravar várias linhas, use `write NOME`, digite o conteúdo e finalize com um

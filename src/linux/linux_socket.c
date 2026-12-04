@@ -6,6 +6,7 @@
 #include "memory.h"
 #include "net.h"
 #include "netsock.h"
+#include "linux_compat.h"
 #include "scheduler.h"
 
 #define SOCKET_FD_FIRST 64u
@@ -224,12 +225,16 @@ static unsigned int socket_free_fd(unsigned int task, uint64_t minimum)
 
 static int socket_allocate(void)
 {
+    static unsigned int fd_reported, object_reported;
     unsigned int task = task_linux_files_group(task_current_id());
     if (task >= MAIOS_TASK_LIMIT) return -1;
     for (unsigned int i = 0; i < SOCKET_COUNT; ++i) {
         if (sockets[i].state == SOCKET_FREE) {
             unsigned int fd = socket_free_fd(task, SOCKET_FD_FIRST);
-            if (fd == SOCKET_FD_LIMIT) return -1;
+            if (fd == SOCKET_FD_LIMIT) {
+                linux_report_limit("descritores de socket do processo", &fd_reported);
+                return -1;
+            }
             sockets[i] = (linux_socket_t){0};
             sockets[i].state = SOCKET_CREATED;
             sockets[i].type = SOCK_STREAM;
@@ -239,6 +244,7 @@ static int socket_allocate(void)
             return (int)fd;
         }
     }
+    linux_report_limit("sockets no sistema (SOCKET_COUNT)", &object_reported);
     return -1;
 }
 

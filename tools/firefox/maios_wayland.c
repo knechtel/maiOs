@@ -16,7 +16,7 @@
 #include "xdg-shell-server-protocol.h"
 #include "../../src/linux/maios_display.h"
 
-enum { SURFACE_WIDTH = MAIOS_FIREFOX_WIDTH, SURFACE_HEIGHT = MAIOS_FIREFOX_HEIGHT, MAX_SURFACES = 16, MAX_FRAMES = 16 };
+enum { SURFACE_WIDTH = MAIOS_FIREFOX_WIDTH, SURFACE_HEIGHT = MAIOS_FIREFOX_HEIGHT, MAX_SURFACES = 128, MAX_FRAMES = 16 };
 typedef struct { uint32_t events; uint64_t data; } __attribute__((packed)) epoll_abi_event_t;
 typedef struct { uint64_t pixels; uint32_t stride, x, y, width, height; } display_update_t;
 
@@ -32,12 +32,22 @@ typedef struct surface {
     int configured, mapped, attached, synchronized, above_parent;
     int width, height;
     int32_t x, y, pending_x, pending_y;
+    uint32_t *pixels; /* SURFACE_WIDTH x SURFACE_HEIGHT copy, allocated on first buffer */
+    struct wl_resource *popup;  /* xdg_popup role: drawn above its parent */
+    int32_t geometry_x, geometry_y; /* xdg_surface window geometry origin */
+    int32_t popup_x, popup_y, popup_width, popup_height; /* parent-geometry relative */
 } surface_t;
+
+typedef struct {
+    int32_t width, height;
+    int32_t anchor_x, anchor_y, anchor_width, anchor_height;
+    uint32_t anchor, gravity, constraint;
+    int32_t offset_x, offset_y;
+} positioner_t;
 
 static struct wl_display *display;
 static surface_t surfaces[MAX_SURFACES];
 static uint32_t frame[SURFACE_WIDTH * SURFACE_HEIGHT];
-static uint32_t surface_pixels[MAX_SURFACES][SURFACE_WIDTH * SURFACE_HEIGHT];
 static uint32_t serial_number = 1;
 static int browser_status;
 static pid_t browser_pid = -1;
@@ -212,6 +222,7 @@ static void surface_resource_destroy(struct wl_resource *resource)
     if (surface->subsurface) wl_resource_set_user_data(surface->subsurface, NULL);
     if (surface->xdg_surface) wl_resource_set_user_data(surface->xdg_surface, NULL);
     if (surface->toplevel) wl_resource_set_user_data(surface->toplevel, NULL);
+    if (surface->popup) wl_resource_set_user_data(surface->popup, NULL);
     struct input_binding *pointer;
     wl_list_for_each(pointer, &pointers, link)
         if (pointer->focus == resource) pointer->focus = NULL;
@@ -224,6 +235,7 @@ static void surface_resource_destroy(struct wl_resource *resource)
         child->parent = NULL;
     }
     int was_visible = visible_toplevel() == surface;
+    free(surface->pixels);
     *surface = (surface_t){0};
     if (was_visible) {
         update_keyboard_focus();
@@ -319,11 +331,17 @@ static void apply_buffer(surface_t *surface)
         if (width > 0 && width <= 2048 && height > 0 && height <= 2048 &&
             stride >= width * 4 &&
             (format == WL_SHM_FORMAT_ARGB8888 || format == WL_SHM_FORMAT_XRGB8888)) {
+            if (!surface->pixels)
+                surface->pixels = malloc((size_t)SURFACE_WIDTH * SURFACE_HEIGHT * sizeof(uint32_t));
+            if (!surface->pixels) {
+                wl_buffer_send_release(buffer);
+                return;
+            }
             surface->width = width < SURFACE_WIDTH ? width : SURFACE_WIDTH;
             surface->height = height < SURFACE_HEIGHT ? height : SURFACE_HEIGHT;
             wl_shm_buffer_begin_access(shm);
             const uint8_t *pixels = wl_shm_buffer_get_data(shm);
-            uint32_t *copy = surface_pixels[surface - surfaces];
+            uint32_t *copy = surface->pixels;
             for (int y = 0; y < surface->height; ++y) {
                 memcpy(copy + y * SURFACE_WIDTH, pixels + (size_t)y * stride,
                        (size_t)surface->width * sizeof(*copy));
@@ -345,7 +363,7 @@ static void draw_surface_tree(surface_t *surface, int64_t x, int64_t y, uint32_t
     wl_list_for_each(child, &surface->children, sibling)
         if (!child->above_parent) draw_surface_tree(child, x + child->x, y + child->y, timestamp);
 
-    const uint32_t *pixels = surface_pixels[surface - surfaces];
+    const uint32_t *pixels = surface->pixels;
     for (int row = 0; row < surface->height; ++row) {
         if (y + row < 0 || y + row >= SURFACE_HEIGHT) continue;
         for (int col = 0; col < surface->width; ++col) {
@@ -407,6 +425,12 @@ static void surface_commit(struct wl_client *client, struct wl_resource *resourc
         child->x = child->pending_x;
         child->y = child->pending_y;
     }
+    if (surface->popup && !surface->configured) {
+        surface->configured = 1;
+        xdg_popup_send_configure(surface->popup, surface->popup_x, surface->popup_y,
+                                 surface->popup_width, surface->popup_height);
+        xdg_surface_send_configure(surface->xdg_surface, ++serial_number);
+    }
     if (surface->toplevel && !surface->configured) {
         surface->configured = 1;
         uint32_t serial = ++serial_number;
@@ -430,7 +454,11 @@ static void compositor_create_surface(struct wl_client *client,
     surface_t *surface = NULL;
     for (unsigned int i = 0; i < MAX_SURFACES; ++i)
         if (!surfaces[i].resource) { surface = &surfaces[i]; break; }
-    if (!surface) { wl_client_post_no_memory(client); return; }
+    if (!surface) {
+        fprintf(stderr, "maiOS Wayland: sem superficies livres (MAX_SURFACES=%u)\n", MAX_SURFACES);
+        wl_client_post_no_memory(client);
+        return;
+    }
     struct wl_resource *created = wl_resource_create(client, &wl_surface_interface, 4, id);
     if (!created) { wl_client_post_no_memory(client); return; }
     *surface = (surface_t){ .resource = created };
@@ -816,12 +844,42 @@ static void deliver_character(uint32_t character)
     }
 }
 
+/* Topmost mapped popup in the tree that contains the frame point. */
+static surface_t *popup_at(surface_t *surface, int64_t origin_x, int64_t origin_y,
+                           int px, int py, int64_t *hit_x, int64_t *hit_y)
+{
+    surface_t *found = NULL, *child;
+    wl_list_for_each(child, &surface->children, sibling) {
+        if (!child->mapped) continue;
+        int64_t cx = origin_x + child->x, cy = origin_y + child->y;
+        surface_t *inner = popup_at(child, cx, cy, px, py, hit_x, hit_y);
+        if (inner) found = inner;
+        else if (child->popup && px >= cx && py >= cy &&
+                 px < cx + child->width && py < cy + child->height) {
+            found = child;
+            *hit_x = cx;
+            *hit_y = cy;
+        }
+    }
+    return found;
+}
+
 static void deliver_pointer(const struct maios_display_event *input)
 {
     surface_t *surface = visible_toplevel();
     struct wl_resource *focus = surface && input->x >= 0 && input->y >= 0
                                 ? surface->resource : NULL;
-    wl_fixed_t x = wl_fixed_from_int(input->x), y = wl_fixed_from_int(input->y);
+    int local_x = input->x, local_y = input->y;
+    if (focus) {
+        int64_t hit_x = 0, hit_y = 0;
+        surface_t *popup = popup_at(surface, 0, 0, input->x, input->y, &hit_x, &hit_y);
+        if (popup) {
+            focus = popup->resource;
+            local_x = input->x - (int)hit_x;
+            local_y = input->y - (int)hit_y;
+        }
+    }
+    wl_fixed_t x = wl_fixed_from_int(local_x), y = wl_fixed_from_int(local_y);
     struct input_binding *binding;
     wl_list_for_each(binding, &pointers, link) {
         struct wl_resource *resource = binding->resource;
@@ -875,12 +933,67 @@ static void bind_compositor(struct wl_client *client, void *data,
 static void xdg_wm_destroy(struct wl_client *client, struct wl_resource *resource)
 { (void)client; wl_resource_destroy(resource); }
 
+static void positioner_free(struct wl_resource *resource)
+{
+    free(wl_resource_get_user_data(resource));
+}
+static positioner_t *positioner_of(struct wl_resource *resource)
+{
+    return wl_resource_get_user_data(resource);
+}
+static void positioner_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h)
+{
+    (void)c;
+    if (w <= 0 || h <= 0) {
+        wl_resource_post_error(r, XDG_POSITIONER_ERROR_INVALID_INPUT, "invalid popup size");
+        return;
+    }
+    positioner_of(r)->width = w;
+    positioner_of(r)->height = h;
+}
+static void positioner_anchor_rect(struct wl_client *c, struct wl_resource *r,
+                                   int32_t x, int32_t y, int32_t w, int32_t h)
+{
+    (void)c;
+    if (w < 0 || h < 0) {
+        wl_resource_post_error(r, XDG_POSITIONER_ERROR_INVALID_INPUT, "invalid anchor rect");
+        return;
+    }
+    positioner_t *p = positioner_of(r);
+    p->anchor_x = x; p->anchor_y = y; p->anchor_width = w; p->anchor_height = h;
+}
+static void positioner_anchor(struct wl_client *c, struct wl_resource *r, uint32_t anchor)
+{ (void)c; positioner_of(r)->anchor = anchor; }
+static void positioner_gravity(struct wl_client *c, struct wl_resource *r, uint32_t gravity)
+{ (void)c; positioner_of(r)->gravity = gravity; }
+static void positioner_constraint(struct wl_client *c, struct wl_resource *r, uint32_t adjustment)
+{ (void)c; positioner_of(r)->constraint = adjustment; }
+static void positioner_offset(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y)
+{ (void)c; positioner_of(r)->offset_x = x; positioner_of(r)->offset_y = y; }
+static void positioner_reactive(struct wl_client *c, struct wl_resource *r)
+{ (void)c; (void)r; }
+static void positioner_parent_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h)
+{ (void)c; (void)r; (void)w; (void)h; }
+static void positioner_parent_configure(struct wl_client *c, struct wl_resource *r, uint32_t serial)
+{ (void)c; (void)r; (void)serial; }
+
+static const struct xdg_positioner_interface positioner_impl = {
+    .destroy = noop_destroy, .set_size = positioner_size,
+    .set_anchor_rect = positioner_anchor_rect, .set_anchor = positioner_anchor,
+    .set_gravity = positioner_gravity, .set_constraint_adjustment = positioner_constraint,
+    .set_offset = positioner_offset, .set_reactive = positioner_reactive,
+    .set_parent_size = positioner_parent_size, .set_parent_configure = positioner_parent_configure
+};
+
 static void xdg_positioner_create(struct wl_client *client, struct wl_resource *resource,
                                   uint32_t id)
 {
-    (void)resource;
-    struct wl_resource *positioner = wl_resource_create(client, &xdg_positioner_interface, 1, id);
-    if (positioner) wl_resource_set_implementation(positioner, NULL, NULL, NULL);
+    positioner_t *state = calloc(1, sizeof(*state));
+    if (!state) { wl_client_post_no_memory(client); return; }
+    struct wl_resource *positioner = wl_resource_create(client, &xdg_positioner_interface,
+                                                        wl_resource_get_version(resource), id);
+    if (!positioner) { free(state); wl_client_post_no_memory(client); return; }
+    wl_resource_set_implementation(positioner, &positioner_impl, state, positioner_free);
 }
 
 static void xdg_get_surface(struct wl_client *client, struct wl_resource *resource,
@@ -916,16 +1029,147 @@ static void xdg_surface_destroy(struct wl_client *client, struct wl_resource *re
 }
 
 static void xdg_get_toplevel(struct wl_client *client, struct wl_resource *resource, uint32_t id);
-static void xdg_get_popup(struct wl_client *client, struct wl_resource *resource, uint32_t id,
-                          struct wl_resource *parent, struct wl_resource *positioner)
+/* Absolute position of a surface inside the toplevel frame. */
+static void surface_origin(const surface_t *surface, int64_t *x, int64_t *y)
 {
-    (void)client; (void)id; (void)parent; (void)positioner;
-    wl_resource_post_error(resource, XDG_SURFACE_ERROR_DEFUNCT_ROLE_OBJECT,
-                           "maiOS compositor does not implement popups yet");
+    *x = *y = 0;
+    for (; surface && surface->parent; surface = surface->parent) {
+        *x += surface->x;
+        *y += surface->y;
+    }
+}
+
+/* xdg_positioner rules: anchor point on the anchor rectangle, gravity, offset,
+ * then slide back inside the screen when the client allows it. */
+static void place_popup(surface_t *popup, surface_t *parent, const positioner_t *p)
+{
+    int32_t ax = p->anchor_x + p->anchor_width / 2, ay = p->anchor_y + p->anchor_height / 2;
+    switch (p->anchor) {
+    case XDG_POSITIONER_ANCHOR_LEFT: case XDG_POSITIONER_ANCHOR_TOP_LEFT:
+    case XDG_POSITIONER_ANCHOR_BOTTOM_LEFT: ax = p->anchor_x; break;
+    case XDG_POSITIONER_ANCHOR_RIGHT: case XDG_POSITIONER_ANCHOR_TOP_RIGHT:
+    case XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT: ax = p->anchor_x + p->anchor_width; break;
+    default: break;
+    }
+    switch (p->anchor) {
+    case XDG_POSITIONER_ANCHOR_TOP: case XDG_POSITIONER_ANCHOR_TOP_LEFT:
+    case XDG_POSITIONER_ANCHOR_TOP_RIGHT: ay = p->anchor_y; break;
+    case XDG_POSITIONER_ANCHOR_BOTTOM: case XDG_POSITIONER_ANCHOR_BOTTOM_LEFT:
+    case XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT: ay = p->anchor_y + p->anchor_height; break;
+    default: break;
+    }
+    int32_t x = ax - p->width / 2, y = ay - p->height / 2;
+    switch (p->gravity) {
+    case XDG_POSITIONER_GRAVITY_LEFT: case XDG_POSITIONER_GRAVITY_TOP_LEFT:
+    case XDG_POSITIONER_GRAVITY_BOTTOM_LEFT: x = ax - p->width; break;
+    case XDG_POSITIONER_GRAVITY_RIGHT: case XDG_POSITIONER_GRAVITY_TOP_RIGHT:
+    case XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT: x = ax; break;
+    default: break;
+    }
+    switch (p->gravity) {
+    case XDG_POSITIONER_GRAVITY_TOP: case XDG_POSITIONER_GRAVITY_TOP_LEFT:
+    case XDG_POSITIONER_GRAVITY_TOP_RIGHT: y = ay - p->height; break;
+    case XDG_POSITIONER_GRAVITY_BOTTOM: case XDG_POSITIONER_GRAVITY_BOTTOM_LEFT:
+    case XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT: y = ay; break;
+    default: break;
+    }
+    x += p->offset_x;
+    y += p->offset_y;
+    /* Parent geometry origin inside the frame, to keep the popup on screen. */
+    int64_t px, py;
+    surface_origin(parent, &px, &py);
+    px += parent->geometry_x;
+    py += parent->geometry_y;
+    if (p->constraint & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X) {
+        if (px + x + p->width > SURFACE_WIDTH) x = (int32_t)(SURFACE_WIDTH - p->width - px);
+        if (px + x < 0) x = (int32_t)-px;
+    }
+    if (p->constraint & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y) {
+        if (py + y + p->height > SURFACE_HEIGHT) y = (int32_t)(SURFACE_HEIGHT - p->height - py);
+        if (py + y < 0) y = (int32_t)-py;
+    }
+    popup->popup_x = x;
+    popup->popup_y = y;
+    popup->popup_width = p->width;
+    popup->popup_height = p->height;
+    /* Surface position in parent-surface coordinates (both have geometry offsets). */
+    popup->x = popup->pending_x = parent->geometry_x + x - popup->geometry_x;
+    popup->y = popup->pending_y = parent->geometry_y + y - popup->geometry_y;
+}
+
+static void detach_popup(surface_t *surface)
+{
+    surface_t *root = surface;
+    while (root->parent) root = root->parent;
+    wl_list_remove(&surface->sibling);
+    wl_list_init(&surface->sibling);
+    surface->parent = NULL;
+    surface->popup = NULL;
+    surface->mapped = 0;
+    surface->configured = 0;
+    render_surface(root);
+}
+
+static void popup_destroy(struct wl_client *client, struct wl_resource *resource)
+{
+    (void)client;
+    surface_t *surface = wl_resource_get_user_data(resource);
+    if (surface) detach_popup(surface);
+    wl_resource_destroy(resource);
+}
+static void popup_grab(struct wl_client *c, struct wl_resource *r, struct wl_resource *seat,
+                       uint32_t serial)
+{ (void)c; (void)r; (void)seat; (void)serial; }
+static void popup_reposition(struct wl_client *client, struct wl_resource *resource,
+                             struct wl_resource *positioner, uint32_t token)
+{
+    (void)client;
+    surface_t *surface = wl_resource_get_user_data(resource);
+    if (!surface || !surface->parent) return;
+    place_popup(surface, surface->parent, positioner_of(positioner));
+    xdg_popup_send_repositioned(resource, token);
+    xdg_popup_send_configure(resource, surface->popup_x, surface->popup_y,
+                             surface->popup_width, surface->popup_height);
+    xdg_surface_send_configure(surface->xdg_surface, ++serial_number);
+}
+static const struct xdg_popup_interface popup_impl = {
+    .destroy = popup_destroy, .grab = popup_grab, .reposition = popup_reposition
+};
+
+static void xdg_get_popup(struct wl_client *client, struct wl_resource *resource, uint32_t id,
+                          struct wl_resource *parent_resource, struct wl_resource *positioner)
+{
+    surface_t *surface = wl_resource_get_user_data(resource);
+    surface_t *parent = parent_resource ? wl_resource_get_user_data(parent_resource) : NULL;
+    if (!surface) return;
+    if (!parent) {
+        wl_resource_post_error(resource, XDG_WM_BASE_ERROR_INVALID_POPUP_PARENT,
+                               "popups need a parent on maiOS");
+        return;
+    }
+    struct wl_resource *popup = wl_resource_create(client, &xdg_popup_interface,
+                                                   wl_resource_get_version(resource), id);
+    if (!popup) { wl_client_post_no_memory(client); return; }
+    wl_resource_set_implementation(popup, &popup_impl, surface, NULL);
+    surface->popup = popup;
+    surface->configured = 0;
+    surface->synchronized = 0;
+    /* Draw above the parent, after its other children. */
+    wl_list_remove(&surface->sibling);
+    surface->parent = parent;
+    surface->above_parent = 1;
+    wl_list_insert(parent->children.prev, &surface->sibling);
+    place_popup(surface, parent, positioner_of(positioner));
 }
 static void xdg_set_geometry(struct wl_client *client, struct wl_resource *resource,
                              int32_t x, int32_t y, int32_t width, int32_t height)
-{ (void)client; (void)resource; (void)x; (void)y; (void)width; (void)height; }
+{
+    (void)client; (void)width; (void)height;
+    surface_t *surface = wl_resource_get_user_data(resource);
+    if (!surface) return;
+    surface->geometry_x = x;
+    surface->geometry_y = y;
+}
 static void xdg_ack(struct wl_client *client, struct wl_resource *resource, uint32_t serial)
 { (void)client; (void)resource; (void)serial; }
 

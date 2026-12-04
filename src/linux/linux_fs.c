@@ -23,9 +23,14 @@
 #define LINUX_EIO 5
 #define LINUX_EISDIR 21
 #define LINUX_ENOTDIR 20
+/* File descriptors live in two ranges: 3-34 and 408-511. The numbers between
+ * belong to ptys (35-63), sockets (64-127), eventfd/epoll (128-143) and memfd
+ * (152-407); /dev/null uses 512+. FD_LIMIT bounds the per-process table. */
 #define FD_FIRST 3
-#define FD_COUNT 32
-#define FD_LIMIT (FD_FIRST + FD_COUNT)
+#define FD_LOW_END 35
+#define FD_HIGH_FIRST 408
+#define FD_LIMIT 512
+#define FD_COUNT ((FD_LOW_END - FD_FIRST) + (FD_LIMIT - FD_HIGH_FIRST))
 /* Open file objects shared by all processes (descriptor entries are uint8_t,
  * with UINT8_MAX reserved for /dev/null). Firefox and its child processes
  * together keep far more than one process's 32 descriptors open. */
@@ -108,6 +113,7 @@ static linux_file_t files[FILE_OBJECT_COUNT];
 static uint16_t file_refs[FILE_OBJECT_COUNT];
 static uint8_t file_fds[MAIOS_TASK_LIMIT][FD_LIMIT];
 static uint8_t devnull_fds[MAIOS_TASK_LIMIT][DEVNULL_COUNT];
+static uint8_t file_cloexec[MAIOS_TASK_LIMIT][FD_LIMIT]; /* FD_CLOEXEC per descriptor */
 static char executable_paths[MAIOS_TASK_LIMIT][128];
 
 static unsigned int files_group(void)
@@ -426,6 +432,7 @@ static int release_file(unsigned int index)
 void linux_fs_process_reset(void)
 {
     memset(file_fds, 0, sizeof(file_fds));
+    memset(file_cloexec, 0, sizeof(file_cloexec));
     memset(file_refs, 0, sizeof(file_refs));
     memset(devnull_fds, 0, sizeof(devnull_fds));
     memset(executable_paths, 0, sizeof(executable_paths));
@@ -448,6 +455,7 @@ void linux_fs_process_fork(unsigned int parent, unsigned int child)
     for (unsigned int i = 0; i < FD_LIMIT; ++i) {
         uint8_t entry = file_fds[source][i];
         file_fds[target][i] = entry;
+        file_cloexec[target][i] = file_cloexec[source][i];
         if (entry && entry != FD_DEVNULL) ++file_refs[entry - 1u];
     }
     memcpy(devnull_fds[target], devnull_fds[source], sizeof(devnull_fds[0]));
@@ -469,22 +477,52 @@ void linux_fs_process_exit(unsigned int group, int last_group_reference)
 
 static int find_file_slot(unsigned int group, unsigned int *descriptor)
 {
+    static unsigned int fd_reported, object_reported;
     if (group >= MAIOS_TASK_LIMIT) return -1;
     unsigned int fd = FD_FIRST;
     while (fd < FD_LIMIT &&
-           (file_fds[group][fd] || linux_socket_fd_valid(fd) || linux_memfd_fd_valid(fd))) ++fd;
-    if (fd == FD_LIMIT) return -1;
+           (file_fds[group][fd] || linux_socket_fd_valid(fd) || linux_memfd_fd_valid(fd)))
+        fd = fd + 1 == FD_LOW_END ? FD_HIGH_FIRST : fd + 1;
+    if (fd == FD_LIMIT) {
+        if (!fd_reported) { /* show what the process holds, once */
+            extern void maios_linux_console_write(const char *text, size_t length);
+            unsigned int counts[4] = {0}; /* file, /dev/null, socket, memfd */
+            for (unsigned int i = FD_FIRST; i < FD_LIMIT; i = i + 1 == FD_LOW_END ? FD_HIGH_FIRST : i + 1) {
+                uint8_t entry = file_fds[group][i];
+                if (entry == FD_DEVNULL) ++counts[1];
+                else if (entry) ++counts[0];
+                else if (linux_socket_fd_valid(i)) ++counts[2];
+                else if (linux_memfd_fd_valid(i)) ++counts[3];
+            }
+            char line[96];
+            size_t n = 0;
+            const char *labels[4] = {" arquivos=", " devnull=", " sockets=", " memfd="};
+            for (unsigned int k = 0; k < 4; ++k) {
+                for (const char *c = labels[k]; *c; ++c) line[n++] = *c;
+                char digits[8]; int d = 0; unsigned int v = counts[k];
+                do { digits[d++] = (char)('0' + v % 10); v /= 10; } while (v);
+                while (d) line[n++] = digits[--d];
+            }
+            line[n++] = '\n';
+            maios_linux_console_write("  ocupacao:", 11);
+            maios_linux_console_write(line, n);
+        }
+        linux_report_limit("descritores de arquivo do processo (FD_COUNT)", &fd_reported);
+        return -1;
+    }
     for (unsigned int index = 0; index < FILE_OBJECT_COUNT; ++index) {
         if (files[index].used) continue;
         *descriptor = fd;
         return (int)index;
     }
+    linux_report_limit("arquivos abertos no sistema (FILE_OBJECT_COUNT)", &object_reported);
     return -1;
 }
 
 static int publish_file(unsigned int group, unsigned int descriptor, unsigned int index)
 {
     file_fds[group][descriptor] = (uint8_t)(index + 1u);
+    file_cloexec[group][descriptor] = (files[index].flags & 0x80000u) != 0; /* O_CLOEXEC */
     file_refs[index] = 1;
     return (int)descriptor;
 }
@@ -799,6 +837,7 @@ int64_t linux_fs_close(uint64_t fd)
         return fd < 3 ? 0 : -LINUX_EBADF;
     uint8_t entry = file_fds[group][fd];
     file_fds[group][fd] = 0;
+    file_cloexec[group][fd] = 0;
     return entry == FD_DEVNULL || release_file(entry - 1u) ? 0 : -LINUX_EIO;
 }
 
@@ -817,6 +856,7 @@ int64_t linux_fs_dup_to(uint64_t source, uint64_t target)
     else if (linux_pty_fd_valid(target)) (void)linux_pty_close(target);
     else (void)linux_fs_close(target);
     file_fds[group][target] = entry;
+    file_cloexec[group][target] = 0; /* dup2 clears FD_CLOEXEC on the new descriptor */
     return (int64_t)target;
 }
 
@@ -1077,7 +1117,13 @@ int64_t linux_fs_fcntl(uint64_t fd, uint64_t command, uint64_t argument)
 {
     linux_file_t *file = get_file(fd);
     if (!file) return fd < 3 ? 0 : -LINUX_EBADF;
-    if (command == 1 || command == 2) return 0; /* F_GETFD/F_SETFD */
+    unsigned int group = files_group();
+    if (command == 1) /* F_GETFD */
+        return group < MAIOS_TASK_LIMIT && fd < FD_LIMIT ? file_cloexec[group][fd] : 0;
+    if (command == 2) { /* F_SETFD */
+        if (group < MAIOS_TASK_LIMIT && fd < FD_LIMIT) file_cloexec[group][fd] = (argument & 1u) != 0;
+        return 0;
+    }
     if (command == 3) return (file->readable ? 0 : O_WRONLY) |
                                 (file->writable ? O_RDWR : 0); /* F_GETFL */
     if (command == 4) return 0; /* F_SETFL */
@@ -1090,6 +1136,20 @@ int64_t linux_fs_fcntl(uint64_t fd, uint64_t command, uint64_t argument)
     }
     if (command == 6 || command == 7 || command == 37 || command == 38) return 0;
     return -LINUX_EINVAL;
+}
+
+void linux_fs_set_cloexec(uint64_t fd)
+{
+    unsigned int group = files_group();
+    if (group < MAIOS_TASK_LIMIT && fd < FD_LIMIT && file_fds[group][fd]) file_cloexec[group][fd] = 1;
+}
+
+void linux_fs_exec_close(void)
+{
+    unsigned int group = files_group();
+    if (group >= MAIOS_TASK_LIMIT) return;
+    for (unsigned int fd = 0; fd < FD_LIMIT; ++fd)
+        if (file_fds[group][fd] && file_cloexec[group][fd]) (void)linux_fs_close(fd);
 }
 
 int64_t linux_fs_fsync(uint64_t fd)

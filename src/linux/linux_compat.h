@@ -22,6 +22,9 @@ void linux_report_user_exception(uint64_t vector, uint64_t error, uint64_t rip,
 /* Fills buffer with random bytes: RDRAND when the CPU has it, otherwise a
  * TSC-seeded generator (not cryptographic, but never fails). */
 void linux_random_bytes(uint8_t *buffer, size_t length);
+/* Prints "maiOS: limite atingido: <what>" a few times per call site, so a
+ * resource exhausted by a big program (Firefox) is visible in the log. */
+void linux_report_limit(const char *what, unsigned int *reported);
 void linux_report_kernel_exception(uint64_t vector, uint64_t error, uint64_t rip, uint64_t address);
 
 #endif
