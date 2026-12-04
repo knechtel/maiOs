@@ -1127,6 +1127,8 @@ enum { NETSURF_WIDTH = 640, NETSURF_HEIGHT = 400 };
 static int gui_netsurf_active;
 static int gui_firefox_task_owner = -1;
 static int gui_firefox_pending;
+/* Firefox startup stages, for the progress screen. */
+static volatile int gui_firefox_compositor_seen, gui_firefox_presented;
 static int gui_netsurf_maximized;
 static int gui_netsurf_x, gui_netsurf_y;
 static uint32_t gui_browser_frame_width = NETSURF_WIDTH;
@@ -1342,7 +1344,13 @@ int64_t maios_display_syscall(uint64_t number, uint64_t argument, uint64_t timeo
         gui_cursor_draw();
         return 0;
     }
+    if (gui_firefox_pending) gui_firefox_compositor_seen = 1;
     if (number == MAIOS_SYS_DISPLAY_PRESENT) {
+        if (gui_firefox_pending && !gui_firefox_presented) {
+            scheduler_critical_enter();
+            gui_firefox_presented = 1; /* the splash stops; the frame replaces it */
+            scheduler_critical_leave();
+        }
         struct maios_display_update update;
         if (!memory_copy_from_user(&update, argument, sizeof(update))) return -14;
         if (update.x >= gui_browser_frame_width || update.y >= gui_browser_frame_height ||
@@ -1678,6 +1686,87 @@ static void gui_netsurf_launch(void)
     gui_cursor_restore();
 }
 
+/* Progress screen shown in the browser area until Firefox presents its first
+ * frame. Startup takes from tens of seconds to minutes; the stages are real
+ * (compositor running, first frame) and the bar eases toward 95 %. */
+static uint64_t gui_firefox_started_at, gui_firefox_splash_next;
+static int gui_firefox_splash_layout = -1;
+
+static uint32_t gui_lerp_color(uint32_t a, uint32_t b, int position, int length)
+{
+ if (length <= 0) return a;
+ if (position < 0) position = 0;
+ if (position > length) position = length;
+ uint32_t out = 0;
+ for (int shift = 0; shift <= 16; shift += 8) {
+  int ca = (int)(a >> shift & 255u), cb = (int)(b >> shift & 255u);
+  out |= (uint32_t)(ca + (cb - ca) * position / length) << shift;
+ }
+ return out;
+}
+
+static void gui_firefox_splash_area(int *x, int *y, int *w, int *h)
+{
+ int view_width, view_height;
+ gui_netsurf_view_size(&view_width, &view_height);
+ *x = 0; *y = GUI_BAR_HEIGHT;
+ *w = gui_logical(view_width); *h = gui_logical(view_height);
+}
+
+static void gui_firefox_splash(void)
+{
+ if (!gui_netsurf_active || !gui_firefox_pending || gui_firefox_presented) return;
+ uint64_t now = scheduler_ticks();
+ if (now < gui_firefox_splash_next) return;
+ gui_firefox_splash_next = now + 10; /* 10 fps is plenty and leaves the CPU to Firefox */
+ scheduler_critical_enter(); /* never interleave with the first PRESENT */
+ if (gui_firefox_presented) { scheduler_critical_leave(); return; }
+ gui_theme();
+ gui_cursor_restore();
+ int x, y, w, h;
+ gui_firefox_splash_area(&x, &y, &w, &h);
+ int cx = x + w / 2, cy = y + h / 2;
+ if (gui_firefox_splash_layout != gui_netsurf_maximized) {
+  gui_firefox_splash_layout = gui_netsurf_maximized;
+  theme_gradient(x, y, w, h, 0, 0x26222c, 0x17151b, 256);
+  theme_disk(cx, cy - 96, 64, 0xffffff, 18);
+  theme_icon(THEME_ICON_FIREFOX, cx - 48, cy - 144, 96);
+  const char *title = "Abrindo o Firefox";
+  theme_text(cx - theme_text_width(title, 24) / 2, cy - 20, title, 24, 0xffffff);
+  const char *hint = "A primeira abertura prepara o perfil e pode levar alguns minutos.";
+  theme_text(cx - theme_text_width(hint, 13) / 2, cy + 104, hint, 13, 0x8d8694);
+ }
+ /* Stage text and elapsed time. */
+ unsigned int seconds = (unsigned int)((now - gui_firefox_started_at) / 100u);
+ char status[64];
+ const char *stage = gui_firefox_compositor_seen ? "Carregando o Firefox" : "Iniciando o servidor gr\341fico";
+ size_t n = 0;
+ while (stage[n] && n < 40) { status[n] = stage[n]; ++n; }
+ status[n++] = ' '; status[n++] = '\267'; status[n++] = ' ';
+ char digits[8]; int d = 0; unsigned int v = seconds;
+ do { digits[d++] = (char)('0' + v % 10); v /= 10; } while (v);
+ while (d) status[n++] = digits[--d];
+ status[n++] = ' '; status[n++] = 's'; status[n] = 0;
+ /* Repaint the text band with the background gradient at that height. */
+ uint32_t band_top = gui_lerp_color(0x26222c, 0x17151b, cy + 20 - y, h);
+ uint32_t band_bottom = gui_lerp_color(0x26222c, 0x17151b, cy + 46 - y, h);
+ theme_gradient(cx - 220, cy + 20, 440, 26, 0, band_top, band_bottom, 256);
+ theme_text(cx - theme_text_width(status, 14) / 2, cy + 22, status, 14, 0xc9c2cf);
+ /* Progress: eases toward 95 % (about 60 % after 60 s), split by stage. */
+ int permille = (int)(950u - 950u * 60u / (60u + seconds));
+ if (!gui_firefox_compositor_seen && permille > 150) permille = 150;
+ int track_w = 320, fill_w = track_w * permille / 1000;
+ theme_fill(cx - track_w / 2, cy + 60, track_w, 8, 4, 0x3a3640, 256);
+ if (fill_w > 8) theme_gradient(cx - track_w / 2, cy + 60, fill_w, 8, 4, 0xff8a3d, THEME_ACCENT, 256);
+ /* A highlight sweeping along the filled part shows it is alive. */
+ if (fill_w > 40) {
+  int left = cx - track_w / 2, glow = left + (int)(now * 3u % (uint64_t)(fill_w - 40));
+  theme_fill(glow, cy + 60, 40, 8, 4, 0xffffff, 70);
+ }
+ gui_cursor_draw();
+ scheduler_critical_leave();
+}
+
 static void gui_firefox_launch(void)
 {
     if (background_ssh_running) {
@@ -1693,7 +1782,12 @@ static void gui_firefox_launch(void)
         gui_netsurf_framebuffer[i] = 0;
     gui_netsurf_active = 1;
     gui_firefox_pending = 1;
+    gui_firefox_compositor_seen = gui_firefox_presented = 0;
+    gui_firefox_started_at = scheduler_ticks();
+    gui_firefox_splash_next = 0;
+    gui_firefox_splash_layout = -1;
     gui_netsurf_draw_bar();
+    gui_firefox_splash();
     gui_netsurf_x = gui_netsurf_y = -1;
     gui_netsurf_mouse_head = gui_netsurf_mouse_count = 0;
     extern void gui_firefox_worker(void *argument);
@@ -1812,13 +1906,14 @@ static void win_desktop(void){
  if(gui_desktop_active)return;
  if(!gui_fb||gui_width<640||gui_height<480){print("Framebuffer grafico indisponivel; inicie pelo alvo run-grub.\n");return;}
  gui_desktop_active=1;
- gui_mouse_x=(int)gui_width/2;gui_mouse_y=(int)gui_height/2;gui_mouse_init();gui_theme();int menu=0,window=0;gui_draw(menu,window);
+ gui_mouse_x=(int)gui_width/2;gui_mouse_y=(int)gui_height/2;gui_mouse_init();gui_theme();int menu=0,window=0,browser_was_open=0;gui_draw(menu,window);
  char command[INPUT_SIZE];size_t command_length=0;int old_x=gui_mouse_x,old_y=gui_mouse_y;
  while(local_session_active){
   int click=gui_mouse_poll();
   /* Once Firefox or NetSurf owns the display, the desktop must not repaint
    * over its framebuffer or consume clicks intended for the Wayland client. */
-  if(gui_netsurf_active){__asm__ volatile("hlt");continue;}
+  if(gui_netsurf_active){gui_firefox_splash();browser_was_open=1;__asm__ volatile("hlt");continue;}
+  if(browser_was_open){browser_was_open=0;gui_cursor_restore();gui_draw(menu,window);}
   if(gui_dragging_window&&!(gui_mouse_buttons&1))gui_dragging_window=0;
   if(gui_dragging_window&&(gui_mouse_buttons&1)){
    int dx=gui_logical(gui_mouse_x)-gui_drag_last_x,dy=gui_logical(gui_mouse_y)-gui_drag_last_y;
