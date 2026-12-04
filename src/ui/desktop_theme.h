@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 
-/* Anti-aliased drawing for the kernel desktop, in framebuffer pixels.
+/* Anti-aliased drawing for the kernel desktop.
  * Opacity is 0..256. Colors are 0xRRGGBB. */
 
 #define THEME_ACCENT 0xe95420u        /* orange, as on the login screen */
@@ -24,6 +24,9 @@ enum {
 };
 
 void theme_init(uint32_t *framebuffer, unsigned int pitch_bytes, int width, int height);
+/* Everything below takes logical coordinates; percent maps them to pixels
+ * (150: a 1920x1080 screen is drawn as a crisp 1280x720 layout). */
+void theme_set_scale(int percent);
 void theme_wallpaper(int x, int y, int w, int h);
 void theme_fill(int x, int y, int w, int h, int radius, uint32_t color, unsigned int opacity);
 void theme_gradient(int x, int y, int w, int h, int radius, uint32_t top, uint32_t bottom,

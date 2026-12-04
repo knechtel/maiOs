@@ -9,8 +9,8 @@
 .long 0
 .long 0
 .long 0
-.long 1024
-.long 768
+.long 1920 /* preferred framebuffer width */
+.long 1080 /* preferred framebuffer height */
 .long 32
 
 /* QEMU PVH enters the kernel in 32-bit protected mode. */

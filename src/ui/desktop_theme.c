@@ -19,6 +19,7 @@ static unsigned int stride;
 static int width, height;
 static uint32_t wall[WALL_MAX_W * WALL_MAX_H];
 static int wall_cached;
+static int ui_scale = 100; /* logical -> physical, in percent */
 
 static int min(int a, int b) { return a < b ? a : b; }
 static int max(int a, int b) { return a > b ? a : b; }
@@ -93,7 +94,7 @@ void theme_init(uint32_t *framebuffer, unsigned int pitch_bytes, int w, int h)
     wall_cached = 1;
 }
 
-void theme_wallpaper(int x, int y, int w, int h)
+static void p_wallpaper(int x, int y, int w, int h)
 {
     int right = min(width, x + w), bottom = min(height, y + h);
     for (int row = max(0, y); row < bottom; ++row) {
@@ -119,7 +120,7 @@ static unsigned int box_coverage(int i, int j, int w, int h, int r)
     return (unsigned int)((r16 + 8 - distance) * 16);
 }
 
-void theme_gradient(int x, int y, int w, int h, int radius, uint32_t top, uint32_t bottom,
+static void p_gradient(int x, int y, int w, int h, int radius, uint32_t top, uint32_t bottom,
                     unsigned int opacity)
 {
     for (int j = 0; j < h; ++j) {
@@ -132,12 +133,12 @@ void theme_gradient(int x, int y, int w, int h, int radius, uint32_t top, uint32
     }
 }
 
-void theme_fill(int x, int y, int w, int h, int radius, uint32_t color, unsigned int opacity)
+static void p_fill(int x, int y, int w, int h, int radius, uint32_t color, unsigned int opacity)
 {
-    theme_gradient(x, y, w, h, radius, color, color, opacity);
+    p_gradient(x, y, w, h, radius, color, color, opacity);
 }
 
-void theme_outline(int x, int y, int w, int h, int radius, uint32_t color, unsigned int opacity)
+static void p_outline(int x, int y, int w, int h, int radius, uint32_t color, unsigned int opacity)
 {
     for (int j = 0; j < h; ++j) for (int i = 0; i < w; ++i) {
         if (i > radius && i < w - radius - 1 && j > 0 && j < h - 1) continue;
@@ -149,7 +150,7 @@ void theme_outline(int x, int y, int w, int h, int radius, uint32_t color, unsig
 }
 
 /* Soft drop shadow outside a rounded box, offset slightly downward. */
-void theme_shadow(int x, int y, int w, int h, int radius, int blur, unsigned int opacity)
+static void p_shadow(int x, int y, int w, int h, int radius, int blur, unsigned int opacity)
 {
     y += blur / 3;
     int half_w = w * 8, half_h = h * 8, r16 = radius * 16, blur16 = max(16, blur * 16);
@@ -169,12 +170,12 @@ void theme_shadow(int x, int y, int w, int h, int radius, int blur, unsigned int
     }
 }
 
-void theme_disk(int cx, int cy, int radius, uint32_t color, unsigned int opacity)
+static void p_disk(int cx, int cy, int radius, uint32_t color, unsigned int opacity)
 {
-    theme_fill(cx - radius, cy - radius, radius * 2, radius * 2, radius, color, opacity);
+    p_fill(cx - radius, cy - radius, radius * 2, radius * 2, radius, color, opacity);
 }
 
-void theme_line(int x1, int y1, int x2, int y2, int thickness, uint32_t color)
+static void p_line(int x1, int y1, int x2, int y2, int thickness, uint32_t color)
 {
     int pad = thickness + 1;
     int left = min(x1, x2) - pad, right = max(x1, x2) + pad;
@@ -220,7 +221,7 @@ static void draw_glyph(const unsigned char *data, int left, int top, int em, uin
         }
 }
 
-int theme_text_width(const char *text, int size_px)
+static int p_text_width(const char *text, int size_px)
 {
     int total = 0;
     for (; *text; ++text)
@@ -228,7 +229,7 @@ int theme_text_width(const char *text, int size_px)
     return total;
 }
 
-int theme_text(int x, int y, const char *text, int size_px, uint32_t color)
+static int p_text(int x, int y, const char *text, int size_px, uint32_t color)
 {
     int left = x;
     for (; *text; ++text) {
@@ -239,7 +240,7 @@ int theme_text(int x, int y, const char *text, int size_px, uint32_t color)
     return left - x;
 }
 
-void theme_mono_char(int x, int y, unsigned char c, int cell_w, int cell_h, uint32_t color)
+static void p_mono_char(int x, int y, unsigned char c, int cell_w, int cell_h, uint32_t color)
 {
     if (c <= ' ') return;
     int em = min(cell_w * SOURCE_EM / 14, cell_h + 1);
@@ -261,78 +262,105 @@ static void ring(int cx, int cy, int radius, int thickness, uint32_t color, int 
         }
 }
 
-void theme_icon(int kind, int x, int y, int s)
+static void p_icon(int kind, int x, int y, int s)
 {
     int u = max(1, s / 16); /* stroke unit */
     switch (kind) {
     case THEME_ICON_FOLDER:
-        theme_fill(x + s / 16, y + s * 3 / 16, s * 6 / 16, s * 3 / 16, s / 16 + 1, 0xd08f13, 256);
-        theme_fill(x + s / 16, y + s * 4 / 16, s * 14 / 16, s * 10 / 16, s / 10 + 1, 0xe2a223, 256);
-        theme_gradient(x + s / 16, y + s * 6 / 16, s * 14 / 16, s * 8 / 16, s / 10 + 1,
+        p_fill(x + s / 16, y + s * 3 / 16, s * 6 / 16, s * 3 / 16, s / 16 + 1, 0xd08f13, 256);
+        p_fill(x + s / 16, y + s * 4 / 16, s * 14 / 16, s * 10 / 16, s / 10 + 1, 0xe2a223, 256);
+        p_gradient(x + s / 16, y + s * 6 / 16, s * 14 / 16, s * 8 / 16, s / 10 + 1,
                        0xffcf57, 0xf2ae2e, 256);
         break;
     case THEME_ICON_FILE:
-        theme_fill(x + s * 3 / 16, y + s / 16, s * 10 / 16, s * 14 / 16, s / 12 + 1, 0x9a96a3, 256);
-        theme_fill(x + s * 3 / 16 + u, y + s / 16 + u, s * 10 / 16 - 2 * u, s * 14 / 16 - 2 * u,
+        p_fill(x + s * 3 / 16, y + s / 16, s * 10 / 16, s * 14 / 16, s / 12 + 1, 0x9a96a3, 256);
+        p_fill(x + s * 3 / 16 + u, y + s / 16 + u, s * 10 / 16 - 2 * u, s * 14 / 16 - 2 * u,
                    s / 14 + 1, 0xffffff, 256);
         for (int line = 0; line < 4; ++line)
-            theme_fill(x + s * 5 / 16, y + s * (5 + 2 * line) / 16, s * 6 / 16, u, 0, 0xc4c0cb, 256);
+            p_fill(x + s * 5 / 16, y + s * (5 + 2 * line) / 16, s * 6 / 16, u, 0, 0xc4c0cb, 256);
         break;
     case THEME_ICON_TERMINAL:
-        theme_gradient(x + s / 16, y + s * 2 / 16, s * 14 / 16, s * 12 / 16, s / 6, 0x3c3a42, 0x2a2830, 256);
-        theme_line(x + s * 4 / 16, y + s * 6 / 16, x + s * 7 / 16, y + s * 8 / 16, u + 1, THEME_ACCENT);
-        theme_line(x + s * 7 / 16, y + s * 8 / 16, x + s * 4 / 16, y + s * 10 / 16, u + 1, THEME_ACCENT);
-        theme_fill(x + s * 8 / 16, y + s * 10 / 16, s * 4 / 16, u + 1, 0, 0xf2f0f4, 256);
+        p_gradient(x + s / 16, y + s * 2 / 16, s * 14 / 16, s * 12 / 16, s / 6, 0x3c3a42, 0x2a2830, 256);
+        p_line(x + s * 4 / 16, y + s * 6 / 16, x + s * 7 / 16, y + s * 8 / 16, u + 1, THEME_ACCENT);
+        p_line(x + s * 7 / 16, y + s * 8 / 16, x + s * 4 / 16, y + s * 10 / 16, u + 1, THEME_ACCENT);
+        p_fill(x + s * 8 / 16, y + s * 10 / 16, s * 4 / 16, u + 1, 0, 0xf2f0f4, 256);
         break;
     case THEME_ICON_EDITOR:
-        theme_icon(THEME_ICON_FILE, x, y, s);
-        theme_line(x + s * 7 / 16, y + s * 12 / 16, x + s * 14 / 16, y + s * 5 / 16, u + 1, THEME_ACCENT);
-        theme_line(x + s * 6 / 16, y + s * 13 / 16, x + s * 7 / 16, y + s * 12 / 16, u + 1, 0x4a4650);
+        p_icon(THEME_ICON_FILE, x, y, s);
+        p_line(x + s * 7 / 16, y + s * 12 / 16, x + s * 14 / 16, y + s * 5 / 16, u + 1, THEME_ACCENT);
+        p_line(x + s * 6 / 16, y + s * 13 / 16, x + s * 7 / 16, y + s * 12 / 16, u + 1, 0x4a4650);
         break;
     case THEME_ICON_INFO:
-        theme_disk(x + s / 2, y + s / 2, s * 7 / 16, 0x3584e4, 256);
-        theme_disk(x + s / 2, y + s * 5 / 16, max(1, s / 14), 0xffffff, 256);
-        theme_fill(x + s / 2 - u, y + s * 7 / 16, 2 * u, s * 5 / 16, u, 0xffffff, 256);
+        p_disk(x + s / 2, y + s / 2, s * 7 / 16, 0x3584e4, 256);
+        p_disk(x + s / 2, y + s * 5 / 16, max(1, s / 14), 0xffffff, 256);
+        p_fill(x + s / 2 - u, y + s * 7 / 16, 2 * u, s * 5 / 16, u, 0xffffff, 256);
         break;
     case THEME_ICON_GLOBE:
-        theme_disk(x + s / 2, y + s / 2, s * 7 / 16, 0x2f7fd8, 256);
+        p_disk(x + s / 2, y + s / 2, s * 7 / 16, 0x2f7fd8, 256);
         ring(x + s / 2, y + s / 2, s * 3 / 16, u, 0xbfdaf7, 0);
-        theme_fill(x + s * 2 / 16, y + s / 2 - u / 2, s * 12 / 16, u, 0, 0xbfdaf7, 256);
-        theme_fill(x + s / 2 - u / 2, y + s * 2 / 16, u, s * 12 / 16, 0, 0xbfdaf7, 256);
+        p_fill(x + s * 2 / 16, y + s / 2 - u / 2, s * 12 / 16, u, 0, 0xbfdaf7, 256);
+        p_fill(x + s / 2 - u / 2, y + s * 2 / 16, u, s * 12 / 16, 0, 0xbfdaf7, 256);
         break;
     case THEME_ICON_FIREFOX:
-        theme_disk(x + s / 2, y + s / 2, s * 7 / 16, 0xff7139, 256);
-        theme_disk(x + s / 2 + s / 16, y + s / 2 + s / 16, s * 4 / 16, 0x7a2ab0, 256);
-        theme_disk(x + s / 2 - s / 16, y + s / 2 - s / 32, s * 3 / 16, 0xffb03a, 200);
+        p_disk(x + s / 2, y + s / 2, s * 7 / 16, 0xff7139, 256);
+        p_disk(x + s / 2 + s / 16, y + s / 2 + s / 16, s * 4 / 16, 0x7a2ab0, 256);
+        p_disk(x + s / 2 - s / 16, y + s / 2 - s / 32, s * 3 / 16, 0xffb03a, 200);
         break;
     case THEME_ICON_NETSURF:
-        theme_disk(x + s / 2, y + s / 2, s * 7 / 16, 0x2e9e5b, 256);
-        theme_line(x + s * 4 / 16, y + s * 9 / 16, x + s * 8 / 16, y + s * 6 / 16, u + 1, 0xffffff);
-        theme_line(x + s * 8 / 16, y + s * 6 / 16, x + s * 12 / 16, y + s * 9 / 16, u + 1, 0xffffff);
+        p_disk(x + s / 2, y + s / 2, s * 7 / 16, 0x2e9e5b, 256);
+        p_line(x + s * 4 / 16, y + s * 9 / 16, x + s * 8 / 16, y + s * 6 / 16, u + 1, 0xffffff);
+        p_line(x + s * 8 / 16, y + s * 6 / 16, x + s * 12 / 16, y + s * 9 / 16, u + 1, 0xffffff);
         break;
     case THEME_ICON_CLOSE:
-        theme_line(x + s * 5 / 16, y + s * 5 / 16, x + s * 11 / 16, y + s * 11 / 16, u + 1, 0xffffff);
-        theme_line(x + s * 11 / 16, y + s * 5 / 16, x + s * 5 / 16, y + s * 11 / 16, u + 1, 0xffffff);
+        p_line(x + s * 5 / 16, y + s * 5 / 16, x + s * 11 / 16, y + s * 11 / 16, u + 1, 0xffffff);
+        p_line(x + s * 11 / 16, y + s * 5 / 16, x + s * 5 / 16, y + s * 11 / 16, u + 1, 0xffffff);
         break;
     case THEME_ICON_POWER:
         ring(x + s / 2, y + s / 2 + s / 32, s * 5 / 16, u + 1, 0xffffff, 1);
-        theme_line(x + s / 2, y + s * 2 / 16, x + s / 2, y + s * 7 / 16, u + 1, 0xffffff);
+        p_line(x + s / 2, y + s * 2 / 16, x + s / 2, y + s * 7 / 16, u + 1, 0xffffff);
         break;
     case THEME_ICON_HOME:
-        theme_line(x + s * 2 / 16, y + s * 8 / 16, x + s / 2, y + s * 3 / 16, u + 1, THEME_TEXT_MUTED);
-        theme_line(x + s / 2, y + s * 3 / 16, x + s * 14 / 16, y + s * 8 / 16, u + 1, THEME_TEXT_MUTED);
-        theme_fill(x + s * 4 / 16, y + s * 8 / 16, s * 8 / 16, s * 6 / 16, u, THEME_TEXT_MUTED, 256);
+        p_line(x + s * 2 / 16, y + s * 8 / 16, x + s / 2, y + s * 3 / 16, u + 1, THEME_TEXT_MUTED);
+        p_line(x + s / 2, y + s * 3 / 16, x + s * 14 / 16, y + s * 8 / 16, u + 1, THEME_TEXT_MUTED);
+        p_fill(x + s * 4 / 16, y + s * 8 / 16, s * 8 / 16, s * 6 / 16, u, THEME_TEXT_MUTED, 256);
         break;
     case THEME_ICON_BACK:
-        theme_line(x + s * 4 / 16, y + s / 2, x + s * 12 / 16, y + s / 2, u + 1, THEME_TEXT_MUTED);
-        theme_line(x + s * 4 / 16, y + s / 2, x + s * 8 / 16, y + s * 4 / 16, u + 1, THEME_TEXT_MUTED);
-        theme_line(x + s * 4 / 16, y + s / 2, x + s * 8 / 16, y + s * 12 / 16, u + 1, THEME_TEXT_MUTED);
+        p_line(x + s * 4 / 16, y + s / 2, x + s * 12 / 16, y + s / 2, u + 1, THEME_TEXT_MUTED);
+        p_line(x + s * 4 / 16, y + s / 2, x + s * 8 / 16, y + s * 4 / 16, u + 1, THEME_TEXT_MUTED);
+        p_line(x + s * 4 / 16, y + s / 2, x + s * 8 / 16, y + s * 12 / 16, u + 1, THEME_TEXT_MUTED);
         break;
     case THEME_ICON_GRID:
         for (int row = 0; row < 3; ++row) for (int col = 0; col < 3; ++col)
-            theme_disk(x + s * (4 + 4 * col) / 16, y + s * (4 + 4 * row) / 16, max(1, s / 12), 0xffffff, 256);
+            p_disk(x + s * (4 + 4 * col) / 16, y + s * (4 + 4 * row) / 16, max(1, s / 12), 0xffffff, 256);
         break;
     default:
         break;
     }
 }
+
+/* Public API: logical coordinates, scaled to framebuffer pixels. */
+void theme_set_scale(int percent) { ui_scale = percent < 100 ? 100 : percent; }
+static int sc(int value) { return value * ui_scale / 100; }
+static int span(int start, int length) { return sc(start + length) - sc(start); }
+static int unscale(int value) { return (value * 100 + ui_scale / 2) / ui_scale; }
+
+void theme_wallpaper(int x, int y, int w, int h) { p_wallpaper(sc(x), sc(y), span(x, w), span(y, h)); }
+void theme_fill(int x, int y, int w, int h, int radius, uint32_t color, unsigned int opacity)
+{ p_fill(sc(x), sc(y), span(x, w), span(y, h), sc(radius), color, opacity); }
+void theme_gradient(int x, int y, int w, int h, int radius, uint32_t top, uint32_t bottom,
+                    unsigned int opacity)
+{ p_gradient(sc(x), sc(y), span(x, w), span(y, h), sc(radius), top, bottom, opacity); }
+void theme_outline(int x, int y, int w, int h, int radius, uint32_t color, unsigned int opacity)
+{ p_outline(sc(x), sc(y), span(x, w), span(y, h), sc(radius), color, opacity); }
+void theme_shadow(int x, int y, int w, int h, int radius, int blur, unsigned int opacity)
+{ p_shadow(sc(x), sc(y), span(x, w), span(y, h), sc(radius), sc(blur), opacity); }
+void theme_disk(int cx, int cy, int radius, uint32_t color, unsigned int opacity)
+{ p_disk(sc(cx), sc(cy), sc(radius), color, opacity); }
+void theme_line(int x1, int y1, int x2, int y2, int thickness, uint32_t color)
+{ p_line(sc(x1), sc(y1), sc(x2), sc(y2), max(1, sc(thickness)), color); }
+int theme_text_width(const char *text, int size_px) { return unscale(p_text_width(text, sc(size_px))); }
+int theme_text(int x, int y, const char *text, int size_px, uint32_t color)
+{ return unscale(p_text(sc(x), sc(y), text, sc(size_px), color)); }
+void theme_mono_char(int x, int y, unsigned char c, int cell_w, int cell_h, uint32_t color)
+{ p_mono_char(sc(x), sc(y), c, span(x, cell_w), span(y, cell_h), color); }
+void theme_icon(int kind, int x, int y, int size) { p_icon(kind, sc(x), sc(y), sc(size)); }

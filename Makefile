@@ -57,7 +57,9 @@ ARCH_STAMP = build/x86_64.stamp
 # to software emulation if KVM is unavailable. Override with QEMU_ACCEL=tcg.
 QEMU_ACCEL ?= kvm
 QEMU_ACCEL_FLAGS = -accel $(QEMU_ACCEL) $(if $(filter kvm,$(QEMU_ACCEL)),-accel tcg,)
-QEMU_DISPLAY_FLAGS ?= -display gtk,zoom-to-fit=off
+# zoom-to-fit scales the guest screen to the window: a 1920x1080 guest does not
+# fit 1:1 on HiDPI hosts, and an oversized window makes the absolute pointer jitter.
+QEMU_DISPLAY_FLAGS ?= -display gtk,zoom-to-fit=on
 
 .PHONY: all run run-grub run-pvh grub-iso clean micropython-force install-python-stdlib firefox-package firefox-stage
 
