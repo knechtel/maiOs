@@ -74,7 +74,7 @@ $(ARCH_STAMP): $(TMPDIR)/.ready
 MAIOS_CPPFLAGS = -I. -Isrc/net -Isrc/fs -Isrc/linux -Isrc/packages -Isrc/ui
 KERNEL_OBJECTS = boot.o scheduler.o build/maios/linux/linux_compat.o build/maios/linux/linux_socket.o build/maios/linux/linux_pty.o build/maios/linux/linux_memfd.o build/maios/linux/linux_tmpfs.o \
     build/maios/linux/linux_elf.o build/maios/linux/linux_fs.o memory.o build/maios/packages/archpkg.o build/maios/packages/archrepo.o \
-    zstd.o $(CPYTHON_KERNEL_OBJECT) build/maios/ui/terminal_auth.o build/maios/ui/login_screen.o build/platform_power.o \
+    zstd.o $(CPYTHON_KERNEL_OBJECT) build/maios/ui/terminal_auth.o build/maios/ui/login_screen.o build/maios/ui/desktop_theme.o build/platform_power.o \
     $(DROPBEAR_OBJECT) $(SSH_SHELL_OBJECT) build/maios/packages/pacman.o gitpack.o build/maios/fs/ext4.o \
     build/maios/fs/virtio_blk.o build/maios/net/e1000.o build/maios/net/net.o build/maios/net/netsock.o build/maios/net/https.o build/maios/net/https_roots.o \
     freestanding.o libbearssl-maios.a
@@ -91,6 +91,7 @@ build/maios/packages/archpkg.o: private CPPFLAGS += -Ithird_party/zstd
 build/maios/net/https.o build/maios/net/https_roots.o: private CPPFLAGS += -Ithird_party/bearssl/port -Ithird_party/bearssl/inc
 build/maios/ui/terminal_auth.o: private CPPFLAGS += -Ithird_party/bearssl/inc
 build/maios/ui/login_screen.o: assets/login-font.bin assets/login-logo-font.bin
+build/maios/ui/desktop_theme.o: assets/ui-mono-font.bin
 
 $(MAIOS_OBJECTS): build/maios/%.o: src/%.c Makefile $(ARCH_STAMP)
 	@mkdir -p $(dir $@)

@@ -5,6 +5,7 @@
 #define ORANGE 0xff620c
 
 __asm__(".pushsection .rodata\n"
+        ".globl login_font\n" /* shared with the desktop theme */
         "login_font:\n"
         ".incbin \"assets/login-font.bin\"\n"
         "login_logo_font:\n"

@@ -1199,7 +1199,7 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
         maios_linux_console_write("\n", 1);
         ++linux_wait_trace_count;
     }
-    if (nr >= MAIOS_SYS_DISPLAY_PRESENT && nr <= MAIOS_SYS_RESOLVE_IPV4)
+    if (nr >= MAIOS_SYS_DISPLAY_PRESENT && nr <= MAIOS_SYS_DISPLAY_CURSOR)
         return maios_display_syscall(nr, a1, a2);
     if (nr == 213) return a1 ? epoll_create_linux(0) : -22;
     if (nr == 291) return epoll_create_linux(a1);

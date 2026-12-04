@@ -45,6 +45,11 @@ typedef struct {
     int32_t offset_x, offset_y;
 } positioner_t;
 
+/* Cursor surface chosen by the client with wl_pointer.set_cursor. */
+static struct wl_resource *cursor_surface;
+static int32_t cursor_hotspot_x, cursor_hotspot_y;
+static void send_cursor(surface_t *surface);
+
 static struct wl_display *display;
 static surface_t surfaces[MAX_SURFACES];
 static uint32_t frame[SURFACE_WIDTH * SURFACE_HEIGHT];
@@ -223,6 +228,7 @@ static void surface_resource_destroy(struct wl_resource *resource)
     if (surface->xdg_surface) wl_resource_set_user_data(surface->xdg_surface, NULL);
     if (surface->toplevel) wl_resource_set_user_data(surface->toplevel, NULL);
     if (surface->popup) wl_resource_set_user_data(surface->popup, NULL);
+    if (cursor_surface == resource) cursor_surface = NULL;
     struct input_binding *pointer;
     wl_list_for_each(pointer, &pointers, link)
         if (pointer->focus == resource) pointer->focus = NULL;
@@ -417,7 +423,9 @@ static void surface_commit(struct wl_client *client, struct wl_resource *resourc
     }
     int was_mapped = surface->mapped;
     int was_visible = visible_toplevel() == surface;
+    int had_buffer = surface->attached;
     apply_buffer(surface);
+    if (resource == cursor_surface && had_buffer) send_cursor(surface);
     if (surface->toplevel && !was_mapped && surface->mapped)
         surface->map_order = ++next_map_order;
     surface_t *child;
@@ -761,10 +769,35 @@ static void bind_seat(struct wl_client *client, void *data, uint32_t version, ui
     if (wl_resource_get_version(resource) >= 2) wl_seat_send_name(resource, "maiOS seat");
 }
 
+/* Hands the cursor image to the kernel, which draws it over the browser view. */
+static void send_cursor(surface_t *surface)
+{
+    struct maios_display_cursor cursor = {0};
+    static uint32_t image[MAIOS_CURSOR_MAX * MAIOS_CURSOR_MAX];
+    if (surface && surface->mapped && surface->pixels) {
+        cursor.width = surface->width < MAIOS_CURSOR_MAX ? (uint32_t)surface->width : MAIOS_CURSOR_MAX;
+        cursor.height = surface->height < MAIOS_CURSOR_MAX ? (uint32_t)surface->height : MAIOS_CURSOR_MAX;
+        for (uint32_t row = 0; row < cursor.height; ++row)
+            memcpy(image + row * cursor.width, surface->pixels + row * SURFACE_WIDTH,
+                   cursor.width * sizeof(uint32_t));
+        cursor.pixels = (uint64_t)(uintptr_t)image;
+        cursor.hotspot_x = cursor_hotspot_x;
+        cursor.hotspot_y = cursor_hotspot_y;
+    }
+    (void)maios_call(MAIOS_SYS_DISPLAY_CURSOR, (uintptr_t)&cursor, 0);
+}
+
 static void pointer_set_cursor(struct wl_client *client, struct wl_resource *resource,
                                uint32_t serial, struct wl_resource *surface,
                                int32_t x, int32_t y)
-{ (void)client; (void)resource; (void)serial; (void)surface; (void)x; (void)y; }
+{
+    (void)client; (void)resource; (void)serial;
+    cursor_surface = surface;
+    cursor_hotspot_x = x;
+    cursor_hotspot_y = y;
+    /* A NULL surface hides the pointer; otherwise show what it already holds. */
+    send_cursor(surface ? surface_from_resource(surface) : NULL);
+}
 static const struct wl_pointer_interface pointer_impl = {
     .set_cursor = pointer_set_cursor, .release = noop_destroy
 };
@@ -903,6 +936,24 @@ static void deliver_pointer(const struct maios_display_event *input)
     }
 }
 
+/* Mouse wheel: one notch is 15 units in libinput's convention. */
+static void deliver_axis(int32_t steps)
+{
+    struct input_binding *binding;
+    wl_list_for_each(binding, &pointers, link) {
+        struct wl_resource *resource = binding->resource;
+        if (!binding->focus) continue;
+        int version = wl_resource_get_version(resource);
+        if (version >= 5) {
+            wl_pointer_send_axis_source(resource, WL_POINTER_AXIS_SOURCE_WHEEL);
+            wl_pointer_send_axis_discrete(resource, WL_POINTER_AXIS_VERTICAL_SCROLL, steps);
+        }
+        wl_pointer_send_axis(resource, input_time, WL_POINTER_AXIS_VERTICAL_SCROLL,
+                             wl_fixed_from_int(steps * 15));
+        if (version >= 5) wl_pointer_send_frame(resource);
+    }
+}
+
 static void dispatch_input(void)
 {
     struct maios_display_event input = {0};
@@ -916,8 +967,11 @@ static void dispatch_input(void)
         else if (input.value == 0x82) deliver_key_with_shift(105, 0);
         else if (input.value == 0x83) deliver_key_with_shift(106, 0);
         else deliver_character(input.value);
-    } else if (input.type == MAIOS_DISPLAY_POINTER || input.type == MAIOS_DISPLAY_BUTTON)
+    } else if (input.type == MAIOS_DISPLAY_POINTER || input.type == MAIOS_DISPLAY_BUTTON) {
         deliver_pointer(&input);
+    } else if (input.type == MAIOS_DISPLAY_AXIS && (int32_t)input.value) {
+        deliver_axis((int32_t)input.value);
+    }
 }
 
 static void bind_compositor(struct wl_client *client, void *data,
