@@ -5,18 +5,34 @@
 #include "linux_memfd.h"
 #include "memory.h"
 #include "net.h"
+#include "netsock.h"
 #include "scheduler.h"
 
-#define SOCKET_FD_FIRST 64
-#define SOCKET_FD_LIMIT 128
-#define SOCKET_COUNT 96
+#define SOCKET_FD_FIRST 64u
+#define SOCKET_FD_LOW_END 128u
+/* Descriptors between these ranges are allocated by other Linux subsystems. */
+#define SOCKET_FD_HIGH_FIRST 520u
+#define SOCKET_FD_LIMIT 1024u
+#define SOCKET_COUNT 240u
 #define LOCAL_SOCKET_BUFFER_SIZE 16384u
 #define LOCAL_PATH_MAX 108u
 #define LOCAL_PENDING_MAX 8u
+#define LINUX_IOV_MAX 1024u
+#define LINUX_SCM_MAX_FD 253u
+#define LOCAL_CONTROL_SEND_SIZE (LINUX_SCM_MAX_FD * 24u)
+#define LOCAL_CONTROL_RECV_SIZE ((16u + LINUX_SCM_MAX_FD * 4u + 7u) & ~7u)
 #define AF_UNIX 1
 #define AF_INET 2
 #define SOCK_STREAM 1
+#define SOCK_DGRAM 2
 #define SOCK_SEQPACKET 5
+#define IPPROTO_UDP 17
+#define EINPROGRESS 115
+#define EALREADY 114
+#define ENOTCONN 107
+#define EADDRNOTAVAIL 99
+#define MSG_PEEK 0x2u
+#define MSG_DONTWAIT 0x40u
 #define IPPROTO_TCP 6
 #define EACCES 13
 #define EADDRINUSE 98
@@ -110,8 +126,10 @@ typedef struct {
     char local_path[LOCAL_PATH_MAX];
     uint8_t local_pending[LOCAL_PENDING_MAX], local_pending_head, local_pending_count;
     uint8_t local_buffer[LOCAL_SOCKET_BUFFER_SIZE];
-    uint64_t ancillary_fds[8];
+    uint64_t ancillary_fds[LINUX_SCM_MAX_FD];
     uint8_t ancillary_head, ancillary_count;
+    /* netsock endpoint handle plus one (0: none) for AF_INET client sockets. */
+    uint8_t net_tcp, net_udp;
 } linux_socket_t;
 
 static linux_socket_t sockets[SOCKET_COUNT];
@@ -127,7 +145,7 @@ static int socket_release_transport(unsigned int index);
 static void release_right(uint64_t right)
 {
     if (!(right & socket_right_flag)) {
-        (void)linux_memfd_close(right);
+        linux_memfd_release_right(right);
         return;
     }
     unsigned int index = (unsigned int)(right & ~socket_right_flag);
@@ -139,7 +157,7 @@ static void socket_release_rights(linux_socket_t *socket)
 {
     while (socket->ancillary_count) {
         uint64_t fd = socket->ancillary_fds[socket->ancillary_head];
-        socket->ancillary_head = (socket->ancillary_head + 1u) % 8u;
+        socket->ancillary_head = (socket->ancillary_head + 1u) % LINUX_SCM_MAX_FD;
         --socket->ancillary_count;
         release_right(fd);
     }
@@ -150,9 +168,17 @@ static int socket_release_transport(unsigned int index)
     linux_socket_t *socket = &sockets[index];
     int result = 1;
     if (socket->is_local) {
-        if (socket->local_peer < SOCKET_COUNT &&
-            sockets[socket->local_peer].state != SOCKET_FREE)
-            sockets[socket->local_peer].peer_closed = 1;
+        if (socket->local_peer < SOCKET_COUNT) {
+            linux_socket_t *peer = &sockets[socket->local_peer];
+            if (peer->state != SOCKET_FREE && peer->local_peer == index) {
+                peer->peer_closed = 1;
+                peer->local_peer = UINT8_MAX;
+            }
+        }
+    } else if (socket->net_tcp) {
+        netsock_tcp_close(socket->net_tcp - 1);
+    } else if (socket->net_udp) {
+        netsock_udp_close(socket->net_udp - 1);
     } else if (socket->state == SOCKET_CONNECTED && active_socket == (int)index) {
         result = net_tcp_close();
         active_socket = -1;
@@ -184,15 +210,25 @@ static int socket_index(uint64_t fd)
     return (int)task_fd_socket[task][fd] - 1;
 }
 
+static unsigned int socket_free_fd(unsigned int task, uint64_t minimum)
+{
+    for (uint64_t fd = minimum < SOCKET_FD_FIRST ? SOCKET_FD_FIRST : minimum;
+         fd < SOCKET_FD_LIMIT; ++fd) {
+        if (fd >= SOCKET_FD_LOW_END && fd < SOCKET_FD_HIGH_FIRST)
+            fd = SOCKET_FD_HIGH_FIRST;
+        if (!task_fd_socket[task][fd] && !linux_memfd_fd_valid(fd))
+            return (unsigned int)fd;
+    }
+    return SOCKET_FD_LIMIT;
+}
+
 static int socket_allocate(void)
 {
     unsigned int task = task_linux_files_group(task_current_id());
     if (task >= MAIOS_TASK_LIMIT) return -1;
-    for (int i = 0; i < SOCKET_COUNT; ++i) {
+    for (unsigned int i = 0; i < SOCKET_COUNT; ++i) {
         if (sockets[i].state == SOCKET_FREE) {
-            uint64_t fd;
-            for (fd = SOCKET_FD_FIRST; fd < SOCKET_FD_LIMIT; ++fd)
-                if (!task_fd_socket[task][fd]) break;
+            unsigned int fd = socket_free_fd(task, SOCKET_FD_FIRST);
             if (fd == SOCKET_FD_LIMIT) return -1;
             sockets[i] = (linux_socket_t){0};
             sockets[i].state = SOCKET_CREATED;
@@ -252,9 +288,7 @@ static int local_accept_fd(unsigned int socket_index_value)
 {
     unsigned int task = task_linux_files_group(task_current_id());
     if (task >= MAIOS_TASK_LIMIT || socket_index_value >= SOCKET_COUNT) return -EMFILE;
-    uint64_t fd;
-    for (fd = SOCKET_FD_FIRST; fd < SOCKET_FD_LIMIT; ++fd)
-        if (!task_fd_socket[task][fd]) break;
+    unsigned int fd = socket_free_fd(task, SOCKET_FD_FIRST);
     if (fd == SOCKET_FD_LIMIT) return -EMFILE;
     task_fd_socket[task][fd] = (uint8_t)(socket_index_value + 1u);
     if (socket_references[socket_index_value] != UINT16_MAX)
@@ -287,8 +321,10 @@ void linux_socket_process_reset(void)
     socket_data_trace_count = 0;
     if (listening_socket >= 0) net_tcp_server_end();
     else if (active_socket >= 0) (void)net_tcp_close();
-    for (int i = 0; i < SOCKET_COUNT; ++i) {
+    for (unsigned int i = 0; i < SOCKET_COUNT; ++i) {
         socket_release_rights(&sockets[i]);
+        if (sockets[i].net_tcp) netsock_tcp_close(sockets[i].net_tcp - 1);
+        if (sockets[i].net_udp) netsock_udp_close(sockets[i].net_udp - 1);
         sockets[i] = (linux_socket_t){0};
     }
     for (unsigned int task = 0; task < MAIOS_TASK_LIMIT; ++task)
@@ -327,10 +363,40 @@ void linux_socket_process_exit(unsigned int task, int last_group_reference)
 
 int linux_socket_fd_valid(uint64_t fd) { return socket_get(fd) != 0; }
 
+/* Runs the netsock engine at most once per scheduler tick from readiness
+ * checks; blocking paths call netsock_service() directly. */
+static void service_network(void)
+{
+    static uint64_t last_tick = UINT64_MAX;
+    uint64_t now = scheduler_ticks();
+    if (now == last_tick) return;
+    last_tick = now;
+    netsock_service();
+}
+
+uint32_t linux_socket_poll(uint64_t fd)
+{
+    linux_socket_t *socket = socket_get(fd);
+    if (!socket) return 0;
+    if (socket->net_tcp || socket->net_udp) {
+        service_network();
+        return socket->net_tcp ? netsock_tcp_events(socket->net_tcp - 1)
+                               : netsock_udp_events(socket->net_udp - 1);
+    }
+    if (!socket->is_local && socket->state == SOCKET_CREATED)
+        return 0x004u | 0x010u; /* unconnected TCP socket: writable, hung up */
+    uint32_t events = (linux_socket_read_ready(fd) ? 0x001u : 0u) |
+                      (linux_socket_write_ready(fd) ? 0x004u : 0u);
+    if (socket->is_local && socket->state == SOCKET_CONNECTED && socket->peer_closed)
+        events |= 0x010u;
+    return events;
+}
+
 int linux_socket_read_ready(uint64_t fd)
 {
     linux_socket_t *socket = socket_get(fd);
     if (!socket) return 0;
+    if (socket->net_tcp || socket->net_udp) return (linux_socket_poll(fd) & 0x019u) != 0;
     if (!socket->is_local) return socket->state == SOCKET_CONNECTED;
     if (socket->state == SOCKET_LISTENING) {
         if (socket->local_pending_count && socket_listener_trace_count < 8) {
@@ -346,6 +412,7 @@ int linux_socket_write_ready(uint64_t fd)
 {
     linux_socket_t *socket = socket_get(fd);
     if (!socket) return 0;
+    if (socket->net_tcp || socket->net_udp) return (linux_socket_poll(fd) & 0x01cu) != 0;
     if (!socket->is_local) return socket->state == SOCKET_CONNECTED;
     if (socket->state != SOCKET_CONNECTED || socket->peer_closed || socket->local_peer >= SOCKET_COUNT)
         return 0;
@@ -362,7 +429,8 @@ int64_t linux_socket_close(uint64_t fd)
     unsigned int task = task_linux_files_group(task_current_id());
     task_fd_socket[task][fd] = 0;
     if (socket_references[index] && --socket_references[index] == 0) {
-        int was_connected = socket->state == SOCKET_CONNECTED && active_socket == index;
+        int was_connected = socket->state == SOCKET_CONNECTED && active_socket == index &&
+                            !socket->net_tcp && !socket->net_udp;
         int result = socket_release_transport((unsigned int)index);
         if (was_connected && !result)
             return -ECONNRESET;
@@ -376,8 +444,7 @@ int64_t linux_socket_dup_min(uint64_t fd, uint64_t minimum)
     if (!socket) return -EBADF;
     unsigned int task = task_linux_files_group(task_current_id());
     if (task >= MAIOS_TASK_LIMIT) return -EBADF;
-    uint64_t candidate = minimum < SOCKET_FD_FIRST ? SOCKET_FD_FIRST : minimum;
-    while (candidate < SOCKET_FD_LIMIT && task_fd_socket[task][candidate]) ++candidate;
+    unsigned int candidate = socket_free_fd(task, minimum);
     if (candidate >= SOCKET_FD_LIMIT) return -EMFILE;
     int index = socket_index(fd);
     if (socket_references[index] == UINT16_MAX) return -EMFILE;
@@ -390,8 +457,7 @@ int64_t linux_socket_dup_to(uint64_t fd, uint64_t target)
 {
     linux_socket_t *socket = socket_get(fd);
     if (!socket) return -EBADF;
-    if (target >= SOCKET_FD_LIMIT || (target >= 3 && target < SOCKET_FD_FIRST))
-        return -EBADF;
+    if (target >= SOCKET_FD_LIMIT) return -EBADF;
     if (fd == target) return (int64_t)fd;
     int index = socket_index(fd);
     if (socket_references[index] == UINT16_MAX) return -EMFILE;
@@ -417,6 +483,95 @@ int64_t linux_socket_setfl(uint64_t fd, uint64_t flags)
     return 0;
 }
 
+static int sockaddr_in_write_optional(uint64_t address, uint64_t length_pointer,
+                                      uint16_t port, uint32_t ip)
+{
+    if (!address) return 0;
+    return sockaddr_write(address, length_pointer, port, ip);
+}
+
+/* recv/recvfrom for netsock endpoints. */
+static int64_t inet_receive(linux_socket_t *socket, uint64_t buffer, uint64_t count,
+                            uint64_t flags, uint64_t address, uint64_t address_length)
+{
+    uint8_t data[4096];
+    int nonblock = socket->nonblock || (flags & MSG_DONTWAIT);
+    int peek = (flags & MSG_PEEK) != 0;
+    for (;;) {
+        netsock_service();
+        uint32_t capacity = count < sizeof(data) ? (uint32_t)count : (uint32_t)sizeof(data);
+        uint32_t source = 0;
+        uint16_t port = 0;
+        int result;
+        if (socket->net_tcp) {
+            if (!count) return 0;
+            result = netsock_tcp_recv(socket->net_tcp - 1, data, capacity, peek);
+        } else {
+            result = netsock_udp_recv(socket->net_udp - 1, data, capacity, &source, &port, peek);
+        }
+        if (result >= 0) {
+            if (result && !memory_copy_to_user(buffer, data, (size_t)result)) return -EFAULT;
+            if (socket->net_udp) {
+                int copied = sockaddr_in_write_optional(address, address_length, port, source);
+                if (copied) return copied;
+            }
+            return result;
+        }
+        if (result != -EAGAIN || nonblock) return result;
+        task_sleep_one_tick();
+    }
+}
+
+/* send/sendto for netsock endpoints. */
+static int64_t inet_send(linux_socket_t *socket, uint64_t buffer, uint64_t count,
+                         uint64_t flags, uint64_t address, uint64_t address_length)
+{
+    uint8_t data[4096];
+    int nonblock = socket->nonblock || (flags & MSG_DONTWAIT);
+    if (socket->net_udp) {
+        uint32_t ip = 0; uint16_t port = 0;
+        if (address && !sockaddr_read(address, address_length, &port, &ip)) return -EINVAL;
+        if (count > sizeof(data)) return -90; /* EMSGSIZE */
+        if (count && !memory_copy_from_user(data, buffer, (size_t)count)) return -EFAULT;
+        netsock_service();
+        return netsock_udp_send(socket->net_udp - 1, ip, port, data, (uint16_t)count);
+    }
+    if (!count) return 0;
+    uint64_t done = 0;
+    while (done < count) {
+        uint32_t length = count - done > sizeof(data) ? (uint32_t)sizeof(data) : (uint32_t)(count - done);
+        if (!memory_copy_from_user(data, buffer + done, length)) return done ? (int64_t)done : -EFAULT;
+        int sent = netsock_tcp_send(socket->net_tcp - 1, data, length);
+        if (sent > 0) { done += (uint64_t)sent; continue; }
+        if (sent != -EAGAIN || done) return done ? (int64_t)done : sent;
+        if (nonblock) return -EAGAIN;
+        netsock_service();
+        task_sleep_one_tick();
+    }
+    return (int64_t)done;
+}
+
+int64_t linux_socket_ioctl(uint64_t fd, uint64_t request, uint64_t argument)
+{
+    linux_socket_t *socket = socket_get(fd);
+    if (!socket) return -EBADF;
+    if (request == 0x5421u) { /* FIONBIO */
+        int value;
+        if (!memory_copy_from_user(&value, argument, sizeof(value))) return -EFAULT;
+        socket->nonblock = value != 0;
+        return 0;
+    }
+    if (request == 0x541bu) { /* FIONREAD */
+        int value = 0;
+        service_network();
+        if (socket->net_tcp) value = (int)netsock_tcp_available(socket->net_tcp - 1);
+        else if (socket->net_udp) value = (int)netsock_udp_available(socket->net_udp - 1);
+        else if (socket->is_local) value = socket->local_size;
+        return memory_copy_to_user(argument, &value, sizeof(value)) ? 0 : -EFAULT;
+    }
+    return -25; /* ENOTTY */
+}
+
 int64_t linux_socket_read(uint64_t fd, uint64_t buffer, uint64_t count)
 {
     linux_socket_t *socket = socket_get(fd);
@@ -428,7 +583,7 @@ int64_t linux_socket_read(uint64_t fd, uint64_t buffer, uint64_t count)
                 trace_local_eagain("recv local socket");
                 return -EAGAIN;
             }
-            task_yield();
+            task_sleep_one_tick();
         }
         if (!socket->local_size) return 0;
         uint64_t length = count < socket->local_size ? count : socket->local_size;
@@ -445,6 +600,7 @@ int64_t linux_socket_read(uint64_t fd, uint64_t buffer, uint64_t count)
         socket->local_size = (uint16_t)(socket->local_size - length);
         return (int64_t)length;
     }
+    if (socket->net_tcp || socket->net_udp) return inet_receive(socket, buffer, count, 0, 0, 0);
     if (socket->state != SOCKET_CONNECTED || active_socket != socket_index(fd))
         return -ENOTSOCK;
     if (!count) return 0;
@@ -489,6 +645,7 @@ int64_t linux_socket_write(uint64_t fd, uint64_t buffer, uint64_t count)
         peer->local_size = (uint16_t)(peer->local_size + length);
         return (int64_t)length;
     }
+    if (socket->net_tcp || socket->net_udp) return inet_send(socket, buffer, count, 0, 0, 0);
     if (socket->state != SOCKET_CONNECTED || active_socket != socket_index(fd))
         return -ENOTSOCK;
     if (!count) return 0;
@@ -510,6 +667,61 @@ typedef struct {
     uint64_t control, control_length; uint32_t flags, tail_pad;
 } linux_msghdr_t;
 
+/* sendmsg/recvmsg on a UDP socket: one datagram gathered from or scattered
+ * into the iovecs, with the peer in msg_name. */
+static int64_t udp_message(linux_socket_t *socket, uint64_t user_message,
+                           linux_msghdr_t *message, const linux_iovec_t *vectors,
+                           int receive, uint64_t flags)
+{
+    uint8_t data[NETSOCK_DATAGRAM_MAX];
+    uint64_t total = 0;
+    if (!receive) {
+        for (uint64_t i = 0; i < message->vector_count; ++i) {
+            if (vectors[i].length > sizeof(data) - total) return -90; /* EMSGSIZE */
+            if (vectors[i].length &&
+                !memory_copy_from_user(data + total, vectors[i].base, (size_t)vectors[i].length))
+                return -EFAULT;
+            total += vectors[i].length;
+        }
+        uint32_t ip = 0; uint16_t port = 0;
+        if (message->name && message->name_length &&
+            !sockaddr_read(message->name, message->name_length, &port, &ip)) return -EINVAL;
+        netsock_service();
+        return netsock_udp_send(socket->net_udp - 1, ip, port, data, (uint16_t)total);
+    }
+    uint32_t source = 0; uint16_t port = 0;
+    int result;
+    for (;;) {
+        netsock_service();
+        result = netsock_udp_recv(socket->net_udp - 1, data, sizeof(data), &source, &port,
+                                  (flags & MSG_PEEK) != 0);
+        if (result != -EAGAIN || socket->nonblock || (flags & MSG_DONTWAIT)) break;
+        task_sleep_one_tick();
+    }
+    if (result < 0) return result;
+    uint64_t copied = 0;
+    for (uint64_t i = 0; i < message->vector_count && copied < (uint64_t)result; ++i) {
+        uint64_t chunk = vectors[i].length;
+        if (chunk > (uint64_t)result - copied) chunk = (uint64_t)result - copied;
+        if (chunk && !memory_copy_to_user(vectors[i].base, data + copied, (size_t)chunk))
+            return -EFAULT;
+        copied += chunk;
+    }
+    if (message->name && message->name_length >= 16) {
+        uint8_t name[16] = {0};
+        name[0] = AF_INET;
+        name[2] = (uint8_t)(port >> 8); name[3] = (uint8_t)port;
+        name[4] = (uint8_t)(source >> 24); name[5] = (uint8_t)(source >> 16);
+        name[6] = (uint8_t)(source >> 8); name[7] = (uint8_t)source;
+        if (!memory_copy_to_user(message->name, name, sizeof(name))) return -EFAULT;
+        message->name_length = sizeof(name);
+    }
+    message->control_length = 0;
+    message->flags = copied < (uint64_t)result ? 0x20u : 0; /* MSG_TRUNC */
+    if (!memory_copy_to_user(user_message, message, sizeof(*message))) return -EFAULT;
+    return (int64_t)copied;
+}
+
 static int64_t linux_socket_message(uint64_t fd, uint64_t address, int receive,
                                     uint64_t flags)
 {
@@ -517,13 +729,15 @@ static int64_t linux_socket_message(uint64_t fd, uint64_t address, int receive,
     if (!socket) return -EBADF;
     linux_msghdr_t message;
     if (!memory_copy_from_user(&message, address, sizeof(message))) return -EFAULT;
-    if (message.vector_count > 16 || (!receive && message.control_length > 256)) return -EINVAL;
-    linux_iovec_t vectors[16];
+    if (message.vector_count > LINUX_IOV_MAX ||
+        (!receive && message.control_length > LOCAL_CONTROL_SEND_SIZE)) return -EINVAL;
+    linux_iovec_t vectors[LINUX_IOV_MAX];
     if (message.vector_count && !memory_copy_from_user(vectors, message.vectors,
             (size_t)message.vector_count * sizeof(vectors[0]))) return -EFAULT;
-    uint64_t rights[8]; unsigned int right_count = 0;
+    if (socket->net_udp) return udp_message(socket, address, &message, vectors, receive, flags);
+    uint64_t rights[LINUX_SCM_MAX_FD]; unsigned int right_count = 0;
     if (!receive && message.control_length) {
-        uint8_t control[256];
+        uint8_t control[LOCAL_CONTROL_SEND_SIZE];
         if (!socket->is_local || !message.control ||
             !memory_copy_from_user(control, message.control, (size_t)message.control_length))
             return -EFAULT;
@@ -536,7 +750,8 @@ static int64_t linux_socket_message(uint64_t fd, uint64_t address, int receive,
                 type |= (int32_t)control[pos+12u+i] << (i*8u);
             }
             if (length < 16 || length > message.control_length - pos || level != 1 || type != 1 ||
-                ((length - 16u) & 3u) || (length - 16u) / 4u > 8u - right_count) {
+                ((length - 16u) & 3u) ||
+                (length - 16u) / 4u > LINUX_SCM_MAX_FD - right_count) {
                 for (unsigned int k = 0; k < right_count; ++k) release_right(rights[k]);
                 return -EINVAL;
             }
@@ -551,7 +766,7 @@ static int64_t linux_socket_message(uint64_t fd, uint64_t address, int receive,
                     ++socket_references[index];
                     rights[right_count++] = socket_right_flag | (unsigned int)index;
                 } else {
-                    int64_t queued_fd = index >= 0 ? -EMFILE : linux_memfd_dup_min(passed, 0);
+                    int64_t queued_fd = index >= 0 ? -EMFILE : linux_memfd_retain_right(passed);
                     if (queued_fd < 0) {
                         for (unsigned int k = 0; k < right_count; ++k) release_right(rights[k]);
                         return queued_fd;
@@ -564,10 +779,20 @@ static int64_t linux_socket_message(uint64_t fd, uint64_t address, int receive,
             if (padded >= message.control_length - pos) break;
             pos += padded;
         }
-        if (socket->local_peer >= SOCKET_COUNT ||
-            right_count > 8u - sockets[socket->local_peer].ancillary_count) {
+    }
+    int local_send = !receive && socket->is_local;
+    if (local_send) {
+        /* Publish the data and its descriptors together to recvmsg(). */
+        scheduler_critical_enter();
+        int error = 0;
+        if (socket->peer_closed || socket->local_peer >= SOCKET_COUNT)
+            error = -EPIPE;
+        else if (right_count > LINUX_SCM_MAX_FD - sockets[socket->local_peer].ancillary_count)
+            error = -EAGAIN;
+        if (error) {
+            scheduler_critical_leave();
             for (unsigned int i = 0; i < right_count; ++i) release_right(rights[i]);
-            return -EAGAIN;
+            return error;
         }
     }
     int64_t result = 0;
@@ -589,10 +814,12 @@ static int64_t linux_socket_message(uint64_t fd, uint64_t address, int receive,
         if (result > 0 && right_count) {
             linux_socket_t *peer = &sockets[socket->local_peer];
             for (unsigned int i = 0; i < right_count; ++i) {
-                unsigned int slot = (peer->ancillary_head + peer->ancillary_count) % 8u;
+                unsigned int slot = (peer->ancillary_head + peer->ancillary_count) %
+                                    LINUX_SCM_MAX_FD;
                 peer->ancillary_fds[slot] = rights[i]; ++peer->ancillary_count;
             }
         } else for (unsigned int i = 0; i < right_count; ++i) release_right(rights[i]);
+        if (local_send) scheduler_critical_leave();
         return result;
     }
     if (result < 0) return result;
@@ -600,25 +827,24 @@ static int64_t linux_socket_message(uint64_t fd, uint64_t address, int receive,
     uint64_t count = socket && socket->is_local ? socket->ancillary_count : 0;
     uint64_t capacity = message.control_length >= 16
         ? (message.control_length - 16u) / sizeof(uint32_t) : 0;
-    uint32_t received[8];
+    uint32_t received[LINUX_SCM_MAX_FD];
     uint64_t copied = 0;
     for (uint64_t i = 0; i < count; ++i) {
         uint64_t right = socket->ancillary_fds[socket->ancillary_head];
-        socket->ancillary_head = (socket->ancillary_head + 1u) % 8u;
+        socket->ancillary_head = (socket->ancillary_head + 1u) % LINUX_SCM_MAX_FD;
         --socket->ancillary_count;
         if (copied == capacity) {
             release_right(right);
             continue;
         }
-        if (right & socket_right_flag) {
-            int new_fd = local_accept_fd((unsigned int)(right & ~socket_right_flag));
-            release_right(right);
-            if (new_fd < 0) continue;
-            right = (uint64_t)new_fd;
-        }
-        received[copied++] = (uint32_t)right;
+        int64_t new_fd = (right & socket_right_flag)
+            ? local_accept_fd((unsigned int)(right & ~socket_right_flag))
+            : linux_memfd_receive_right(right);
+        release_right(right);
+        if (new_fd < 0) continue;
+        received[copied++] = (uint32_t)new_fd;
     }
-    uint8_t control[256] = {0};
+    uint8_t control[LOCAL_CONTROL_RECV_SIZE] = {0};
     if (copied) {
         uint64_t cmsg_length = 16u + copied * sizeof(uint32_t);
         for (unsigned int i = 0; i < 8; ++i) control[i] = (uint8_t)(cmsg_length >> (8u*i));
@@ -638,7 +864,7 @@ static int64_t linux_socket_message(uint64_t fd, uint64_t address, int receive,
         }
         message.control_length = padded;
     } else message.control_length = 0;
-    if (count > copied) message.flags |= 0x8u; /* MSG_CTRUNC */
+    message.flags = count > copied ? 0x8u : 0; /* MSG_CTRUNC */
     message.name_length = 0;
     if (!memory_copy_to_user(address, &message, sizeof(message))) return -EFAULT;
     return result;
@@ -663,10 +889,21 @@ int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
             return fd;
         }
         if (family != AF_INET) return -EAFNOSUPPORT;
-        if (type != SOCK_STREAM) return -EOPNOTSUPP;
-        if (protocol && protocol != IPPROTO_TCP) return -EPROTONOSUPPORT;
+        if (type != SOCK_STREAM && type != SOCK_DGRAM) return -EOPNOTSUPP;
+        if (protocol && protocol != (type == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP))
+            return -EPROTONOSUPPORT;
         int fd = socket_allocate();
-        return fd < 0 ? -EMFILE : fd;
+        if (fd < 0) return -EMFILE;
+        linux_socket_t *socket = socket_get((uint64_t)fd);
+        socket->type = (uint8_t)type;
+        socket->nonblock = (a2 & 0x800u) != 0;
+        if (type == SOCK_DGRAM) {
+            int handle = netsock_udp_open();
+            if (handle < 0) { (void)linux_socket_close((uint64_t)fd); return handle; }
+            socket->net_udp = (uint8_t)(handle + 1);
+            socket->port = netsock_udp_port(handle);
+        }
+        return fd;
     }
     if (number == 49) { /* bind */
         linux_socket_t *socket = socket_get(a1);
@@ -687,6 +924,13 @@ int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
         }
         uint16_t port; uint32_t ip;
         if (socket->state != SOCKET_CREATED) return -EINVAL;
+        if (socket->net_udp) {
+            /* UDP sockets get an ephemeral port when created; only port 0
+             * (let the kernel choose) can be honoured. */
+            uint8_t data[8] = {0};
+            if (a3 < sizeof(data) || !memory_copy_from_user(data, a2, sizeof(data))) return -EFAULT;
+            return (data[2] || data[3]) ? -EADDRNOTAVAIL : 0;
+        }
         if (!sockaddr_read(a2, a3, &port, &ip)) return -EFAULT;
         uint32_t local_ip; net_get_config(&local_ip, 0, 0);
         if (ip && ip != local_ip) return -EADDRINUSE;
@@ -722,7 +966,7 @@ int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
                     trace_local_eagain("accept local socket");
                     return -EAGAIN;
                 }
-                task_yield();
+                task_sleep_one_tick();
             }
             unsigned int peer = server->local_pending[server->local_pending_head];
             server->local_pending_head = (server->local_pending_head + 1u) % LOCAL_PENDING_MAX;
@@ -790,31 +1034,84 @@ int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
             trace_local_path("connected to", path);
             return 0;
         }
-        if (socket->state != SOCKET_CREATED || active_socket >= 0 || listening_socket >= 0 ||
-            net_tcp_server_busy())
-            return -EADDRINUSE;
+        if (socket->net_udp) {
+            uint8_t family[2];
+            if (a3 < 2 || !memory_copy_from_user(family, a2, sizeof(family))) return -EFAULT;
+            if (family[0] == 0 && family[1] == 0) { /* AF_UNSPEC dissolves the association */
+                netsock_udp_connect(socket->net_udp - 1, 0, 0);
+                socket->state = SOCKET_CREATED;
+                return 0;
+            }
+            uint16_t port; uint32_t ip;
+            if (!sockaddr_read(a2, a3, &port, &ip)) return -EINVAL;
+            netsock_udp_connect(socket->net_udp - 1, ip, port);
+            socket->state = SOCKET_CONNECTED;
+            socket->peer_address = ip;
+            socket->peer_port = port;
+            return 0;
+        }
+        if (socket->net_tcp) {
+            int state = netsock_tcp_state(socket->net_tcp - 1);
+            if (state == NETSOCK_CONNECTING) return -EALREADY;
+            if (state == NETSOCK_CONNECTED) return -EISCONN;
+            int error = netsock_tcp_take_error(socket->net_tcp - 1);
+            return error ? -error : -ECONNREFUSED;
+        }
+        if (socket->state != SOCKET_CREATED) return -EISCONN;
         uint16_t port; uint32_t ip;
-        if (!sockaddr_read(a2, a3, &port, &ip)) return -EFAULT;
-        if (!net_tcp_connect(ip, port)) return -ETIMEDOUT;
+        if (!sockaddr_read(a2, a3, &port, &ip)) return -EINVAL;
+        /* There is no loopback interface; fail fast instead of timing out. */
+        if ((ip >> 24) == 127 || !ip) return -ECONNREFUSED;
+        int handle = netsock_tcp_connect(ip, port);
+        if (handle < 0) return handle;
+        socket->net_tcp = (uint8_t)(handle + 1);
         socket->state = SOCKET_CONNECTED;
         socket->peer_address = ip;
         socket->peer_port = port;
-        active_socket = socket_index(a1);
-        return 0;
+        if (socket->nonblock) return -EINPROGRESS;
+        while (netsock_tcp_state(handle) == NETSOCK_CONNECTING) {
+            netsock_service();
+            task_sleep_one_tick();
+        }
+        if (netsock_tcp_state(handle) == NETSOCK_CONNECTED) return 0;
+        int error = netsock_tcp_take_error(handle);
+        return error ? -error : -ECONNREFUSED;
     }
     if (number == 44 || number == 46) { /* sendto / sendmsg (contiguous payload only) */
-        (void)a4; (void)a5;
         if (number == 46) return linux_socket_message(a1, a2, 0, a3);
+        linux_socket_t *socket = socket_get(a1);
+        if (socket && (socket->net_tcp || socket->net_udp))
+            return inet_send(socket, a2, a3, a4, socket->net_udp ? a5 : 0, a6);
         return linux_socket_write(a1, a2, a3);
     }
     if (number == 45 || number == 47) { /* recvfrom / recvmsg */
-        (void)a4; (void)a5;
         if (number == 47) return linux_socket_message(a1, a2, 1, a3);
+        linux_socket_t *socket = socket_get(a1);
+        if (socket && (socket->net_tcp || socket->net_udp))
+            return inet_receive(socket, a2, a3, a4, a5, a6);
         return linux_socket_read(a1, a2, a3);
     }
     if (number == 51 || number == 52) { /* getsockname / getpeername */
         linux_socket_t *socket = socket_get(a1);
         if (!socket) return -EBADF;
+        if (socket->net_tcp) {
+            uint16_t local_port, remote_port; uint32_t remote_ip;
+            netsock_tcp_endpoints(socket->net_tcp - 1, &local_port, &remote_ip, &remote_port);
+            if (number == 52) {
+                if (netsock_tcp_state(socket->net_tcp - 1) != NETSOCK_CONNECTED) return -ENOTCONN;
+                return sockaddr_write(a2, a3, remote_port, remote_ip);
+            }
+            uint32_t local_ip; net_get_config(&local_ip, 0, 0);
+            return sockaddr_write(a2, a3, local_port, local_ip);
+        }
+        if (socket->net_udp) {
+            if (number == 52) {
+                if (socket->state != SOCKET_CONNECTED) return -ENOTCONN;
+                return sockaddr_write(a2, a3, socket->peer_port, socket->peer_address);
+            }
+            uint32_t local_ip; net_get_config(&local_ip, 0, 0);
+            return sockaddr_write(a2, a3, socket->port, local_ip);
+        }
         if (number == 52 && socket->state != SOCKET_CONNECTED) return -ENOTSOCK;
         uint32_t ip = 0; uint16_t port = socket->port;
         if (number == 52) { ip = socket->peer_address; port = socket->peer_port; }
@@ -826,6 +1123,11 @@ int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
         linux_socket_t *socket = socket_get(a1);
         if (!socket) return -EBADF;
         if (a2 > 2) return -EINVAL;
+        if (socket->net_tcp) {
+            if (a2 != 0) netsock_tcp_shutdown_write(socket->net_tcp - 1);
+            return 0;
+        }
+        if (socket->net_udp) return 0;
         if (socket->state != SOCKET_CONNECTED) return -ENOTSOCK;
         if (a2 != 0) return linux_socket_close(a1);
         return 0;
@@ -833,6 +1135,24 @@ int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
     if (number == 54 || number == 55) { /* setsockopt / getsockopt */
         linux_socket_t *socket = socket_get(a1);
         if (!socket) return -EBADF;
+        if (!socket->is_local) {
+            /* AF_INET: options are accepted as hints; report what we model. */
+            if (number == 54) return 0;
+            if (!a4 || !a5) return -EFAULT;
+            uint32_t length;
+            if (!memory_copy_from_user(&length, a5, sizeof(length))) return -EFAULT;
+            if (length < sizeof(int)) return -EINVAL;
+            int value = 0;
+            if (a2 == 1 && a3 == 4 && socket->net_tcp) /* SO_ERROR */
+                value = netsock_tcp_take_error(socket->net_tcp - 1);
+            else if (a2 == 1 && a3 == 3) value = socket->type ? socket->type : SOCK_STREAM;
+            else if (a2 == 1 && (a3 == 7 || a3 == 8)) value = 65536; /* SO_SNDBUF / SO_RCVBUF */
+            else if (a2 == 1 && a3 == 30) value = socket->state == SOCKET_LISTENING;
+            else if (a2 == IPPROTO_TCP && a3 == 2) value = 1460; /* TCP_MAXSEG */
+            if (!memory_copy_to_user(a4, &value, sizeof(value))) return -EFAULT;
+            length = sizeof(value);
+            return memory_copy_to_user(a5, &length, sizeof(length)) ? 0 : -EFAULT;
+        }
         int supported = ((a2 == 1 && (a3 == 2 || a3 == 3 || a3 == 4 || a3 == 9 || a3 == 30)) ||
                          (a2 == IPPROTO_TCP && a3 == 1));
         if (socket->is_local && a2 == 1 &&

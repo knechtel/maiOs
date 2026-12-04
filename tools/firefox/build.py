@@ -81,6 +81,9 @@ def package(archive: Path, pixbuf_archive: Path, output: Path):
         app_root = package_root / APP
         app_root.parent.mkdir(parents=True)
         shutil.copytree(source, app_root, symlinks=True)
+        defaults = app_root / "defaults/pref"
+        defaults.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / "tools/firefox/maios.js", defaults / "maios.js")
         build_pixbuf(pixbuf_archive, work, app_root)
         fonts = app_root / "fonts"
         fonts.mkdir(exist_ok=True)

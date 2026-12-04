@@ -1,4 +1,5 @@
 #include "net.h"
+#include "netsock.h"
 #include "scheduler.h"
 
 extern int maios_poll_keyboard_interrupt(void);
@@ -286,6 +287,8 @@ static void handle_ipv4(const uint8_t *frame,uint16_t length)
     int dhcp_unicast=ip[9]==17&&total>=ihl+8&&be16(ip+ihl+2)==68;
     if(destination!=local_ip&&destination!=0xFFFFFFFFu&&destination!=(local_ip|~subnet_mask)&&!dhcp_unicast)return;
     uint16_t payload_length=total-ihl;
+    /* Linux program sockets (netsock) consume their own ports directly. */
+    if(netsock_input(be32(ip+12),ip[9],ip+ihl,payload_length))return;
     ipv4_queue_t *queue = &primary_queue;
     if (ip[9] == 6 && payload_length >= 4) {
         uint16_t port = be16(ip + ihl + 2);

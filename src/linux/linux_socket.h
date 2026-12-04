@@ -9,6 +9,9 @@ void linux_socket_process_exit(unsigned int group, int last_group_reference);
 int linux_socket_fd_valid(uint64_t fd);
 int linux_socket_read_ready(uint64_t fd);
 int linux_socket_write_ready(uint64_t fd);
+/* Linux poll bits (POLLIN, POLLOUT, POLLERR, POLLHUP, POLLRDHUP) for a socket. */
+uint32_t linux_socket_poll(uint64_t fd);
+int64_t linux_socket_ioctl(uint64_t fd, uint64_t request, uint64_t argument);
 int64_t linux_socket_close(uint64_t fd);
 int64_t linux_socket_dup_min(uint64_t fd, uint64_t minimum);
 int64_t linux_socket_dup_to(uint64_t fd, uint64_t target);

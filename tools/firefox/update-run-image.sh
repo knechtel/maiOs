@@ -24,7 +24,7 @@ tar --zstd -xOf "$package" apps/firefox/bin/maios-wayland > "$compositor"
 chmod 755 "$compositor"
 mkdir -p "$stage"
 tar --zstd -xf "$package" -C "$stage" \
-    apps/firefox/fonts.conf apps/firefox/schemas \
+    apps/firefox/fonts.conf apps/firefox/schemas apps/firefox/defaults/pref/maios.js \
     apps/firefox/fonts/DejaVuSans.ttf apps/firefox/fonts/DejaVuSans-Bold.ttf \
     apps/firefox/fonts/DejaVuSansMono.ttf apps/firefox/fonts/DejaVuSerif.ttf \
     apps/firefox/fonts/DejaVu-LICENSE \
@@ -37,6 +37,7 @@ tar --zstd -xf "$package" -C "$stage" \
     for directory in "$icons/Adwaita" "$icons/Adwaita/cursors" \
                      "$icons/default" "$icons/default/cursors" \
                      /apps/firefox/schemas /apps/firefox/fonts \
+                     /apps/firefox/defaults /apps/firefox/defaults/pref \
                      /usr/share/icons /usr/share/icons/Adwaita \
                      /usr/share/icons/Adwaita/cursors /usr/share/icons/default \
                      /usr/share/icons/default/cursors; do
@@ -51,6 +52,8 @@ tar --zstd -xf "$package" -C "$stage" \
     echo 'rm /apps/firefox/bin/maios-wayland'
     echo "write $compositor /apps/firefox/bin/maios-wayland"
     echo 'set_inode_field /apps/firefox/bin/maios-wayland mode 0100755'
+    echo 'rm /apps/firefox/defaults/pref/maios.js'
+    echo "write $stage/apps/firefox/defaults/pref/maios.js /apps/firefox/defaults/pref/maios.js"
     for library in libgdk_pixbuf-2.0.so.0 libpng16.so.16; do
         echo "rm /apps/firefox/lib/$library"
         echo "write $stage/apps/firefox/lib/$library /apps/firefox/lib/$library"
@@ -96,6 +99,7 @@ tar --zstd -xf "$package" -C "$stage" \
 } > "$commands"
 debugfs -w -f "$commands" "$disk" >/dev/null 2>&1
 for path in /apps/firefox/bin/maios-wayland /apps/firefox/fonts.conf \
+            /apps/firefox/defaults/pref/maios.js \
             /apps/firefox/lib/libgdk_pixbuf-2.0.so.0 /apps/firefox/lib/libpng16.so.16 \
             /apps/firefox/fonts/DejaVuSans.ttf \
             /apps/firefox/schemas/gschemas.compiled \

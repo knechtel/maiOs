@@ -43,8 +43,14 @@ static int browser_status;
 static pid_t browser_pid = -1;
 static unsigned int startup_surface_count, startup_commit_count;
 static int first_frame_presented;
-static struct wl_resource *keyboard_resource, *pointer_resource, *seat_resource;
-static struct wl_resource *pointer_focus;
+struct input_binding {
+    struct wl_list link;
+    struct wl_resource *resource;
+    struct wl_resource *focus;
+};
+
+static struct wl_resource *seat_resource;
+static struct wl_list keyboards, pointers;
 static struct wl_resource *keyboard_focus;
 static uint64_t next_map_order;
 static uint32_t input_time;
@@ -101,17 +107,47 @@ static surface_t *visible_toplevel(void)
     return visible;
 }
 
+static int owns_surface(struct input_binding *binding, struct wl_resource *surface)
+{
+    return surface && wl_resource_get_client(binding->resource) == wl_resource_get_client(surface);
+}
+
 static void update_keyboard_focus(void)
 {
     surface_t *visible = visible_toplevel();
     struct wl_resource *focus = visible ? visible->resource : NULL;
-    if (!keyboard_resource || focus == keyboard_focus) return;
-    if (keyboard_focus)
-        wl_keyboard_send_leave(keyboard_resource, ++serial_number, keyboard_focus);
+    if (focus == keyboard_focus) return;
+    struct input_binding *binding;
+    wl_list_for_each(binding, &keyboards, link) {
+        if (owns_surface(binding, keyboard_focus))
+            wl_keyboard_send_leave(binding->resource, ++serial_number, keyboard_focus);
+        if (owns_surface(binding, focus))
+            keyboard_enter(binding->resource, focus);
+    }
     keyboard_focus = focus;
-    keyboard_enter(keyboard_resource, focus);
 }
 
+static void destroy_input_binding(struct wl_resource *resource)
+{
+    struct input_binding *binding = wl_resource_get_user_data(resource);
+    wl_list_remove(&binding->link);
+    free(binding);
+}
+
+static int add_input_binding(struct wl_list *list, struct wl_resource *resource,
+                             const void *implementation)
+{
+    struct input_binding *binding = calloc(1, sizeof(*binding));
+    if (!binding) {
+        wl_resource_post_no_memory(resource);
+        wl_resource_destroy(resource);
+        return 0;
+    }
+    binding->resource = resource;
+    wl_list_insert(list, &binding->link);
+    wl_resource_set_implementation(resource, implementation, binding, destroy_input_binding);
+    return 1;
+}
 
 static long maios_call(long number, uintptr_t a1, uintptr_t a2)
 {
@@ -176,7 +212,9 @@ static void surface_resource_destroy(struct wl_resource *resource)
     if (surface->subsurface) wl_resource_set_user_data(surface->subsurface, NULL);
     if (surface->xdg_surface) wl_resource_set_user_data(surface->xdg_surface, NULL);
     if (surface->toplevel) wl_resource_set_user_data(surface->toplevel, NULL);
-    if (pointer_focus == resource) pointer_focus = NULL;
+    struct input_binding *pointer;
+    wl_list_for_each(pointer, &pointers, link)
+        if (pointer->focus == resource) pointer->focus = NULL;
     if (keyboard_focus == resource) keyboard_focus = NULL;
     wl_list_remove(&surface->sibling);
     surface_t *child, *next;
@@ -564,17 +602,7 @@ static void keyboard_enter(struct wl_resource *resource, struct wl_resource *sur
     wl_array_release(&keys);
 }
 
-static void keyboard_release(struct wl_client *client, struct wl_resource *resource)
-{
-    (void)client;
-    if (keyboard_resource == resource) {
-        keyboard_resource = NULL;
-        keyboard_focus = NULL;
-    }
-    wl_resource_destroy(resource);
-}
-
-static const struct wl_keyboard_interface keyboard_impl = { .release = keyboard_release };
+static const struct wl_keyboard_interface keyboard_impl = { .release = noop_destroy };
 
 static char *make_keymap(void)
 {
@@ -597,8 +625,7 @@ static void seat_get_keyboard(struct wl_client *client, struct wl_resource *seat
     (void)seat;
     struct wl_resource *resource = wl_resource_create(client, &wl_keyboard_interface, 4, id);
     if (!resource) { wl_client_post_no_memory(client); return; }
-    wl_resource_set_implementation(resource, &keyboard_impl, NULL, NULL);
-    keyboard_resource = resource;
+    if (!add_input_binding(&keyboards, resource, &keyboard_impl)) return;
     const char name[] = "maiOS-xkb-keymap";
     int fd = (int)maios_call(319, (uintptr_t)name, 1);
     if (fd < 0) {
@@ -615,8 +642,8 @@ static void seat_get_keyboard(struct wl_client *client, struct wl_resource *seat
                             fd, (uint32_t)size);
     free(text);
     close(fd);
-    keyboard_focus = NULL;
-    update_keyboard_focus();
+    if (owns_surface(wl_resource_get_user_data(resource), keyboard_focus))
+        keyboard_enter(resource, keyboard_focus);
 }
 
 static void seat_get_pointer(struct wl_client *client, struct wl_resource *seat, uint32_t id);
@@ -710,42 +737,33 @@ static void pointer_set_cursor(struct wl_client *client, struct wl_resource *res
                                uint32_t serial, struct wl_resource *surface,
                                int32_t x, int32_t y)
 { (void)client; (void)resource; (void)serial; (void)surface; (void)x; (void)y; }
-static void pointer_release(struct wl_client *client, struct wl_resource *resource)
-{
-    (void)client;
-    if (pointer_resource == resource) pointer_resource = NULL;
-    wl_resource_destroy(resource);
-}
 static const struct wl_pointer_interface pointer_impl = {
-    .set_cursor = pointer_set_cursor, .release = pointer_release
+    .set_cursor = pointer_set_cursor, .release = noop_destroy
 };
 static void seat_get_pointer(struct wl_client *client, struct wl_resource *seat, uint32_t id)
 {
     (void)seat;
     struct wl_resource *resource = wl_resource_create(client, &wl_pointer_interface, 5, id);
     if (!resource) { wl_client_post_no_memory(client); return; }
-    wl_resource_set_implementation(resource, &pointer_impl, NULL, NULL);
-    pointer_resource = resource;
-}
-
-static void deliver_key(uint32_t key, uint32_t state)
-{
-    if (!keyboard_resource) return;
-    wl_keyboard_send_key(keyboard_resource, ++serial_number, input_time, key, state);
+    add_input_binding(&pointers, resource, &pointer_impl);
 }
 
 static void deliver_key_with_shift(uint32_t key, int shift)
 {
-    if (!keyboard_resource) return;
-    if (shift) {
-        deliver_key(42, WL_KEYBOARD_KEY_STATE_PRESSED);
-        wl_keyboard_send_modifiers(keyboard_resource, ++serial_number, 1, 0, 0, 0);
-    }
-    deliver_key(key, WL_KEYBOARD_KEY_STATE_PRESSED);
-    deliver_key(key, WL_KEYBOARD_KEY_STATE_RELEASED);
-    if (shift) {
-        deliver_key(42, WL_KEYBOARD_KEY_STATE_RELEASED);
-        wl_keyboard_send_modifiers(keyboard_resource, ++serial_number, 0, 0, 0, 0);
+    struct input_binding *binding;
+    wl_list_for_each(binding, &keyboards, link) {
+        if (!owns_surface(binding, keyboard_focus)) continue;
+        struct wl_resource *resource = binding->resource;
+        if (shift) {
+            wl_keyboard_send_key(resource, ++serial_number, input_time, 42, WL_KEYBOARD_KEY_STATE_PRESSED);
+            wl_keyboard_send_modifiers(resource, ++serial_number, 1, 0, 0, 0);
+        }
+        wl_keyboard_send_key(resource, ++serial_number, input_time, key, WL_KEYBOARD_KEY_STATE_PRESSED);
+        wl_keyboard_send_key(resource, ++serial_number, input_time, key, WL_KEYBOARD_KEY_STATE_RELEASED);
+        if (shift) {
+            wl_keyboard_send_key(resource, ++serial_number, input_time, 42, WL_KEYBOARD_KEY_STATE_RELEASED);
+            wl_keyboard_send_modifiers(resource, ++serial_number, 0, 0, 0, 0);
+        }
     }
 }
 
@@ -800,24 +818,31 @@ static void deliver_character(uint32_t character)
 
 static void deliver_pointer(const struct maios_display_event *input)
 {
-    if (!pointer_resource) return;
     surface_t *surface = visible_toplevel();
-    if (!surface || input->x < 0 || input->y < 0) return;
+    struct wl_resource *focus = surface && input->x >= 0 && input->y >= 0
+                                ? surface->resource : NULL;
     wl_fixed_t x = wl_fixed_from_int(input->x), y = wl_fixed_from_int(input->y);
-    if (pointer_focus != surface->resource) {
-        if (pointer_focus)
-            wl_pointer_send_leave(pointer_resource, ++serial_number, pointer_focus);
-        wl_pointer_send_enter(pointer_resource, ++serial_number, surface->resource, x, y);
-        pointer_focus = surface->resource;
-    } else {
-        wl_pointer_send_motion(pointer_resource, input_time, x, y);
+    struct input_binding *binding;
+    wl_list_for_each(binding, &pointers, link) {
+        struct wl_resource *resource = binding->resource;
+        struct wl_resource *target = owns_surface(binding, focus) ? focus : NULL;
+        if (!target && !binding->focus) continue;
+        if (binding->focus != target) {
+            if (binding->focus)
+                wl_pointer_send_leave(resource, ++serial_number, binding->focus);
+            if (target)
+                wl_pointer_send_enter(resource, ++serial_number, target, x, y);
+            binding->focus = target;
+        } else {
+            wl_pointer_send_motion(resource, input_time, x, y);
+        }
+        if (target && input->type == MAIOS_DISPLAY_BUTTON) {
+            uint32_t button = input->value == 1 ? 0x110u : input->value == 2 ? 0x111u : 0x112u;
+            wl_pointer_send_button(resource, ++serial_number, input_time, button,
+                input->pressed ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED);
+        }
+        if (wl_resource_get_version(resource) >= 5) wl_pointer_send_frame(resource);
     }
-    if (input->type == MAIOS_DISPLAY_BUTTON) {
-        uint32_t button = input->value == 1 ? 0x110u : input->value == 2 ? 0x111u : 0x112u;
-        wl_pointer_send_button(pointer_resource, ++serial_number, input_time, button,
-            input->pressed ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED);
-    }
-    if (wl_resource_get_version(pointer_resource) >= 5) wl_pointer_send_frame(pointer_resource);
 }
 
 static void dispatch_input(void)
@@ -1020,6 +1045,8 @@ int main(int argc, char **argv)
         return 2;
     }
     struct wl_event_loop *loop = wl_display_get_event_loop(display);
+    wl_list_init(&keyboards);
+    wl_list_init(&pointers);
     wl_list_init(&client_created_listener.link);
     client_created_listener.notify = trace_client_created;
     wl_display_add_client_created_listener(display, &client_created_listener);
@@ -1042,7 +1069,6 @@ int main(int argc, char **argv)
     setenv("GDK_BACKEND", "wayland", 1);
     setenv("MOZ_ENABLE_WAYLAND", "1", 1);
     setenv("MOZ_DISABLE_WAYLAND_PROXY", "1", 1);
-    setenv("MOZ_LOG", "timestamp,sync,Widget:5,WidgetWayland:5,nsAppRunner:5,nsWindow:5", 1);
     setenv("DBUS_SESSION_BUS_ADDRESS", "disabled:", 1);
     setenv("DBUS_SYSTEM_BUS_ADDRESS", "disabled:", 1);
     setenv("MOZ_DBUS_REMOTE", "0", 1);

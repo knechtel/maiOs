@@ -72,11 +72,11 @@ $(ARCH_STAMP): $(TMPDIR)/.ready
 	@touch $@
 
 MAIOS_CPPFLAGS = -I. -Isrc/net -Isrc/fs -Isrc/linux -Isrc/packages -Isrc/ui
-KERNEL_OBJECTS = boot.o scheduler.o build/maios/linux/linux_compat.o build/maios/linux/linux_socket.o build/maios/linux/linux_pty.o build/maios/linux/linux_memfd.o \
+KERNEL_OBJECTS = boot.o scheduler.o build/maios/linux/linux_compat.o build/maios/linux/linux_socket.o build/maios/linux/linux_pty.o build/maios/linux/linux_memfd.o build/maios/linux/linux_tmpfs.o \
     build/maios/linux/linux_elf.o build/maios/linux/linux_fs.o memory.o build/maios/packages/archpkg.o build/maios/packages/archrepo.o \
     zstd.o $(CPYTHON_KERNEL_OBJECT) build/maios/ui/terminal_auth.o build/maios/ui/login_screen.o build/platform_power.o \
     $(DROPBEAR_OBJECT) $(SSH_SHELL_OBJECT) build/maios/packages/pacman.o gitpack.o build/maios/fs/ext4.o \
-    build/maios/fs/virtio_blk.o build/maios/net/e1000.o build/maios/net/net.o build/maios/net/https.o build/maios/net/https_roots.o \
+    build/maios/fs/virtio_blk.o build/maios/net/e1000.o build/maios/net/net.o build/maios/net/netsock.o build/maios/net/https.o build/maios/net/https_roots.o \
     freestanding.o libbearssl-maios.a
 MAIOS_OBJECTS = $(filter build/maios/%.o,$(KERNEL_OBJECTS))
 KERNEL_LIBRARIES = $(CPYTHON_ADAPTER) $(CPYTHON_ARCHIVE) $(CPYTHON_RUNTIME)
@@ -209,7 +209,7 @@ $(FIREFOX_PIXBUF_ARCHIVE):
 	printf '%s  %s\n' 919f529512961a12e81cd4b4b466a48c3933469e7f9a310c6513cd4fb252ba3c $@.tmp | sha256sum --check
 	mv $@.tmp $@
 
-$(FIREFOX_PACKAGE): tools/firefox/build.py tools/firefox/maios_wayland.c src/linux/maios_display.h tools/firefox/fonts.conf tools/firefox/org.gnome.desktop.interface.gschema.xml $(FIREFOX_ARCHIVE) $(FIREFOX_PIXBUF_ARCHIVE)
+$(FIREFOX_PACKAGE): tools/firefox/build.py tools/firefox/maios_wayland.c src/linux/maios_display.h tools/firefox/fonts.conf tools/firefox/maios.js tools/firefox/org.gnome.desktop.interface.gschema.xml $(FIREFOX_ARCHIVE) $(FIREFOX_PIXBUF_ARCHIVE)
 	python3 tools/firefox/build.py $(FIREFOX_ARCHIVE) --pixbuf-archive $(FIREFOX_PIXBUF_ARCHIVE) --output $@
 
 firefox-package: $(FIREFOX_PACKAGE)

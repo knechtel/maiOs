@@ -1,0 +1,51 @@
+#ifndef MAIOS_LINUX_TMPFS_H
+#define MAIOS_LINUX_TMPFS_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+/* RAM-backed filesystem mounted at /tmp.
+ *
+ * ext4 writes are synchronous and rewrite whole files, so programs that keep
+ * scratch data in /tmp (Firefox's profile, SQLite journals, Wayland lock files)
+ * used to saturate the disk and starve every other task. Files under /tmp now
+ * live only in memory. They last for one Linux session (the program started
+ * from the maiOS shell or desktop, with all of its children): the kernel
+ * reclaims that session's memory when it ends.
+ *
+ * Node handles are positive integers; 0 means "no node". Functions returning
+ * int64_t give a node handle or 0 on success and a negative Linux errno on
+ * failure. */
+
+#define TMPFS_PATH_CAPACITY 128u
+
+/* Forgets every file without freeing pages. Called when a Linux session ends,
+ * because memory_reset_user() reclaims the whole user page pool, including
+ * the pages tmpfs took from it. */
+void tmpfs_reset(void);
+
+/* Builds the normalized absolute form of `path` (relative paths start at the
+ * current ext4 directory). Returns 1 when it lies inside /tmp, 0 when it
+ * belongs to ext4, or a negative errno when the path is invalid. */
+int tmpfs_canonical(const char *path, char canonical[TMPFS_PATH_CAPACITY]);
+
+int64_t tmpfs_lookup(const char *canonical, int follow_symlinks);
+int64_t tmpfs_create(const char *canonical, int directory, const char *symlink_target);
+int64_t tmpfs_unlink(const char *canonical, int directory);
+int64_t tmpfs_rename(const char *old_canonical, const char *new_canonical);
+int64_t tmpfs_readlink(const char *canonical, char *buffer, size_t capacity);
+
+int tmpfs_is_directory(unsigned int node);
+uint32_t tmpfs_size(unsigned int node);
+uint64_t tmpfs_inode(unsigned int node);
+void tmpfs_ref(unsigned int node);
+void tmpfs_unref(unsigned int node);
+
+void tmpfs_load(unsigned int node, uint32_t offset, uint8_t *data, size_t size);
+int64_t tmpfs_store(unsigned int node, uint32_t offset, const uint8_t *data, size_t size);
+int64_t tmpfs_truncate(unsigned int node, uint32_t size);
+/* Copies the name of the index-th child of a directory. Returns 1 when the
+ * entry exists, 0 past the end. */
+int tmpfs_child(unsigned int directory, uint32_t index, char name[64], int *is_directory);
+
+#endif

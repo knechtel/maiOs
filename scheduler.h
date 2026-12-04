@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 
-#define MAIOS_TASK_LIMIT 128u
+#define MAIOS_TASK_LIMIT 192u
 
 typedef void (*task_entry_t)(void *argument);
 
@@ -31,11 +31,11 @@ int task_block_on_if_unchanged(uint64_t key, volatile uint64_t *generation,
 int task_block_on_if_u32_unchanged(uint64_t key, volatile uint32_t *value,
                                    uint32_t expected_value, uint64_t deadline);
 unsigned int task_wake_key(uint64_t key, unsigned int maximum);
-void task_exit_current(void);
-void task_exit_current_waitable(void);
+void task_mark_exited(unsigned int id, int waitable);
 void task_reap(unsigned int id);
 void task_kill_linux_threads(void);
 void task_yield(void);
+void task_sleep_one_tick(void);
 unsigned int task_count(void);
 uint64_t scheduler_ticks(void);
 uint64_t *scheduler_tick(uint64_t *saved_stack, uint64_t hardware_irq);

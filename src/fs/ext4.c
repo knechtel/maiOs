@@ -752,7 +752,31 @@ static int ext4_read_block_impl(uint32_t index,uint8_t *data){
     if(!read_inode)return 0;
     int mapped=inode_map_block(read_inode,read_inode_data,index,0,&block);
     if(mapped==2){zero(data,BLOCK_SIZE);return 1;}
-    return mapped==1&&block_read(block,data);
+    if(mapped!=1 || block>=blocks_count)return 0;
+
+    uint32_t size=rd32(read_inode_data+4);
+    block_cache_entry_t *entry=&block_cache[block%BLOCK_CACHE_ENTRIES];
+    if(size>=1024u*BLOCK_SIZE && (!entry->valid || entry->block!=block)){
+        /* Fetch consecutive blocks of this file with one disk request. */
+        uint32_t count=1;
+        uint32_t file_blocks=size/BLOCK_SIZE+(size%BLOCK_SIZE!=0);
+        while(count<VIRTIO_BLK_MAX_READ_BLOCKS && index+count<file_blocks){
+            uint32_t next;
+            if(inode_map_block(read_inode,read_inode_data,index+count,0,&next)!=1 ||
+               next!=block+count || next>=blocks_count)break;
+            ++count;
+        }
+        static uint8_t batch[VIRTIO_BLK_MAX_READ_BLOCKS*BLOCK_SIZE];
+        if(count>1 && virtio_blk_read_blocks(block*2,count,batch)){
+            for(uint32_t i=0;i<count;++i){
+                block_cache_entry_t *cached=&block_cache[(block+i)%BLOCK_CACHE_ENTRIES];
+                copy(cached->data,batch+i*BLOCK_SIZE,BLOCK_SIZE);
+                cached->block=block+i;
+                cached->valid=1;
+            }
+        }
+    }
+    return block_read(block,data);
 }
 static void ext4_read_end_impl(void){read_inode=0;zero(read_inode_data,sizeof(read_inode_data));}
 static int ext4_write_begin_impl(const char *name, uint16_t mode){

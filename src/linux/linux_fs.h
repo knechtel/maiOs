@@ -4,12 +4,16 @@
 #include <stdint.h>
 
 void linux_fs_process_reset(void);
+void linux_fs_process_fork(unsigned int parent, unsigned int child);
+void linux_fs_process_exit(unsigned int group, int last_group_reference);
 void linux_fs_set_executable_path(const char *path);
 int64_t linux_fs_open(uint64_t user_path, uint64_t flags, uint64_t mode);
 int64_t linux_fs_openat(uint64_t dirfd, uint64_t user_path,
                         uint64_t flags, uint64_t mode);
 int64_t linux_fs_close(uint64_t fd);
 int linux_fs_fd_valid(uint64_t fd);
+int linux_fs_fd_redirected(uint64_t fd);
+int64_t linux_fs_dup_to(uint64_t source, uint64_t target);
 int64_t linux_fs_read(uint64_t fd, uint64_t user_buffer, uint64_t count,
                       uint64_t offset, int positional);
 int64_t linux_fs_write(uint64_t fd, uint64_t user_buffer, uint64_t count,
@@ -25,6 +29,11 @@ int64_t linux_fs_fsync(uint64_t fd);
 int64_t linux_fs_ftruncate(uint64_t fd, int64_t length);
 int64_t linux_fs_map_file(uint64_t fd, uint64_t file_offset,
                           uint64_t user_address, uint64_t length);
+/* Maps a read-only cached file copy-on-write into fresh (unmapped) pages.
+ * Returns 1 when mapped, 0 when the descriptor is not cached (use the copying
+ * path), or a negative errno. */
+int64_t linux_fs_map_file_cow(uint64_t fd, uint64_t file_offset, uint64_t user_address,
+                              uint64_t length, int writable);
 int64_t linux_fs_unlink(uint64_t user_path, int directory);
 int64_t linux_fs_mkdir(uint64_t user_path);
 int64_t linux_fs_symlink(uint64_t user_target, uint64_t user_path);

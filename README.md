@@ -57,6 +57,9 @@ de syscalls inclui memória (`brk`, `mmap` anônimo e de arquivo, `mprotect`,
 `munmap`), TLS, chamadas de arquivo ext4, sinais básicos e console com termios,
 setas e um subconjunto ANSI. O Vim 9.2 do Arch foi testado no console serial
 do QEMU, incluindo a gravação de um arquivo. A ABI Linux continua incompleta.
+Para programas Linux, `/tmp` é um tmpfs em memória (até 512 MiB): arquivos ali
+não tocam o ext4 e somem no reboot. O perfil do Firefox fica em
+`/tmp/firefox-profile`, então ele é recriado a cada boot.
 `make run` configura 256 MiB para o pool de páginas de usuário.
 
 Para gravar várias linhas, use `write NOME`, digite o conteúdo e finalize com um

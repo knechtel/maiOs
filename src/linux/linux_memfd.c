@@ -3,11 +3,14 @@
 #include <string.h>
 #include "linux_memfd.h"
 #include "memory.h"
+#include "scheduler.h"
 
 #define MEMFD_FIRST 152u
 #define MEMFD_COUNT 128u
 #define MEMFD_ALIAS_FIRST (MEMFD_FIRST + MEMFD_COUNT)
 #define MEMFD_ALIAS_COUNT 128u
+#define MEMFD_FD_LIMIT (MEMFD_ALIAS_FIRST + MEMFD_ALIAS_COUNT)
+#define MEMFD_RIGHT_READONLY 0x100u
 #define MEMFD_MAX_PAGES 8192u
 #define MEMFD_MAX_SIZE ((uint64_t)MEMFD_MAX_PAGES * 4096u)
 #define MEMFD_CLOEXEC 1u
@@ -30,31 +33,39 @@ typedef struct {
     uint64_t pages[MEMFD_MAX_PAGES];
     uint64_t size, position;
     uint32_t page_count, references;
-    uint8_t used, original_open, seals;
+    uint8_t used, seals;
 } linux_memfd_t;
 
 static linux_memfd_t memfds[MEMFD_COUNT];
-/* Keep duplicated descriptors separate from the original memfd descriptors. */
-static uint8_t memfd_aliases[MEMFD_ALIAS_COUNT];
-static uint8_t memfd_readonly[MEMFD_ALIAS_COUNT];
+/* Each entry keeps the object number and the descriptor's access mode. */
+static uint16_t memfd_fds[MAIOS_TASK_LIMIT][MEMFD_FD_LIMIT];
+
+static uint16_t *memfd_table(void)
+{
+    unsigned int group = task_linux_files_group(task_current_id());
+    return group < MAIOS_TASK_LIMIT ? memfd_fds[group] : NULL;
+}
+
+static unsigned int memfd_object(uint16_t entry)
+{
+    return (entry & 0xffu) - 1u;
+}
+
+static uint16_t memfd_entry(uint64_t fd)
+{
+    uint16_t *table = memfd_table();
+    return table && fd < MEMFD_FD_LIMIT ? table[fd] : 0;
+}
 
 static int memfd_is_readonly(uint64_t fd)
 {
-    return fd >= MEMFD_ALIAS_FIRST && fd < MEMFD_ALIAS_FIRST + MEMFD_ALIAS_COUNT &&
-           memfd_readonly[fd - MEMFD_ALIAS_FIRST];
+    return (memfd_entry(fd) & MEMFD_RIGHT_READONLY) != 0;
 }
 
 static int memfd_index(uint64_t fd)
 {
-    if (fd >= MEMFD_FIRST && fd < MEMFD_FIRST + MEMFD_COUNT) {
-        unsigned int index = (unsigned int)(fd - MEMFD_FIRST);
-        return memfds[index].original_open ? (int)index : -1;
-    }
-    if (fd >= MEMFD_ALIAS_FIRST && fd < MEMFD_ALIAS_FIRST + MEMFD_ALIAS_COUNT) {
-        uint8_t reference = memfd_aliases[fd - MEMFD_ALIAS_FIRST];
-        if (reference && memfds[reference - 1u].used) return (int)reference - 1;
-    }
-    return -1;
+    uint16_t entry = memfd_entry(fd);
+    return entry ? (int)memfd_object(entry) : -1;
 }
 
 int linux_memfd_fd_valid(uint64_t fd)
@@ -64,8 +75,7 @@ int linux_memfd_fd_valid(uint64_t fd)
 
 void linux_memfd_process_reset(void)
 {
-    for (unsigned int i = 0; i < MEMFD_ALIAS_COUNT; ++i)
-        memfd_aliases[i] = memfd_readonly[i] = 0;
+    memset(memfd_fds, 0, sizeof(memfd_fds));
     for (unsigned int i = 0; i < MEMFD_COUNT; ++i) {
         linux_memfd_t *file = &memfds[i];
         for (uint32_t page = 0; page < file->page_count; ++page) {
@@ -73,6 +83,32 @@ void linux_memfd_process_reset(void)
             memory_free_page(file->pages[page]);
         }
         *file = (linux_memfd_t){0};
+    }
+}
+
+void linux_memfd_process_fork(unsigned int parent, unsigned int child)
+{
+    unsigned int source = task_linux_files_group(parent);
+    unsigned int target = task_linux_files_group(child);
+    if (source >= MAIOS_TASK_LIMIT || target >= MAIOS_TASK_LIMIT || source == target) return;
+    for (unsigned int fd = 0; fd < MEMFD_FD_LIMIT; ++fd) {
+        uint16_t entry = memfd_fds[source][fd];
+        memfd_fds[target][fd] = entry;
+        if (entry) ++memfds[memfd_object(entry)].references;
+    }
+}
+
+void linux_memfd_release_right(uint64_t entry)
+{
+    if (entry) --memfds[memfd_object((uint16_t)entry)].references;
+}
+
+void linux_memfd_process_exit(unsigned int group, int last_group_reference)
+{
+    if (group >= MAIOS_TASK_LIMIT || !last_group_reference) return;
+    for (unsigned int fd = 0; fd < MEMFD_FD_LIMIT; ++fd) {
+        linux_memfd_release_right(memfd_fds[group][fd]);
+        memfd_fds[group][fd] = 0;
     }
 }
 
@@ -97,13 +133,19 @@ int64_t linux_memfd_create(uint64_t user_name, uint64_t flags)
         if (!name[length]) break;
     }
     if (length == sizeof(name)) return -22;
+    uint16_t *table = memfd_table();
+    if (!table) return -9;
+    unsigned int fd = MEMFD_FIRST;
+    while (fd < MEMFD_ALIAS_FIRST && table[fd]) ++fd;
+    if (fd == MEMFD_ALIAS_FIRST) return -24;
     for (unsigned int i = 0; i < MEMFD_COUNT; ++i) {
         if (memfds[i].used && !reclaim_memfd(&memfds[i])) continue;
-        memfds[i].used = memfds[i].original_open = 1;
+        memfds[i].used = 1;
+        table[fd] = (uint16_t)(i + 1u);
         memfds[i].references = 1;
         if (flags & MEMFD_NOEXEC_SEAL) memfds[i].seals = MEMFD_SEAL_EXEC;
         else memfds[i].seals = flags & MEMFD_ALLOW_SEALING ? 0 : MEMFD_SEAL_SEAL;
-        return MEMFD_FIRST + i;
+        return fd;
     }
     return -24;
 }
@@ -124,53 +166,61 @@ int64_t linux_memfd_seals(uint64_t fd, uint64_t seals, int add)
 
 int64_t linux_memfd_close(uint64_t fd)
 {
-    int index = memfd_index(fd);
-    if (index < 0) return -9;
-    if (fd >= MEMFD_ALIAS_FIRST && fd < MEMFD_ALIAS_FIRST + MEMFD_ALIAS_COUNT)
-        memfd_aliases[fd - MEMFD_ALIAS_FIRST] = 0;
-    else
-        memfds[index].original_open = 0;
-    if (memfds[index].references) --memfds[index].references;
-    /* A later memfd_create can reuse the object after its mappings are gone. */
+    uint16_t entry = memfd_entry(fd);
+    if (!entry) return -9;
+    memfd_table()[fd] = 0;
+    linux_memfd_release_right(entry);
     return 0;
 }
 
-int64_t linux_memfd_dup_min(uint64_t fd, uint64_t minimum)
+static int64_t install_memfd(uint16_t entry, uint64_t minimum)
 {
-    int index = memfd_index(fd);
-    if (index < 0) return -9;
+    uint16_t *table = memfd_table();
+    if (!table) return -9;
     uint64_t candidate = minimum < MEMFD_ALIAS_FIRST ? MEMFD_ALIAS_FIRST : minimum;
-    if (candidate >= MEMFD_ALIAS_FIRST + MEMFD_ALIAS_COUNT) return -24;
-    for (; candidate < MEMFD_ALIAS_FIRST + MEMFD_ALIAS_COUNT; ++candidate) {
-        unsigned int slot = (unsigned int)(candidate - MEMFD_ALIAS_FIRST);
-        if (memfd_aliases[slot]) continue;
-        if (memfds[index].references == UINT32_MAX) return -24;
-        memfd_aliases[slot] = (uint8_t)(index + 1u);
-        memfd_readonly[slot] = memfd_is_readonly(fd);
-        ++memfds[index].references;
+    for (; candidate < MEMFD_FD_LIMIT; ++candidate) {
+        if (table[candidate]) continue;
+        table[candidate] = entry;
+        ++memfds[memfd_object(entry)].references;
         return (int64_t)candidate;
     }
     return -24;
 }
 
+int64_t linux_memfd_dup_min(uint64_t fd, uint64_t minimum)
+{
+    uint16_t entry = memfd_entry(fd);
+    return entry ? install_memfd(entry, minimum) : -9;
+}
+
+int linux_memfd_dup_target_valid(uint64_t target)
+{
+    return target < 128u || (target >= MEMFD_FIRST && target < MEMFD_FD_LIMIT);
+}
+
 int64_t linux_memfd_dup_to(uint64_t fd, uint64_t target)
 {
-    int index = memfd_index(fd);
-    if (index < 0) return -9;
+    uint16_t entry = memfd_entry(fd);
+    if (!entry || !linux_memfd_dup_target_valid(target)) return -9;
     if (target == fd) return (int64_t)target;
-    if (target < MEMFD_ALIAS_FIRST || target >= MEMFD_ALIAS_FIRST + MEMFD_ALIAS_COUNT)
-        return -9;
-    unsigned int slot = (unsigned int)(target - MEMFD_ALIAS_FIRST);
-    if (memfd_aliases[slot]) {
-        unsigned int previous = memfd_aliases[slot] - 1u;
-        memfd_aliases[slot] = 0;
-        if (memfds[previous].references) --memfds[previous].references;
-    }
-    if (memfds[index].references == UINT32_MAX) return -24;
-    memfd_aliases[slot] = (uint8_t)(index + 1u);
-    memfd_readonly[slot] = memfd_is_readonly(fd);
-    ++memfds[index].references;
+    uint16_t *table = memfd_table();
+    linux_memfd_release_right(table[target]);
+    table[target] = entry;
+    ++memfds[memfd_object(entry)].references;
     return (int64_t)target;
+}
+
+int64_t linux_memfd_retain_right(uint64_t fd)
+{
+    uint16_t entry = memfd_entry(fd);
+    if (!entry) return -9;
+    ++memfds[memfd_object(entry)].references;
+    return entry;
+}
+
+int64_t linux_memfd_receive_right(uint64_t entry)
+{
+    return install_memfd((uint16_t)entry, 0);
 }
 
 int64_t linux_memfd_reopen(const char *path, uint64_t flags)
@@ -189,7 +239,7 @@ int64_t linux_memfd_reopen(const char *path, uint64_t flags)
     if (flags & 0x10000u) return -20; /* O_DIRECTORY */
     if (flags & (3u | 0x40u | 0x200u)) return -13;
     int64_t reopened = linux_memfd_dup_min(fd, 0);
-    if (reopened >= 0) memfd_readonly[reopened - MEMFD_ALIAS_FIRST] = 1;
+    if (reopened >= 0) memfd_table()[reopened] |= MEMFD_RIGHT_READONLY;
     return reopened;
 }
 

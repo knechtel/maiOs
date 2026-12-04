@@ -1,6 +1,8 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "linux_pty.h"
+#include "linux_socket.h"
+#include "linux_memfd.h"
 #include "memory.h"
 #include "scheduler.h"
 
@@ -113,7 +115,7 @@ static int64_t endpoint_allocate(uint8_t endpoint)
     unsigned int task = task_linux_files_group(task_current_id());
     if (task >= MAIOS_TASK_LIMIT) return -EMFILE;
     for (uint64_t fd = PTY_FD_FIRST; fd < PTY_FD_LIMIT; ++fd) {
-        if (task_fd_pty[task][fd]) continue;
+        if (task_fd_pty[task][fd] || linux_socket_fd_valid(fd) || linux_memfd_fd_valid(fd)) continue;
         task_fd_pty[task][fd] = endpoint;
         ++pty_references[endpoint];
         return (int64_t)fd;
@@ -227,7 +229,9 @@ int64_t linux_pty_dup_min(uint64_t fd, uint64_t minimum)
     if (pty_references[endpoint] == UINT16_MAX) return -EMFILE;
     unsigned int task = task_linux_files_group(task_current_id());
     uint64_t candidate = minimum < PTY_FD_FIRST ? PTY_FD_FIRST : minimum;
-    while (candidate < PTY_FD_LIMIT && task_fd_pty[task][candidate]) ++candidate;
+    while (candidate < PTY_FD_LIMIT &&
+           (task_fd_pty[task][candidate] || linux_socket_fd_valid(candidate) ||
+            linux_memfd_fd_valid(candidate))) ++candidate;
     if (candidate >= PTY_FD_LIMIT) return -EMFILE;
     task_fd_pty[task][candidate] = endpoint;
     ++pty_references[endpoint];

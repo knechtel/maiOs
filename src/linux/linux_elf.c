@@ -484,11 +484,10 @@ int64_t linux_elf_execve(uint64_t user_path, uint64_t user_argv,
     }
 
     uint64_t original_space = memory_current_address_space(), staged_space = 0;
-    if (!memory_clone_address_space(&staged_space)) {
+    if (!memory_create_address_space(&staged_space)) {
         scheduler_critical_leave(); return -12;
     }
     memory_switch_address_space(staged_space);
-    memory_clear_user_space(staged_space);
     uint64_t bias = header->type == ELF_ET_EXEC ?
                     (exec_is_prebased(header, programs) ? 0 : MAIOS_USER_BASE) :
                     MAIOS_USER_BASE + MAIN_PIE_OFFSET;

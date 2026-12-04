@@ -340,20 +340,17 @@ unsigned int task_wake_key(uint64_t key, unsigned int maximum)
     return woke;
 }
 
-void task_exit_current(void)
+void task_mark_exited(unsigned int id, int waitable)
 {
-    tasks[current_task].state = TASK_UNUSED;
-    tasks[current_task].linux_user = 0;
-    task_yield();
-    for (;;) __asm__ volatile("cli; hlt");
-}
-
-void task_exit_current_waitable(void)
-{
-    tasks[current_task].state = TASK_EXITED;
-    tasks[current_task].wait_key = 0;
-    task_yield();
-    for (;;) __asm__ volatile("cli; hlt");
+    if (id == TASK_MAIN || id >= MAIOS_TASK_LIMIT) return;
+    task_t *task = &tasks[id];
+    task->state = waitable ? TASK_EXITED : TASK_UNUSED;
+    task->wait_key = 0;
+    task->wait_deadline = 0;
+    if (!waitable) {
+        task->linux_user = 0;
+        task->address_space = 0;
+    }
 }
 
 void task_reap(unsigned int id)
@@ -378,6 +375,18 @@ void task_kill_linux_threads(void)
 void task_yield(void)
 {
     __asm__ volatile("int $0x30" : : : "memory");
+}
+
+void task_sleep_one_tick(void)
+{
+    uint64_t flags;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
+    task_t *task = &tasks[current_task];
+    task->wait_key = 0;
+    task->wait_deadline = pit_ticks + 1;
+    task->state = TASK_BLOCKED;
+    task_yield();
+    if (flags & 0x200) __asm__ volatile("sti" : : : "memory");
 }
 
 void scheduler_critical_enter(void)

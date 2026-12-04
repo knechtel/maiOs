@@ -1,6 +1,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "memory.h"
+#include "scheduler.h"
 
 #define PAGE_SIZE 4096ull
 #define PAGE_PRESENT 0x001ull
@@ -9,15 +10,18 @@
 #define PAGE_SHARED 0x200ull
 #define PAGE_RESERVED 0x400ull
 #define PAGE_PREPARING 0x800ull
+#define PAGE_COW (1ull << 52)
+#define PAGE_COW_WRITABLE (1ull << 53)
 #define PAGE_ADDRESS 0x000ffffffffff000ull
 #define IDENTITY_MAPPED_MEMORY_LIMIT 0x100000000ull
-#define FREE_PAGE_CAPACITY 262144u
+#define FREE_PAGE_CAPACITY (IDENTITY_MAPPED_MEMORY_LIMIT / PAGE_SIZE)
 
 static uint64_t next_free_page;
 static uint64_t physical_memory_limit;
-static uint64_t free_pages[FREE_PAGE_CAPACITY];
+static uint32_t free_pages[FREE_PAGE_CAPACITY];
 static uint32_t free_page_count;
-static uint16_t shared_page_mappings[IDENTITY_MAPPED_MEMORY_LIMIT / PAGE_SIZE];
+static uint16_t shared_page_mappings[FREE_PAGE_CAPACITY];
+static uint16_t cow_page_mappings[FREE_PAGE_CAPACITY];
 static uint64_t first_free_page;
 extern uint64_t pml4_table[];
 extern uint64_t pdpt_table[];
@@ -85,6 +89,7 @@ void memory_reset_user(uint64_t checkpoint)
     uint64_t *active_pdpt = (uint64_t *)(uintptr_t)(active_pml4[0] & PAGE_ADDRESS);
     for (unsigned int i = 256; i < 512; ++i) active_pdpt[i] = 0;
     next_free_page = checkpoint;
+    for (size_t i = 0; i < FREE_PAGE_CAPACITY; ++i) cow_page_mappings[i] = 0;
     uint64_t cr3;
     __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
     __asm__ volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
@@ -116,6 +121,21 @@ static void copy_physical_page(uint64_t destination, uint64_t source)
     for (size_t i = 0; i < PAGE_SIZE / sizeof(uint64_t); ++i) to[i] = from[i];
 }
 
+static void release_user_mapping(uint64_t entry)
+{
+    uint64_t physical = entry & PAGE_ADDRESS;
+    if (!(entry & PAGE_USER) || !physical) return;
+    if (entry & PAGE_SHARED) {
+        uint16_t *references = &shared_page_mappings[physical / PAGE_SIZE];
+        if (*references) --*references;
+    } else if (entry & PAGE_COW) {
+        uint16_t *references = &cow_page_mappings[physical / PAGE_SIZE];
+        if (--*references == 0) memory_free_page(physical);
+    } else {
+        memory_free_page(physical);
+    }
+}
+
 void memory_clear_user_space(uint64_t address_space)
 {
     if (!address_space) return;
@@ -133,14 +153,8 @@ void memory_clear_user_space(uint64_t address_space)
                 if (!(pd[k] & PAGE_PRESENT) || (pd[k] & 0x80u)) continue;
                 uint64_t pt_page = pd[k] & PAGE_ADDRESS;
                 uint64_t *pt = (uint64_t *)(uintptr_t)pt_page;
-                for (unsigned int m = 0; m < 512; ++m) {
-                    uint64_t physical = pt[m] & PAGE_ADDRESS;
-                    if (!(pt[m] & PAGE_USER) || !physical) continue;
-                    if (pt[m] & PAGE_SHARED) {
-                        if (shared_page_mappings[physical / PAGE_SIZE])
-                            --shared_page_mappings[physical / PAGE_SIZE];
-                    } else memory_free_page(physical);
-                }
+                for (unsigned int m = 0; m < 512; ++m)
+                    release_user_mapping(pt[m]);
                 memory_free_page(pt_page);
             }
             memory_free_page(pd_page);
@@ -158,9 +172,32 @@ void memory_clear_user_space(uint64_t address_space)
 
 void memory_destroy_address_space(uint64_t address_space)
 {
-    if (!address_space || address_space == memory_current_address_space()) return;
+    if (!address_space || address_space == memory_current_address_space() ||
+        address_space == memory_kernel_address_space()) return;
     memory_clear_user_space(address_space);
+    uint64_t *root = (uint64_t *)(uintptr_t)address_space;
+    if (root[0] & PAGE_PRESENT) memory_free_page(root[0] & PAGE_ADDRESS);
     memory_free_page(address_space);
+}
+
+int memory_create_address_space(uint64_t *address_space)
+{
+    if (!address_space) return 0;
+    *address_space = 0;
+    uint64_t root_page = memory_alloc_page();
+    if (!root_page) return 0;
+    uint64_t pdpt_page = memory_alloc_page();
+    if (!pdpt_page) {
+        memory_free_page(root_page);
+        return 0;
+    }
+    uint64_t *root = (uint64_t *)(uintptr_t)root_page;
+    uint64_t *pdpt = (uint64_t *)(uintptr_t)pdpt_page;
+    root[0] = pdpt_page | (pml4_table[0] & ~PAGE_ADDRESS);
+    for (unsigned int i = 0; i < 256; ++i) pdpt[i] = pdpt_table[i];
+    for (unsigned int i = 256; i < 512; ++i) root[i] = pml4_table[i];
+    *address_space = root_page;
+    return 1;
 }
 
 int memory_clone_address_space(uint64_t *address_space)
@@ -218,18 +255,27 @@ int memory_clone_address_space(uint64_t *address_space)
                         target_pt[m] = entry;
                         continue;
                     }
-                    uint64_t data_page = memory_alloc_page();
-                    if (!data_page) goto fail;
-                    copy_physical_page(data_page, entry & PAGE_ADDRESS);
-                    target_pt[m] = data_page | (entry & ~PAGE_ADDRESS);
+                    uint16_t *mappings = &cow_page_mappings[(entry & PAGE_ADDRESS) / PAGE_SIZE];
+                    if (entry & PAGE_COW) {
+                        if (*mappings == UINT16_MAX) goto fail;
+                        ++*mappings;
+                    } else {
+                        *mappings = 2;
+                        if (entry & PAGE_WRITABLE) entry |= PAGE_COW_WRITABLE;
+                        entry = (entry & ~PAGE_WRITABLE) | PAGE_COW;
+                        source_pt[m] = entry;
+                    }
+                    target_pt[m] = entry;
                 }
             }
         }
     }
+    __asm__ volatile("mov %0, %%cr3" : : "r"(source_root) : "memory");
     *address_space = root_page;
     return 1;
 
 fail:
+    __asm__ volatile("mov %0, %%cr3" : : "r"(source_root) : "memory");
     memory_destroy_address_space(root_page);
     return 0;
 }
@@ -276,6 +322,42 @@ static uint64_t *user_pte(uint64_t virtual_address, int create)
     return &pt[pt_index];
 }
 
+static int make_private(uint64_t *entry, uint64_t virtual_address)
+{
+    if (!(*entry & PAGE_COW)) return 1;
+    scheduler_critical_enter();
+    uint64_t mapping = *entry;
+    if (!(mapping & PAGE_COW)) {
+        scheduler_critical_leave();
+        return 1;
+    }
+    uint64_t physical = mapping & PAGE_ADDRESS;
+    uint16_t *references = &cow_page_mappings[physical / PAGE_SIZE];
+    if (*references > 1) {
+        uint64_t copy = memory_alloc_page();
+        if (!copy) {
+            scheduler_critical_leave();
+            return 0;
+        }
+        copy_physical_page(copy, physical);
+        physical = copy;
+    }
+    --*references;
+    uint64_t flags = mapping & ~(PAGE_ADDRESS | PAGE_COW | PAGE_COW_WRITABLE);
+    if (mapping & PAGE_COW_WRITABLE) flags |= PAGE_WRITABLE;
+    *entry = physical | flags;
+    __asm__ volatile("invlpg (%0)" : : "r"((uintptr_t)virtual_address) : "memory");
+    scheduler_critical_leave();
+    return 1;
+}
+
+int memory_handle_user_write_fault(uint64_t address)
+{
+    uint64_t *entry = user_pte(address, 0);
+    const uint64_t required = PAGE_PRESENT | PAGE_USER | PAGE_COW | PAGE_COW_WRITABLE;
+    return entry && (*entry & required) == required && make_private(entry, address);
+}
+
 int memory_map_user_page(uint64_t virtual_address, uint64_t physical_address,
                          int writable)
 {
@@ -285,7 +367,11 @@ int memory_map_user_page(uint64_t virtual_address, uint64_t physical_address,
     uint64_t *entry = user_pte(virtual_address, 1);
     if (!entry) return 0;
     if (*entry & PAGE_PRESENT) {
-        if (writable) *entry |= PAGE_WRITABLE;
+        if (writable) {
+            if (!make_private(entry, virtual_address)) return 0;
+            *entry |= PAGE_WRITABLE;
+            __asm__ volatile("invlpg (%0)" : : "r"((uintptr_t)virtual_address) : "memory");
+        }
         return 1;
     }
     *entry = physical_address | PAGE_PRESENT | PAGE_USER |
@@ -301,11 +387,45 @@ int memory_map_user_page_shared(uint64_t virtual_address, uint64_t physical_addr
         return 0;
     uint16_t *mappings = &shared_page_mappings[physical_address / PAGE_SIZE];
     if (*mappings == UINT16_MAX) return 0;
+    uint64_t *previous = user_pte(virtual_address, 0);
+    if (previous && (*previous & (PAGE_PRESENT | PAGE_RESERVED))) return 0;
     if (!memory_map_user_page(virtual_address, physical_address, writable)) return 0;
     uint64_t *entry = user_pte(virtual_address, 0);
     if (!entry) return 0;
     ++*mappings;
     *entry |= PAGE_SHARED;
+    __asm__ volatile("invlpg (%0)" : : "r"((uintptr_t)virtual_address) : "memory");
+    return 1;
+}
+
+int memory_page_ref(uint64_t physical_address)
+{
+    if (physical_address >= physical_memory_limit || (physical_address & (PAGE_SIZE - 1)))
+        return 0;
+    uint16_t *references = &cow_page_mappings[physical_address / PAGE_SIZE];
+    if (*references == UINT16_MAX) return 0;
+    ++*references;
+    return 1;
+}
+
+void memory_page_unref(uint64_t physical_address)
+{
+    if (physical_address >= physical_memory_limit || (physical_address & (PAGE_SIZE - 1)))
+        return;
+    uint16_t *references = &cow_page_mappings[physical_address / PAGE_SIZE];
+    if (*references && --*references == 0) memory_free_page(physical_address);
+}
+
+int memory_map_user_page_cow(uint64_t virtual_address, uint64_t physical_address,
+                             int writable)
+{
+    if ((virtual_address & (PAGE_SIZE - 1)) || (physical_address & (PAGE_SIZE - 1)) ||
+        physical_address >= physical_memory_limit) return 0;
+    uint64_t *entry = user_pte(virtual_address, 1);
+    if (!entry || (*entry & (PAGE_PRESENT | PAGE_RESERVED))) return 0;
+    if (!memory_page_ref(physical_address)) return 0;
+    *entry = physical_address | PAGE_PRESENT | PAGE_USER | PAGE_COW |
+             (writable ? PAGE_COW_WRITABLE : 0);
     __asm__ volatile("invlpg (%0)" : : "r"((uintptr_t)virtual_address) : "memory");
     return 1;
 }
@@ -343,7 +463,8 @@ int memory_load_to_user(uint64_t destination, const void *source, size_t length)
     while (length) {
         uint64_t virtual_page = destination & ~(PAGE_SIZE - 1);
         uint64_t *entry = user_pte(virtual_page, 0);
-        if (!entry || !(*entry & PAGE_PRESENT) || !(*entry & PAGE_USER)) return 0;
+        if (!entry || !(*entry & PAGE_PRESENT) || !(*entry & PAGE_USER) ||
+            !make_private(entry, virtual_page)) return 0;
         size_t offset = (size_t)(destination & (PAGE_SIZE - 1));
         size_t count = PAGE_SIZE - offset;
         if (count > length) count = length;
@@ -385,13 +506,7 @@ int memory_unmap_user(uint64_t address, size_t length)
     for (uint64_t current = address; current < address + length; current += PAGE_SIZE) {
         uint64_t *entry = user_pte(current, 0);
         if (entry) {
-            uint64_t physical = *entry & PAGE_ADDRESS;
-            if ((*entry & PAGE_USER) && physical) {
-                if (*entry & PAGE_SHARED) {
-                    if (shared_page_mappings[physical / PAGE_SIZE])
-                        --shared_page_mappings[physical / PAGE_SIZE];
-                } else memory_free_page(physical);
-            }
+            release_user_mapping(*entry);
             *entry = 0;
         }
         __asm__ volatile("invlpg (%0)" : : "r"((uintptr_t)current) : "memory");
@@ -430,8 +545,9 @@ int memory_protect_user(uint64_t address, size_t length, int protection)
             else *entry &= ~PAGE_PRESENT;
             *entry &= ~PAGE_PREPARING;
         }
-        if (protection & 2) *entry |= PAGE_WRITABLE;
-        else *entry &= ~PAGE_WRITABLE;
+        uint64_t writable_flag = (*entry & PAGE_COW) ? PAGE_COW_WRITABLE : PAGE_WRITABLE;
+        if (protection & 2) *entry |= writable_flag;
+        else *entry &= ~writable_flag;
         __asm__ volatile("invlpg (%0)" : : "r"((uintptr_t)current) : "memory");
     }
     return 1;
@@ -446,8 +562,9 @@ static int user_copy(void *kernel_buffer, uint64_t user_address, size_t length,
     while (length) {
         uint64_t virtual_page = user_address & ~(PAGE_SIZE - 1);
         uint64_t *entry = user_pte(virtual_page, 0);
-        if (!entry || !(*entry & PAGE_PRESENT) || !(*entry & PAGE_USER) ||
-            (to_user && !(*entry & PAGE_WRITABLE))) return 0;
+        if (!entry || !(*entry & PAGE_PRESENT) || !(*entry & PAGE_USER)) return 0;
+        if (to_user && !(*entry & PAGE_WRITABLE) &&
+            (!(*entry & PAGE_COW_WRITABLE) || !make_private(entry, virtual_page))) return 0;
         uint64_t physical = (*entry & PAGE_ADDRESS) + (user_address & (PAGE_SIZE - 1));
         size_t count = PAGE_SIZE - (size_t)(user_address & (PAGE_SIZE - 1));
         if (count > length) count = length;

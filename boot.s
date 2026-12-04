@@ -241,6 +241,15 @@ linux_exception_common:
     testb $3, 24(%rsp)              /* saved CS RPL */
     jz .Lkernel_exception
     swapgs
+    cmpq $14, 0(%rsp)
+    jne .Linspect_user_exception
+    pushq %rax
+    movq 16(%rsp), %rax
+    andq $15, %rax
+    cmpq $7, %rax                   /* present user page, write, valid PTE */
+    popq %rax
+    je .Ltry_cow_fault
+.Linspect_user_exception:
     movq 0(%rsp), %rdi              /* vector */
     movq 8(%rsp), %rsi              /* error code */
     movq 16(%rsp), %rdx             /* faulting RIP */
@@ -258,6 +267,41 @@ linux_exception_common:
 .Luser_exception_halt:
     hlt
     jmp .Luser_exception_halt
+.Ltry_cow_fault:
+    pushq %rax
+    pushq %rcx
+    pushq %rdx
+    pushq %rsi
+    pushq %rdi
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    pushq %r12
+    movq %rsp, %r12
+    andq $-16, %rsp
+    subq $512, %rsp
+    fxsave (%rsp)
+    cld
+    movq %cr2, %rdi
+    call memory_handle_user_write_fault
+    fxrstor (%rsp)
+    testl %eax, %eax
+    movq %r12, %rsp
+    popq %r12
+    popq %r11
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rdi
+    popq %rsi
+    popq %rdx
+    popq %rcx
+    popq %rax
+    jz .Linspect_user_exception
+    addq $16, %rsp                   /* discard vector and error code */
+    swapgs
+    iretq
 .Lkernel_exception:
     movq 0(%rsp), %rdi
     movq 8(%rsp), %rsi

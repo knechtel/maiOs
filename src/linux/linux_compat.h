@@ -5,6 +5,7 @@
 #define MAIOS_SYS_DJANGO_RUNSERVER 0x10000
 #define MAIOS_SYS_DJANGO_STOP 0x10001
 
+#include <stddef.h>
 #include <stdint.h>
 
 void linux_compat_init(void);
@@ -18,6 +19,9 @@ void linux_exec_set_state(uint64_t user_stack);
 void linux_report_user_exception(uint64_t vector, uint64_t error, uint64_t rip,
                                  uint64_t address, uint64_t user_r13,
                                  uint64_t user_r15);
+/* Fills buffer with random bytes: RDRAND when the CPU has it, otherwise a
+ * TSC-seeded generator (not cryptographic, but never fails). */
+void linux_random_bytes(uint8_t *buffer, size_t length);
 void linux_report_kernel_exception(uint64_t vector, uint64_t error, uint64_t rip, uint64_t address);
 
 #endif

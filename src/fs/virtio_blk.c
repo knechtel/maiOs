@@ -35,7 +35,7 @@ static uint16_t *avail_ring;
 static volatile uint16_t *used_index;
 static uint16_t queue_size;
 static virtio_blk_request_t request;
-static uint8_t request_data[1024] __attribute__((aligned(16)));
+static uint8_t request_data[VIRTIO_BLK_MAX_READ_BLOCKS * 1024u] __attribute__((aligned(16)));
 static volatile uint8_t request_status;
 static uint16_t io_base;
 static uint8_t ready;
@@ -98,7 +98,7 @@ static uint32_t dma_address(const void *pointer)
 
 static int transfer(uint32_t sector, uint8_t *data, uint32_t length, int write)
 {
-    if (!ready || (length != 512 && length != 1024)) return 0;
+    if (!ready || !length || length > sizeof(request_data) || (length & 511u)) return 0;
     last_error = 0;
     request.type = write ? 1u : 0u;
     request.reserved = 0;
@@ -200,6 +200,11 @@ int virtio_blk_write_sector(uint32_t sector, const uint8_t data[512])
 int virtio_blk_read_block(uint32_t first_sector, uint8_t data[1024])
 {
     return transfer_with_retry(first_sector, data, 1024, 0);
+}
+int virtio_blk_read_blocks(uint32_t first_sector, uint32_t count, uint8_t *data)
+{
+    if (!count || count > VIRTIO_BLK_MAX_READ_BLOCKS) return 0;
+    return transfer_with_retry(first_sector, data, count * 1024u, 0);
 }
 int virtio_blk_write_block(uint32_t first_sector, const uint8_t data[1024])
 {
