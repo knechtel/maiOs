@@ -670,9 +670,18 @@ void maios_debug_write(const char *text, size_t length)
     }
 }
 
+/* The serial port is the stdio of the terminal that started QEMU. While the
+ * desktop is up the console is shown in its own window, and mirroring it
+ * there would let the host terminal react to the output: a BEL from Vim, for
+ * example, makes it ask for attention and the window manager focuses it. */
+static int console_mirror_to_serial(void)
+{
+    return serial_console_ready && !gui_desktop_active;
+}
+
 static void put_char(char c)
 {
-    if (serial_console_ready && !linux_console_batch) {
+    if (console_mirror_to_serial() && !linux_console_batch) {
         unsigned int spins = 1000000;
         while (!(inb(0x3FD) & 0x20) && --spins) { }
         if (spins) outb(0x3F8, (uint8_t)c);
@@ -4392,7 +4401,7 @@ void maios_linux_console_write(const char *text, size_t length)
     /* Keep the host's stdio terminal synchronized with Vim's ANSI output.
        The VGA parser consumes control sequences, so put_char cannot mirror
        them while it renders the same output locally. */
-    if (serial_console_ready) {
+    if (console_mirror_to_serial()) {
         for (size_t i = 0; i < length; ++i) {
             unsigned int spins = 1000000;
             while (!(inb(0x3FD) & 0x20) && --spins) { }
