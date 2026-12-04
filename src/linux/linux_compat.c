@@ -14,6 +14,9 @@ extern int maios_ssh_django_runserver(void);
 extern int maios_ssh_django_stop(void);
 extern void maios_linux_console_write(const char *, size_t);
 static void linux_print_hex64(uint64_t value);
+static void linux_trace_write(const char *text, size_t length);
+static void linux_trace_hex64(uint64_t value);
+extern void maios_debug_write(const char *text, size_t length);
 
 #define TSS_SELECTOR 0x38u
 #define LINUX_ENOSYS 38
@@ -486,6 +489,7 @@ extern int maios_linux_console_read_char(void);
 extern int maios_linux_console_input_ready(void);
 extern void maios_linux_console_set_echo(int enabled);
 extern void maios_linux_console_reset(void);
+extern void maios_linux_console_size(unsigned short *rows, unsigned short *cols);
 extern int maios_background_ssh_should_exit(void);
 extern void maios_gui_poll_mouse(void);
 
@@ -725,12 +729,12 @@ static int64_t linux_fork_process(uint64_t *saved_registers, uint64_t child_stac
     linux_process_pids[child_task] = child_task + 1;
     *linux_vm_layout((unsigned int)child_task) = *linux_vm_layout(parent_task);
     if (linux_lifecycle_trace_count < 48) {
-        maios_linux_console_write("maiOS Linux: fork pid=0x",
+        linux_trace_write("maiOS Linux: fork pid=0x",
                                   sizeof("maiOS Linux: fork pid=0x") - 1);
-        linux_print_hex64((uint64_t)child_task + 1);
-        maios_linux_console_write(" parent=0x", 10);
-        linux_print_hex64(linux_processes[child_task].parent_pid);
-        maios_linux_console_write("\n", 1);
+        linux_trace_hex64((uint64_t)child_task + 1);
+        linux_trace_write(" parent=0x", 10);
+        linux_trace_hex64(linux_processes[child_task].parent_pid);
+        linux_trace_write("\n", 1);
         ++linux_lifecycle_trace_count;
     }
     task_linux_files_clone(parent_task, (unsigned int)child_task, 0);
@@ -749,9 +753,9 @@ static int64_t linux_fork_process(uint64_t *saved_registers, uint64_t child_stac
             (void)task_block_on_if_unchanged((uint64_t)(uintptr_t)generation,
                                              generation, observed);
         }
-        maios_linux_console_write("maiOS Linux: vfork parent resumed child=0x", 42);
-        linux_print_hex64((uint64_t)child_task + 1);
-        maios_linux_console_write("\n", 1);
+        linux_trace_write("maiOS Linux: vfork parent resumed child=0x", 42);
+        linux_trace_hex64((uint64_t)child_task + 1);
+        linux_trace_write("\n", 1);
     }
     return (int64_t)child_task + 1;
 }
@@ -763,9 +767,9 @@ static void linux_vfork_complete(unsigned int child_task)
     if (!child->used || !child->vfork_active) return;
     child->vfork_active = 0;
     ++child->vfork_generation;
-    maios_linux_console_write("maiOS Linux: vfork exec complete pid=0x", 39);
-    linux_print_hex64((uint64_t)child_task + 1);
-    maios_linux_console_write("\n", 1);
+    linux_trace_write("maiOS Linux: vfork exec complete pid=0x", 39);
+    linux_trace_hex64((uint64_t)child_task + 1);
+    linux_trace_write("\n", 1);
     (void)task_wake_key((uint64_t)(uintptr_t)&child->vfork_generation, UINT32_MAX);
 }
 
@@ -895,15 +899,15 @@ static void linux_process_exit(uint32_t wait_status, int group_exit)
         linux_stop_task(i, i == leader);
     }
     if (linux_lifecycle_trace_count < 48) {
-        maios_linux_console_write("maiOS Linux: exit pid=0x",
+        linux_trace_write("maiOS Linux: exit pid=0x",
                                   sizeof("maiOS Linux: exit pid=0x") - 1);
-        linux_print_hex64(pid);
-        maios_linux_console_write(" status=0x", 10);
-        linux_print_hex64(process->exit_status & 0x7fu
+        linux_trace_hex64(pid);
+        linux_trace_write(" status=0x", 10);
+        linux_trace_hex64(process->exit_status & 0x7fu
             ? 128u + (process->exit_status & 0x7fu) : process->exit_status >> 8);
-        maios_linux_console_write(" parent=0x", 10);
-        linux_print_hex64(process->parent_pid);
-        maios_linux_console_write("\n", 1);
+        linux_trace_write(" parent=0x", 10);
+        linux_trace_hex64(process->parent_pid);
+        linux_trace_write("\n", 1);
         ++linux_lifecycle_trace_count;
     }
     linux_vfork_complete(leader);
@@ -943,15 +947,33 @@ static void linux_print_hex64(uint64_t value)
     maios_linux_console_write(text, sizeof(text));
 }
 
+/* Diagnostics go to the serial log only: on the console they would land in
+ * the middle of a full-screen program such as Vim. */
+static void linux_trace_write(const char *text, size_t length)
+{
+    maios_debug_write(text, length);
+}
+
+static void linux_trace_hex64(uint64_t value)
+{
+    static const char digits[] = "0123456789abcdef";
+    char text[16];
+    for (size_t i = 0; i < sizeof(text); ++i) {
+        text[sizeof(text) - 1 - i] = digits[value & 0xfu];
+        value >>= 4;
+    }
+    linux_trace_write(text, sizeof(text));
+}
+
 static void linux_trace_thread_clone(uint64_t flags, int64_t result)
 {
     if (linux_clone_trace_count >= 64) return;
-    maios_linux_console_write("maiOS Linux clone thread flags=0x",
+    linux_trace_write("maiOS Linux clone thread flags=0x",
                               sizeof("maiOS Linux clone thread flags=0x") - 1);
-    linux_print_hex64(flags);
-    maios_linux_console_write(" result=0x", sizeof(" result=0x") - 1);
-    linux_print_hex64((uint64_t)result);
-    maios_linux_console_write("\n", 1);
+    linux_trace_hex64(flags);
+    linux_trace_write(" result=0x", sizeof(" result=0x") - 1);
+    linux_trace_hex64((uint64_t)result);
+    linux_trace_write("\n", 1);
     ++linux_clone_trace_count;
 }
 
@@ -1185,18 +1207,18 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
         nr == 288 || nr == 319;
     if (trace_wait_path && task_id < MAIOS_TASK_LIMIT &&
         linux_process_pids[task_id] == 3 && linux_wait_trace_count < 96) {
-        maios_linux_console_write("maiOS Linux wait-trace nr=0x",
+        linux_trace_write("maiOS Linux wait-trace nr=0x",
                                   sizeof("maiOS Linux wait-trace nr=0x") - 1);
-        linux_print_hex64(nr);
-        maios_linux_console_write(" a1=0x", sizeof(" a1=0x") - 1);
-        linux_print_hex64(a1);
-        maios_linux_console_write(" a2=0x", sizeof(" a2=0x") - 1);
-        linux_print_hex64(a2);
-        maios_linux_console_write(" a3=0x", sizeof(" a3=0x") - 1);
-        linux_print_hex64(a3);
-        maios_linux_console_write(" a4=0x", sizeof(" a4=0x") - 1);
-        linux_print_hex64(a4);
-        maios_linux_console_write("\n", 1);
+        linux_trace_hex64(nr);
+        linux_trace_write(" a1=0x", sizeof(" a1=0x") - 1);
+        linux_trace_hex64(a1);
+        linux_trace_write(" a2=0x", sizeof(" a2=0x") - 1);
+        linux_trace_hex64(a2);
+        linux_trace_write(" a3=0x", sizeof(" a3=0x") - 1);
+        linux_trace_hex64(a3);
+        linux_trace_write(" a4=0x", sizeof(" a4=0x") - 1);
+        linux_trace_hex64(a4);
+        linux_trace_write("\n", 1);
         ++linux_wait_trace_count;
     }
     if (nr >= MAIOS_SYS_DISPLAY_PRESENT && nr <= MAIOS_SYS_DISPLAY_CURSOR)
@@ -1788,8 +1810,8 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
             linux_process_pids[task_id] == 3 && linux_resource_path_trace_count < 64;
         if (trace_resource) {
             static const char prefix[] = "maiOS Linux path probe path=";
-            maios_linux_console_write(prefix, sizeof(prefix) - 1);
-            maios_linux_console_write(path, length);
+            linux_trace_write(prefix, sizeof(prefix) - 1);
+            linux_trace_write(path, length);
         }
         int64_t result;
         if (nr == 2) result = linux_fs_open(a1, a2, a3);
@@ -1815,9 +1837,9 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
             else result = linux_fs_statx_path(a2, a5);
         }
         if (trace_resource) {
-            maios_linux_console_write(" result=", 8);
-            linux_print_hex64((uint64_t)result);
-            maios_linux_console_write("\n", 1);
+            linux_trace_write(" result=", 8);
+            linux_trace_hex64((uint64_t)result);
+            linux_trace_write("\n", 1);
             ++linux_resource_path_trace_count;
         }
         return result;
@@ -2096,7 +2118,9 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
             return 0;
         }
         if (a2 == 0x5413u) { /* TIOCGWINSZ */
-            linux_winsize_t size = {25, 80, 0, 0};
+            unsigned short rows, cols;
+            maios_linux_console_size(&rows, &cols);
+            linux_winsize_t size = {rows, cols, 0, 0};
             return memory_copy_to_user(a3, &size, sizeof(size)) ? 0 : -14;
         }
         if (a2 == 0x5414u) return 0; /* TIOCSWINSZ */
@@ -2165,22 +2189,22 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
     }
     if (task_id < MAIOS_TASK_LIMIT && linux_process_pids[task_id] == 3 &&
         linux_enosys_trace_count < 64) {
-        maios_linux_console_write("maiOS Linux ENOSYS trace nr=0x",
+        linux_trace_write("maiOS Linux ENOSYS trace nr=0x",
                                   sizeof("maiOS Linux ENOSYS trace nr=0x") - 1);
-        linux_print_hex64(nr);
-        maios_linux_console_write(" a1=0x", sizeof(" a1=0x") - 1);
-        linux_print_hex64(a1);
-        maios_linux_console_write(" a2=0x", sizeof(" a2=0x") - 1);
-        linux_print_hex64(a2);
-        maios_linux_console_write(" a3=0x", sizeof(" a3=0x") - 1);
-        linux_print_hex64(a3);
-        maios_linux_console_write(" a4=0x", sizeof(" a4=0x") - 1);
-        linux_print_hex64(a4);
-        maios_linux_console_write(" a5=0x", sizeof(" a5=0x") - 1);
-        linux_print_hex64(a5);
-        maios_linux_console_write(" a6=0x", sizeof(" a6=0x") - 1);
-        linux_print_hex64(a6);
-        maios_linux_console_write("\n", 1);
+        linux_trace_hex64(nr);
+        linux_trace_write(" a1=0x", sizeof(" a1=0x") - 1);
+        linux_trace_hex64(a1);
+        linux_trace_write(" a2=0x", sizeof(" a2=0x") - 1);
+        linux_trace_hex64(a2);
+        linux_trace_write(" a3=0x", sizeof(" a3=0x") - 1);
+        linux_trace_hex64(a3);
+        linux_trace_write(" a4=0x", sizeof(" a4=0x") - 1);
+        linux_trace_hex64(a4);
+        linux_trace_write(" a5=0x", sizeof(" a5=0x") - 1);
+        linux_trace_hex64(a5);
+        linux_trace_write(" a6=0x", sizeof(" a6=0x") - 1);
+        linux_trace_hex64(a6);
+        linux_trace_write("\n", 1);
         ++linux_enosys_trace_count;
     }
     return -LINUX_ENOSYS;

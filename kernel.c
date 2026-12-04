@@ -27,9 +27,17 @@ extern uint8_t _kernel_end[];
 
 int maios_sqlite_shell(const char *filename);
 
-#define VGA_MEMORY ((volatile uint16_t *)0xB8000)
-#define VGA_WIDTH 80
-#define VGA_HEIGHT 25
+/* Character grid of the console. Without a framebuffer it is the VGA text
+ * buffer (80x25); on the desktop it is a RAM grid sized to the terminal
+ * window, so full-screen programs such as Vim get a real screen. */
+#define TERM_MAX_COLS 240
+#define TERM_MAX_ROWS 90
+static uint16_t term_shadow[TERM_MAX_COLS * TERM_MAX_ROWS];
+static volatile uint16_t *term_cells = (volatile uint16_t *)0xB8000;
+static size_t term_cols = 80, term_rows = 25;
+#define VGA_MEMORY term_cells
+#define VGA_WIDTH term_cols
+#define VGA_HEIGHT term_rows
 #define VGA_COLOR 0x0Fu
 #define INPUT_SIZE 1100
 /* The RTC is UTC; show local time for Sao Paulo without changing system time. */
@@ -43,11 +51,12 @@ static uint8_t linux_console_echo = 1;
 static uint8_t ansi_state, ansi_private, ansi_param_count, ansi_param_index;
 static uint8_t ansi_string_escape, linux_application_cursor_keys;
 static uint16_t ansi_params[4], saved_cursor_x, saved_cursor_y;
-static size_t ansi_scroll_top, ansi_scroll_bottom = VGA_HEIGHT - 1;
+static size_t ansi_scroll_top, ansi_scroll_bottom = 24;
+static uint8_t sgr_fg = 15, sgr_bg, sgr_bold, sgr_reverse; /* ANSI color indexes */
 static uint8_t ansi_cursor_visible = 1;
-static uint16_t linux_primary_screen[VGA_WIDTH * VGA_HEIGHT];
+static uint16_t linux_primary_screen[TERM_MAX_COLS * TERM_MAX_ROWS];
 static size_t linux_primary_cursor_x, linux_primary_cursor_y;
-static size_t linux_primary_scroll_top, linux_primary_scroll_bottom = VGA_HEIGHT - 1;
+static size_t linux_primary_scroll_top, linux_primary_scroll_bottom = 24;
 static uint8_t linux_primary_cursor_visible = 1, linux_alt_screen_active;
 static int disk_ready;
 static int local_session_active;
@@ -84,11 +93,8 @@ static int gui_custom_cursor_active, gui_custom_cursor_hidden;
 static int gui_custom_cursor_width, gui_custom_cursor_height;
 static int gui_custom_cursor_hot_x, gui_custom_cursor_hot_y;
 static uint8_t gui_terminal_active;
-static int gui_terminal_x, gui_terminal_y;
 static int gui_terminal_maximized, gui_terminal_minimized;
 static int gui_editor_maximized,gui_editor_minimized,gui_editor_return_window=2;
-static char gui_terminal_history[16384];
-static size_t gui_terminal_history_length;
 static volatile int background_ssh_running, background_ssh_stop;
 static unsigned int background_ssh_task;
 static uint16_t background_ssh_port;
@@ -133,9 +139,13 @@ static void update_hardware_cursor(void);
 static char *next_argument(char **cursor);
 static void win_desktop(void);
 static void gui_console_char(char c);
+static void gui_terminal_flush(int force);
+static void ansi_reset_attributes(void);
+static int gui_netsurf_active;
 static uint8_t rtc_read_register(uint8_t reg);
 static void execute_command(char *command);
 static void run_linux_file(char *arguments, const char *missing_message);
+void maios_linux_console_write(const char *text, size_t length);
 static void django_perf_begin(void);
 static void django_perf_report(void);
 void maios_django_perf_stage(unsigned int stage);
@@ -649,6 +659,17 @@ static void scroll_region_up(size_t top, size_t bottom, size_t count)
             VGA_MEMORY[y * VGA_WIDTH + x] = (uint16_t)((color << 8) | ' ');
 }
 
+/* Writes diagnostics to the serial log only, never to the screen. */
+void maios_debug_write(const char *text, size_t length)
+{
+    if (!serial_console_ready) return;
+    for (size_t i = 0; i < length; ++i) {
+        unsigned int spins = 1000000;
+        while (!(inb(0x3FD) & 0x20) && --spins) { }
+        if (spins) outb(0x3F8, (uint8_t)text[i]);
+    }
+}
+
 static void put_char(char c)
 {
     if (serial_console_ready && !linux_console_batch) {
@@ -656,7 +677,6 @@ static void put_char(char c)
         while (!(inb(0x3FD) & 0x20) && --spins) { }
         if (spins) outb(0x3F8, (uint8_t)c);
     }
-    if (gui_terminal_active || gui_terminal_minimized) gui_console_char(c);
     if (c == '\n') {
         cursor_x = 0;
         ++cursor_y;
@@ -677,6 +697,7 @@ static void put_char(char c)
     if (cursor_y == ansi_scroll_bottom + 1 || cursor_y >= VGA_HEIGHT)
         scroll_screen();
     update_hardware_cursor();
+    if (!linux_console_batch) gui_terminal_flush(0);
 }
 
 static void update_hardware_cursor(void)
@@ -696,7 +717,6 @@ static void update_hardware_cursor(void)
 static void gui_pixel(int x,int y,uint32_t c){if(gui_fb&&x>=0&&y>=0&&(uint32_t)x<gui_width&&(uint32_t)y<gui_height)*(volatile uint32_t*)((uintptr_t)gui_fb+(uint32_t)y*gui_pitch+(uint32_t)x*4)=c;}
 static void gui_fill_physical(int x,int y,int w,int h,uint32_t c){for(int j=0;j<h;j++)for(int i=0;i<w;i++)gui_pixel(x+i,y+j,c);}
 static void gui_theme(void);
-static void gui_rect(int x,int y,int w,int h,uint32_t c){gui_theme();theme_fill(x,y,w,h,0,c&0xffffffu,256);}
 static int gui_logical(int physical){return gui_ui_scale?physical*100/gui_ui_scale:physical;}
 static int gui_bar_physical(void);
 static void gui_cursor_restore(void)
@@ -832,10 +852,12 @@ static void gui_window_bounds(int window,int *x,int *y,int *w,int *h)
  if((window==1&&gui_terminal_maximized)||(window==4&&gui_editor_maximized)){
   *x=0;*y=GUI_BAR_HEIGHT;*w=gui_ui_width;*h=gui_ui_height-GUI_BAR_HEIGHT-GUI_DOCK_RESERVE;return;
  }
+ if(window==1){*w=760;*h=470;} /* about 80x23 cells */
  if(window>0&&window<6&&gui_window_positioned[window]){
   *x=gui_window_pos_x[window];*y=gui_window_pos_y[window];
  }else{
-  *x=gui_ui_width/2-250;*y=gui_ui_height/2-170;
+  *x=gui_ui_width/2-*w/2;*y=(gui_ui_height+GUI_BAR_HEIGHT-GUI_DOCK_RESERVE)/2-*h/2;
+  if(*y<GUI_BAR_HEIGHT+4)*y=GUI_BAR_HEIGHT+4;
  }
 }
 static void gui_terminal_bounds(int *x, int *y, int *w, int *h)
@@ -844,28 +866,114 @@ static void gui_terminal_bounds(int *x, int *y, int *w, int *h)
 }
 static const uint32_t gui_terminal_background=0x00300a24;
 static const uint32_t gui_terminal_foreground=0x00f7f2f5;
-static const uint32_t gui_terminal_control=0x00522d48;
 
-static void gui_console_render_char(char c){
- int x,y,w,h; gui_terminal_bounds(&x,&y,&w,&h);
- int left=x+30, top=y+75, width=w-60, height=h-85, columns=width/12;
- if(c=='\n'){gui_terminal_x=0;gui_terminal_y+=18;}
- else if(c=='\r')gui_terminal_x=0;
- else if(c=='\b'){if(gui_terminal_x){--gui_terminal_x;gui_rect(left+gui_terminal_x*12,top+gui_terminal_y,12,16,gui_terminal_background);}}
- else if((uint8_t)c>=0x20&&c<0x7f){gui_char(left+gui_terminal_x*12,top+gui_terminal_y,c,gui_terminal_foreground,2);if(++gui_terminal_x>=columns){gui_terminal_x=0;gui_terminal_y+=18;}}
- if(gui_terminal_y+16>height){gui_rect(left,top,width,height,gui_terminal_background);gui_terminal_y=0;gui_terminal_x=0;}
+/* The terminal window shows the console grid (VGA_MEMORY) cell by cell.
+ * term_shown remembers what is on screen, so only changed cells are drawn. */
+enum { TERM_CELL_W = 9, TERM_CELL_H = 18 }; /* logical units */
+static uint32_t term_shown[TERM_MAX_COLS * TERM_MAX_ROWS];
+static int term_view_x = -1, term_view_y, term_view_cols, term_view_cell;
+static int term_defer_flush;
+static uint8_t gui_terminal_started;
+static const uint32_t term_palette[16] = {
+ 0x4a4452, 0xe5574b, 0x6fbf4a, 0xe8b93a, 0x5a8fe0, 0xb16fd6, 0x3fb8c4, 0xd3d0d8,
+ 0x8a8494, 0xff7b6e, 0x9ae070, 0xffd866, 0x84b4ff, 0xd59bf5, 0x6fe0ea, 0xf7f2f5
+};
+static int gui_scaled(int logical){return logical*gui_ui_scale/100;}
+/* Text area of the terminal window in physical pixels, and the cell size. */
+static void gui_terminal_area(int *x,int *y,int *w,int *h,int *cw,int *ch){
+ int wx,wy,ww,wh; gui_terminal_bounds(&wx,&wy,&ww,&wh);
+ gui_theme();
+ *x=gui_scaled(wx+16);*y=gui_scaled(wy+40);
+ *w=gui_scaled(wx+ww-16)-*x;*h=gui_scaled(wy+wh-12)-*y;
+ *cw=gui_scaled(TERM_CELL_W);*ch=gui_scaled(TERM_CELL_H);
+ if(*cw<6)*cw=6;
+ if(*ch<12)*ch=12;
 }
-static void gui_console_char(char c){
- if(gui_terminal_history_length == sizeof(gui_terminal_history)) {
-  size_t drop=sizeof(gui_terminal_history)/2;
-  for(size_t i=drop;i<gui_terminal_history_length;++i)gui_terminal_history[i-drop]=gui_terminal_history[i];
-  gui_terminal_history_length-=drop;
+/* Resizes the grid to fit the window, keeping the lines around the cursor. */
+static void term_resize(size_t cols,size_t rows){
+ static uint16_t previous[TERM_MAX_COLS*TERM_MAX_ROWS];
+ if(term_cells!=term_shadow||linux_alt_screen_active)return;
+ if(cols<20)cols=20;
+ if(rows<5)rows=5;
+ if(cols>TERM_MAX_COLS)cols=TERM_MAX_COLS;
+ if(rows>TERM_MAX_ROWS)rows=TERM_MAX_ROWS;
+ if(cols==term_cols&&rows==term_rows)return;
+ size_t old_cols=term_cols,old_rows=term_rows;
+ for(size_t i=0;i<old_cols*old_rows;++i)previous[i]=term_shadow[i];
+ size_t skip=cursor_y+1>rows?cursor_y+1-rows:0;
+ term_cols=cols;term_rows=rows;
+ for(size_t i=0;i<cols*rows;++i)term_shadow[i]=(uint16_t)((VGA_COLOR<<8)|' ');
+ for(size_t y=0;y<rows&&y+skip<old_rows;++y)
+  for(size_t x=0;x<cols&&x<old_cols;++x)term_shadow[y*cols+x]=previous[(y+skip)*old_cols+x];
+ cursor_y-=skip;
+ if(cursor_x>=cols)cursor_x=cols-1;
+ ansi_scroll_top=0;ansi_scroll_bottom=rows-1;
+ term_view_x=-1;
+}
+static void gui_terminal_sync_size(void){
+ if(linux_process_active)return;
+ int x,y,w,h,cw,ch; gui_terminal_area(&x,&y,&w,&h,&cw,&ch);
+ term_resize((size_t)(w/cw),(size_t)(h/ch));
+}
+static void term_fill(int x,int y,int w,int h,uint32_t c){
+ if(x<0){w+=x;x=0;}
+ if(y<0){h+=y;y=0;}
+ if(x+w>(int)gui_width)w=(int)gui_width-x;
+ if(y+h>(int)gui_height)h=(int)gui_height-y;
+ for(int j=0;j<h;++j){
+  volatile uint32_t *row=(volatile uint32_t*)((uintptr_t)gui_fb+(uint32_t)(y+j)*gui_pitch)+x;
+  for(int i=0;i<w;++i)row[i]=c;
  }
- gui_terminal_history[gui_terminal_history_length++]=c;
- if(gui_terminal_active)gui_console_render_char(c);
 }
+static void term_draw_cell(int px,int py,int cw,int ch,uint32_t value){
+ uint8_t attribute=(uint8_t)(value>>8),glyph=(uint8_t)value;
+ uint8_t fg=attribute&15,bg=attribute>>4;
+ uint32_t background=bg?term_palette[bg]:gui_terminal_background;
+ uint32_t foreground=fg?term_palette[fg]:bg?gui_terminal_background:term_palette[0];
+ if(fg==15)foreground=gui_terminal_foreground;
+ if(value&0x10000u){uint32_t swap=background;background=foreground;foreground=swap;}
+ term_fill(px,py,cw,ch,background);
+ if(glyph>' ')theme_mono_char_px(px,py,glyph,cw,ch,foreground);
+}
+/* Draws the cells that changed since the last call (all of them when forced). */
+static void gui_terminal_flush(int force){
+ if(!gui_fb||!gui_desktop_active||!gui_terminal_active||gui_netsurf_active||term_defer_flush)return;
+ if(term_cells!=term_shadow)return;
+ int x,y,w,h,cw,ch; gui_terminal_area(&x,&y,&w,&h,&cw,&ch);
+ if(x!=term_view_x||y!=term_view_y||(int)term_cols!=term_view_cols||cw!=term_view_cell){
+  force=1;term_view_x=x;term_view_y=y;term_view_cols=(int)term_cols;term_view_cell=cw;
+ }
+ size_t cursor=ansi_cursor_visible&&cursor_x<term_cols&&cursor_y<term_rows?cursor_y*term_cols+cursor_x:(size_t)-1;
+ int pointer_hidden=0;
+ for(size_t row=0;row<term_rows;++row){
+  int py=y+(int)row*ch;
+  if(py+ch>y+h)break;
+  for(size_t col=0;col<term_cols;++col){
+   int px=x+(int)col*cw;
+   if(px+cw>x+w)break;
+   size_t i=row*term_cols+col;
+   uint32_t value=term_shadow[i]|(i==cursor?0x10000u:0u);
+   if(!force&&term_shown[i]==value)continue;
+   if(!pointer_hidden){gui_cursor_restore();pointer_hidden=1;}
+   term_draw_cell(px,py,cw,ch,value);
+   term_shown[i]=value;
+  }
+ }
+ if(pointer_hidden)gui_cursor_draw();
+}
+static void gui_console_char(char c){put_char(c);}
 static void gui_terminal_prompt(void){
- const char *p="MAIOS:/#"; while(*p)gui_console_char(*p++);
+ gui_terminal_started=1;
+ print("MAIOS:/# ");
+}
+/* First time the window opens: empty screen and a prompt. */
+static void gui_terminal_begin(void){
+ if(gui_terminal_started)return;
+ ansi_reset_attributes();clear_screen();gui_terminal_sync_size();
+ gui_terminal_prompt();
+}
+static void gui_terminal_close(void){
+ gui_terminal_started=0;clear_screen();
 }
 
 static int gui_ps2_write_ready(void){
@@ -2012,11 +2120,9 @@ static void gui_draw(int menu,int window){
   gui_window(wx,wy,ww,wh,window==1?"Terminal":window==2?"Arquivos":window==4?"Editor de texto":
              window==5?"Navegador HTTP":"Sobre o maiOS",window);
   if(window==1){
-   theme_fill(wx+30,wy+49,44,22,7,gui_terminal_control,256);
-   gui_char(wx+45,wy+53,'/',0x00ffffff,2);
-   theme_text(wx+90,wy+51,"F2 maximiza   F3 minimiza",14,0xb9b2bd);
-   gui_terminal_x=0;gui_terminal_y=0;
-   for(size_t i=0;i<gui_terminal_history_length;++i)gui_console_render_char(gui_terminal_history[i]);
+   theme_text(wx+14,wy+8,"F2 maximiza  F3 minimiza",12,0x9d95a3);
+   gui_terminal_sync_size();
+   gui_terminal_flush(1);
   }
   else if(window==2)gui_files_draw(wx,wy);
   else if(window==4)gui_editor_draw(wx,wy,ww,wh);
@@ -2084,7 +2190,7 @@ static void win_desktop(void){
     if(window==7){gui_firefox_launch();window=0;}
     if(window==2)gui_files_refresh(".");
     if(gui_terminal_active)gui_terminal_minimized=0;
-    if(gui_terminal_active&&!gui_terminal_history_length)gui_terminal_prompt();
+    if(gui_terminal_active)gui_terminal_begin();
    }
    else if(!menu&&gui_dock_hit(window,x,y)>=0){
     int target=gui_dock_hit(window,x,y);
@@ -2092,7 +2198,7 @@ static void win_desktop(void){
     else if(target==1){
      if(window==4)gui_editor_minimized=1;
      window=1;gui_terminal_active=1;gui_terminal_minimized=0;
-     if(!gui_terminal_history_length)gui_terminal_prompt();
+     gui_terminal_begin();
     }else if(target==4){
      if(window==1){gui_terminal_active=0;gui_terminal_minimized=1;}
      window=4;gui_editor_minimized=0;
@@ -2106,7 +2212,7 @@ static void win_desktop(void){
      if(window==2)gui_files_refresh(".");
     }
    }
-   else if(window&&x>=wx+ww-30&&x<wx+ww&&y>=wy&&y<wy+28){if(window==4){if(gui_editor_close()){window=gui_editor_return_window;if(window==1){gui_terminal_active=1;gui_terminal_minimized=0;}}}else {if(window==1){command_length=0;gui_terminal_history_length=0;gui_terminal_maximized=0;gui_terminal_minimized=0;}window=0;menu=0;gui_terminal_active=0;}}
+   else if(window&&x>=wx+ww-30&&x<wx+ww&&y>=wy&&y<wy+28){if(window==4){if(gui_editor_close()){window=gui_editor_return_window;if(window==1){gui_terminal_active=1;gui_terminal_minimized=0;}}}else {if(window==1){command_length=0;gui_terminal_close();gui_terminal_maximized=0;gui_terminal_minimized=0;}window=0;menu=0;gui_terminal_active=0;}}
    else if(window==4&&x>=wx+ww-86&&x<wx+ww-58&&y>=wy&&y<wy+28){window=0;gui_editor_minimized=1;}
    else if(window==4&&x>=wx+ww-58&&x<wx+ww-30&&y>=wy&&y<wy+28){gui_editor_maximized=!gui_editor_maximized;}
    else if(window==1&&x>=wx+ww-86&&x<wx+ww-58&&y>=wy&&y<wy+28){window=0;menu=0;gui_terminal_active=0;gui_terminal_minimized=1;}
@@ -2118,7 +2224,6 @@ static void win_desktop(void){
    else if(window==2&&x>=wx+4&&x<wx+129&&y>=wy+62&&y<wy+93){gui_files_refresh("/");}
    else if(window==2&&x>=wx+4&&x<wx+129&&y>=wy+93&&y<wy+123){gui_files_refresh("..");}
    else if(window==2&&x>=wx+135&&x<wx+487&&y>=wy+70&&y<wy+70+GUI_FILES_ROWS*27){int index=gui_files_scroll+(y-wy-70)/27;if(index<gui_files_count){if(index==gui_files_selected){if(gui_files_entries[index].directory)gui_files_open_selected();else if(!gui_editor_minimized&&gui_editor_open(0,gui_files_path,gui_files_entries[gui_files_selected].name)){gui_editor_return_window=2;window=4;}}else gui_files_selected=index;}}
-   else if(window==1&&gui_terminal_active&&x>=wx+30&&x<wx+74&&y>=wy+49&&y<wy+71){if(command_length<sizeof(command)-1){command[command_length++]='/';put_char('/');}}
    else if(window==1&&x>=wx+ww-58&&x<wx+ww-30&&y>=wy&&y<wy+28){gui_terminal_maximized=!gui_terminal_maximized;}
    else if(window&&y>=wy&&y<wy+28&&x>=wx+8&&x<wx+ww-86&&
            !((window==1&&gui_terminal_maximized)||(window==4&&gui_editor_maximized))){
@@ -2150,7 +2255,7 @@ static void win_desktop(void){
    else if((uint8_t)key==0x8b && gui_terminal_active){gui_terminal_maximized=!gui_terminal_maximized;gui_cursor_restore();gui_draw(menu,window);}
    else if((uint8_t)key==0x1b && window==4){if(gui_editor_close()){window=gui_editor_return_window;if(window==1){gui_terminal_active=1;gui_terminal_minimized=0;}}gui_cursor_restore();gui_draw(menu,window);}
    else if((uint8_t)key==0x1b && !window && gui_editor_minimized){window=4;gui_editor_minimized=0;gui_cursor_restore();gui_draw(menu,window);}
-   else if((uint8_t)key==0x1b){if(window){if(window==1){gui_terminal_history_length=0;gui_terminal_maximized=0;command_length=0;}gui_terminal_active=0;window=0;gui_draw(menu,window);}else break;}
+   else if((uint8_t)key==0x1b){if(window){if(window==1){gui_terminal_close();gui_terminal_maximized=0;command_length=0;}gui_terminal_active=0;window=0;gui_draw(menu,window);}else break;}
    else if(menu&&((uint8_t)key==0x80||(uint8_t)key==0x81)){
     gui_menu_selection=(gui_menu_selection+((uint8_t)key==0x80?gui_menu_count()-1:1))%gui_menu_count();
     gui_cursor_restore();gui_draw(menu,window);
@@ -2165,7 +2270,7 @@ static void win_desktop(void){
     if(window==2)gui_files_refresh(".");
     if(gui_terminal_active){
      gui_terminal_minimized=0;
-     if(!gui_terminal_history_length)gui_terminal_prompt();
+     gui_terminal_begin();
      gui_cursor_restore();gui_draw(menu,window);
     }
    }
@@ -2250,6 +2355,60 @@ static void ansi_clear_line(size_t from, size_t to)
         VGA_MEMORY[cursor_y * VGA_WIDTH + x] = (uint16_t)((color << 8) | ' ');
 }
 
+static void ansi_update_color(void)
+{
+    static const uint8_t ansi_to_vga[8] = {0, 4, 2, 6, 1, 5, 3, 7};
+    uint8_t fg = sgr_fg, bg = sgr_bg;
+    if (sgr_bold && fg < 8) fg |= 8;
+    if (sgr_reverse) { uint8_t swap = fg; fg = bg; bg = swap; }
+    if (!gui_fb) { /* VGA text attributes order the colors differently */
+        fg = (uint8_t)((fg & 8) | ansi_to_vga[fg & 7]);
+        bg = (uint8_t)((bg & 8) | ansi_to_vga[bg & 7]);
+    }
+    color = (uint8_t)(((bg & 15) << 4) | (fg & 15));
+}
+
+static uint8_t ansi_color_from_256(unsigned int value)
+{
+    if (value < 16) return (uint8_t)value;
+    if (value >= 232) return value < 238 ? 0 : value < 250 ? 8 : 15;
+    value -= 16;
+    unsigned int r = value / 36, g = value / 6 % 6, b = value % 6;
+    uint8_t index = (uint8_t)((r >= 3 ? 1 : 0) | (g >= 3 ? 2 : 0) | (b >= 3 ? 4 : 0));
+    return (uint8_t)(index | ((r >= 4 || g >= 4 || b >= 4) ? 8 : 0));
+}
+
+static void ansi_reset_attributes(void)
+{
+    sgr_fg = 15; sgr_bg = 0; sgr_bold = 0; sgr_reverse = 0;
+    color = VGA_COLOR;
+}
+
+static void ansi_apply_sgr(void)
+{
+    size_t count = (size_t)ansi_param_index + 1;
+    for (size_t i = 0; i < count; ++i) {
+        unsigned int p = ansi_params[i];
+        if (p == 0) { sgr_fg = 15; sgr_bg = 0; sgr_bold = 0; sgr_reverse = 0; }
+        else if (p == 1) sgr_bold = 1;
+        else if (p == 22) sgr_bold = 0;
+        else if (p == 7) sgr_reverse = 1;
+        else if (p == 27) sgr_reverse = 0;
+        else if (p >= 30 && p <= 37) sgr_fg = (uint8_t)(p - 30);
+        else if (p == 39) sgr_fg = 15;
+        else if (p >= 40 && p <= 47) sgr_bg = (uint8_t)(p - 40);
+        else if (p == 49) sgr_bg = 0;
+        else if (p >= 90 && p <= 97) sgr_fg = (uint8_t)(p - 90 + 8);
+        else if (p >= 100 && p <= 107) sgr_bg = (uint8_t)(p - 100 + 8);
+        else if ((p == 38 || p == 48) && i + 2 < count && ansi_params[i + 1] == 5) {
+            uint8_t value = ansi_color_from_256(ansi_params[i + 2]);
+            if (p == 38) sgr_fg = value; else sgr_bg = value;
+            i += 2;
+        }
+    }
+    ansi_update_color();
+}
+
 static void ansi_finish_csi(char final)
 {
     unsigned int first = ansi_params[0] ? ansi_params[0] : 1;
@@ -2327,7 +2486,7 @@ static void ansi_finish_csi(char final)
         break;
     case 'r':
         ansi_scroll_top = ansi_params[0] ? ansi_params[0] - 1 : 0;
-        ansi_scroll_bottom = ansi_params[1] ? ansi_params[1] - 1 : VGA_HEIGHT - 1;
+        ansi_scroll_bottom = ansi_params[1] ? (size_t)ansi_params[1] - 1 : VGA_HEIGHT - 1;
         if (ansi_scroll_top >= VGA_HEIGHT || ansi_scroll_bottom >= VGA_HEIGHT ||
             ansi_scroll_top >= ansi_scroll_bottom) {
             ansi_scroll_top = 0;
@@ -2371,7 +2530,8 @@ static void ansi_finish_csi(char final)
             }
         }
         break;
-    default: break; /* SGR and alternate-screen requests do not affect VGA text. */
+    case 'm': ansi_apply_sgr(); break;
+    default: break;
     }
     update_hardware_cursor();
 }
@@ -2429,7 +2589,7 @@ static void linux_console_emit(char c)
         }
         if (c >= '0' && c <= '9') {
             unsigned value = ansi_params[ansi_param_index] * 10u + (unsigned)(c - '0');
-            ansi_params[ansi_param_index] = value > 999 ? 999 : (uint16_t)value;
+            ansi_params[ansi_param_index] = value > 9999 ? 9999 : (uint16_t)value;
             return;
         }
         if (c == ';' || c == ':') {
@@ -2483,8 +2643,11 @@ void maios_python_erase_line_from_cursor(unsigned int count)
 
 static void print(const char *text)
 {
+    ++term_defer_flush;
     while (*text)
         put_char(*text++);
+    --term_defer_flush;
+    gui_terminal_flush(0);
 }
 
 static int streq(const char *left, const char *right)
@@ -2678,8 +2841,14 @@ static void show_file(const char *name)
     put_char('\n');
 }
 
+/* Set by vi: the program gets its own screen, and the shell screen comes
+ * back when it exits (maios_linux_console_reset leaves the alternate screen). */
+static uint8_t run_linux_full_screen, linux_full_screen_pending;
+
 static void run_linux_file(char *command_arguments, const char *missing_message)
 {
+    uint8_t full_screen = run_linux_full_screen;
+    run_linux_full_screen = 0;
     if (background_ssh_running) {
         print("Use ssh-stop antes de iniciar outro executavel Linux.\n");
         return;
@@ -2744,12 +2913,18 @@ static void run_linux_file(char *command_arguments, const char *missing_message)
         return;
     }
 
-    print("Iniciando ELF64 Linux...\n");
+    /* linux_elf_run resets the console first, so the alternate screen is
+       entered when the process starts (maios_linux_console_process_active). */
+    if (full_screen && gui_desktop_active) linux_full_screen_pending = 1;
+    else print("Iniciando ELF64 Linux...\n");
     int status = linux_elf_run((const void *)(uintptr_t)first_page, size,
                                (const char *const *)arguments, argument_count);
+    linux_full_screen_pending = 0;
     memory_reset_user(checkpoint);
     if (status < 0) print("ELF invalido, interpretador ausente ou recurso incompativel.\n");
-    else { print("Processo encerrado com codigo "); print_u32((uint32_t)status); put_char('\n'); }
+    else if (status || !full_screen) {
+        print("Processo encerrado com codigo "); print_u32((uint32_t)status); put_char('\n');
+    }
 }
 
 static void reboot(void)
@@ -3507,6 +3682,7 @@ static void execute_command(char *command)
                     invocation[used++] = command[i];
             }
             invocation[used] = '\0';
+            run_linux_full_screen = 1;
             run_linux_file(invocation, "Vim ausente ou ilegivel em /usr/bin/vim. Para instalar, use pacman -S vim.\n");
         }
     } else if (starts_with(command, "run ")) {
@@ -4212,6 +4388,7 @@ void maios_linux_console_write(const char *text, size_t length)
     for (size_t i = 0; i < length; ++i) linux_console_emit(text[i]);
     linux_console_batch = 0;
     update_hardware_cursor();
+    gui_terminal_flush(0);
     /* Keep the host's stdio terminal synchronized with Vim's ANSI output.
        The VGA parser consumes control sequences, so put_char cannot mirror
        them while it renders the same output locally. */
@@ -4246,6 +4423,7 @@ void maios_linux_console_reset(void)
     ansi_state = 0;
     ansi_string_escape = 0;
     linux_application_cursor_keys = 0;
+    ansi_reset_attributes();
     ansi_cursor_visible = 1;
     ansi_scroll_top = 0;
     ansi_scroll_bottom = VGA_HEIGHT - 1;
@@ -4258,40 +4436,88 @@ void maios_linux_console_process_active(int active)
 {
     if (maios_background_ssh_context()) return;
     linux_process_active = active != 0;
+    if (active && linux_full_screen_pending) {
+        static const char enter[] = "\033[?1049h\033[H\033[2J";
+        linux_full_screen_pending = 0;
+        maios_linux_console_write(enter, sizeof(enter) - 1);
+    }
+}
+
+/* Console input for Linux programs. A key decoded by input_ready (to see
+ * whether a scancode really produces a character) waits in console_key, and
+ * the rest of a multi-byte key sequence waits in console_sequence. */
+static int console_key = -1;
+static char console_sequence[4];
+static size_t console_sequence_offset, console_sequence_length;
+
+/* Next key that a program can read, or -1 when wait is 0 and there is none. */
+static int console_next_key(int wait)
+{
+    if (console_key >= 0) { int key = console_key; console_key = -1; return key; }
+    for (;;) {
+        if (!wait && !(serial_console_ready && (inb(0x3FD) & 1u)) && !(inb(0x64) & 1u))
+            return -1;
+        unsigned char key = (unsigned char)read_key_mode(wait);
+        /* On the desktop read_key returns 0 for mouse bytes, key releases and
+           modifier changes, and 0x8b-0x8f for desktop shortcuts: none are input. */
+        if (key == 0) {
+            if ((inb(0x64) & 0x21u) == 0x21u) {
+                if (gui_desktop_active || gui_mouse_available) (void)gui_mouse_poll();
+                else (void)inb(0x60);
+            }
+            continue;
+        }
+        if (key >= 0x8B && key <= 0x8F) continue;
+        return key;
+    }
 }
 
 int maios_linux_console_read_char(void)
 {
     if (maios_background_ssh_context()) return 0;
-    static const char *sequence;
-    static size_t sequence_offset, sequence_length;
-    static char queued_sequence[4];
-    if (sequence_offset < sequence_length) return (unsigned char)sequence[sequence_offset++];
-    sequence = 0; sequence_offset = sequence_length = 0;
-    unsigned char key = (unsigned char)read_key();
+    if (console_sequence_offset < console_sequence_length)
+        return (unsigned char)console_sequence[console_sequence_offset++];
+    console_sequence_offset = console_sequence_length = 0;
+    unsigned char key = (unsigned char)console_next_key(1);
+    const char *tail = 0;
+    char cursor = linux_application_cursor_keys ? 'O' : '[';
     switch (key) {
-    case 0x80: queued_sequence[0] = 0x1b; queued_sequence[1] = linux_application_cursor_keys ? 'O' : '['; queued_sequence[2] = 'A'; sequence_length = 3; break;
-    case 0x81: queued_sequence[0] = 0x1b; queued_sequence[1] = linux_application_cursor_keys ? 'O' : '['; queued_sequence[2] = 'B'; sequence_length = 3; break;
-    case 0x82: queued_sequence[0] = 0x1b; queued_sequence[1] = linux_application_cursor_keys ? 'O' : '['; queued_sequence[2] = 'D'; sequence_length = 3; break;
-    case 0x83: queued_sequence[0] = 0x1b; queued_sequence[1] = linux_application_cursor_keys ? 'O' : '['; queued_sequence[2] = 'C'; sequence_length = 3; break;
-    case 0x84: queued_sequence[0] = 0x1b; queued_sequence[1] = '['; queued_sequence[2] = 'H'; sequence_length = 3; break;
-    case 0x85: queued_sequence[0] = 0x1b; queued_sequence[1] = '['; queued_sequence[2] = 'F'; sequence_length = 3; break;
-    case 0x86: queued_sequence[0] = 0x1b; queued_sequence[1] = '['; queued_sequence[2] = '3'; queued_sequence[3] = '~'; sequence_length = 4; break;
-    case 0x88: queued_sequence[0] = 0x1b; queued_sequence[1] = '['; queued_sequence[2] = '5'; queued_sequence[3] = '~'; sequence_length = 4; break;
-    case 0x89: queued_sequence[0] = 0x1b; queued_sequence[1] = '['; queued_sequence[2] = '6'; queued_sequence[3] = '~'; sequence_length = 4; break;
-    case 0x8A: queued_sequence[0] = 0x1b; queued_sequence[1] = '['; queued_sequence[2] = '2'; queued_sequence[3] = '~'; sequence_length = 4; break;
+    case 0x80: tail = cursor == 'O' ? "OA" : "[A"; break;
+    case 0x81: tail = cursor == 'O' ? "OB" : "[B"; break;
+    case 0x82: tail = cursor == 'O' ? "OD" : "[D"; break;
+    case 0x83: tail = cursor == 'O' ? "OC" : "[C"; break;
+    case 0x84: tail = "[H"; break;
+    case 0x85: tail = "[F"; break;
+    case 0x86: tail = "[3~"; break;
+    case 0x88: tail = "[5~"; break;
+    case 0x89: tail = "[6~"; break;
+    case 0x8A: tail = "[2~"; break;
     default: break;
     }
-    int result = sequence_length ? (sequence = queued_sequence, sequence_offset = 1,
-                                   (unsigned char)sequence[0]) : key;
+    if (tail) {
+        while (tail[console_sequence_length]) {
+            console_sequence[console_sequence_length] = tail[console_sequence_length];
+            ++console_sequence_length;
+        }
+        return 0x1b;
+    }
     if (linux_console_echo && key < 0x80 && key != 4) put_char((char)key);
-    return result;
+    return key;
 }
 
 int maios_linux_console_input_ready(void)
 {
     if (maios_background_ssh_context()) return 0;
-    return (serial_console_ready && (inb(0x3FD) & 1u)) || (inb(0x64) & 1u);
+    if (console_sequence_offset < console_sequence_length || console_key >= 0) return 1;
+    console_key = console_next_key(0);
+    return console_key >= 0;
+}
+
+void maios_linux_console_size(unsigned short *rows, unsigned short *cols)
+{
+    int ssh = maios_background_ssh_context();
+    *rows = ssh ? 25 : (unsigned short)term_rows;
+    *cols = ssh ? 80 : (unsigned short)term_cols;
 }
 
 static void prompt(void)
@@ -4715,6 +4941,7 @@ void kernel_main(uint32_t boot_magic_value, uint32_t boot_info_address)
             uint8_t type = *(volatile uint8_t *)(uintptr_t)(boot_info_address + 109);
             if (bpp == 32 && type == 1 && address < 0x100000000ull && width <= 4096 && height <= 2160 && pitch >= width * 4) {
                 gui_fb = (uint32_t *)(uintptr_t)address; gui_pitch = pitch; gui_width = width; gui_height = height;
+                term_cells = term_shadow; /* the text buffer is not visible in graphics mode */
             }
         }
     }

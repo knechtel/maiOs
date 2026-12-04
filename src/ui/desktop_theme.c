@@ -363,4 +363,6 @@ int theme_text(int x, int y, const char *text, int size_px, uint32_t color)
 { return unscale(p_text(sc(x), sc(y), text, sc(size_px), color)); }
 void theme_mono_char(int x, int y, unsigned char c, int cell_w, int cell_h, uint32_t color)
 { p_mono_char(sc(x), sc(y), c, span(x, cell_w), span(y, cell_h), color); }
+void theme_mono_char_px(int x, int y, unsigned char c, int cell_w, int cell_h, uint32_t color)
+{ p_mono_char(x, y, c, cell_w, cell_h, color); }
 void theme_icon(int kind, int x, int y, int size) { p_icon(kind, sc(x), sc(y), sc(size)); }

@@ -42,5 +42,7 @@ int theme_text_width(const char *text, int size_px);
 /* DejaVu Sans Mono glyph centered in a cell (terminal, editor). */
 void theme_mono_char(int x, int y, unsigned char c, int cell_w, int cell_h, uint32_t color);
 void theme_icon(int kind, int x, int y, int size);
+/* Same glyph in physical pixels, for grids that must tile without gaps. */
+void theme_mono_char_px(int x, int y, unsigned char c, int cell_w, int cell_h, uint32_t color);
 
 #endif
