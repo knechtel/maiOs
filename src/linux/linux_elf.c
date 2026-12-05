@@ -322,6 +322,8 @@ int linux_elf_run(const void *image, size_t image_size,
     static const char env_term[] = "TERM=vt100";
     static const char env_home[] = "HOME=/";
     static const char env_path[] = "PATH=/bin:/usr/bin";
+    /* The console decodes UTF-8 and the keyboard sends it (ABNT2 accents). */
+    static const char env_lang[] = "LANG=C.UTF-8";
     static const char env_library_path[] =
         "LD_LIBRARY_PATH=/apps/firefox:/apps/firefox/lib:/apps/netsurf/lib:/usr/lib:/lib";
     if (!argument_count || !arguments || argument_count > 16) goto done;
@@ -338,6 +340,7 @@ int linux_elf_run(const void *image, size_t image_size,
     uint64_t path_ptr = push_user_string(&user_stack, env_path, sizeof(env_path));
     uint64_t home_ptr = push_user_string(&user_stack, env_home, sizeof(env_home));
     uint64_t term_ptr = push_user_string(&user_stack, env_term, sizeof(env_term));
+    uint64_t lang_ptr = push_user_string(&user_stack, env_lang, sizeof(env_lang));
     uint64_t library_path_ptr = push_user_string(&user_stack, env_library_path,
                                                   sizeof(env_library_path));
     uint64_t random_bytes[2];
@@ -348,7 +351,7 @@ int linux_elf_run(const void *image, size_t image_size,
     user_stack -= sizeof(random_bytes);
     uint64_t random_ptr = user_stack;
     if (!memory_load_to_user(random_ptr, random_bytes, sizeof(random_bytes)) ||
-        !execfn_ptr || !path_ptr || !home_ptr || !term_ptr || !library_path_ptr) goto done;
+        !execfn_ptr || !path_ptr || !home_ptr || !term_ptr || !lang_ptr || !library_path_ptr) goto done;
 
     uint64_t words[64];
     size_t word_count = 0;
@@ -357,7 +360,7 @@ int linux_elf_run(const void *image, size_t image_size,
     for (size_t i = 0; i < argument_count; ++i) PUSH_WORD(argv_pointers[i]);
     PUSH_WORD(0); /* argv terminator */
     PUSH_WORD(library_path_ptr); PUSH_WORD(term_ptr); PUSH_WORD(home_ptr);
-    PUSH_WORD(path_ptr); PUSH_WORD(0); /* envp */
+    PUSH_WORD(path_ptr); PUSH_WORD(lang_ptr); PUSH_WORD(0); /* envp */
     PUSH_WORD(3); PUSH_WORD(main_image.phdr); /* AT_PHDR */
     PUSH_WORD(4); PUSH_WORD(main_image.phent); /* AT_PHENT */
     PUSH_WORD(5); PUSH_WORD(main_image.phnum); /* AT_PHNUM */

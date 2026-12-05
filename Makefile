@@ -223,7 +223,8 @@ firefox-stage: $(FIREFOX_PACKAGE) $(MAIOS_DISK)
 run: run-grub
 
 run-pvh: kernel-pvh.elf $(MAIOS_DISK)
-	qemu-system-x86_64 $(QEMU_ACCEL_FLAGS) $(QEMU_DISPLAY_FLAGS) -m 4096M -cpu max -k pt-br -kernel kernel-pvh.elf -drive if=none,id=maiosdisk,file=$(MAIOS_DISK),format=raw -device virtio-blk-pci,drive=maiosdisk,disable-modern=on -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8070-:8070,hostfwd=tcp:127.0.0.1:2222-:22 -serial stdio -no-reboot
+	tools/install-locale.sh $(MAIOS_DISK)
+	qemu-system-x86_64 $(QEMU_ACCEL_FLAGS) $(QEMU_DISPLAY_FLAGS) -m 8192M -cpu max -k pt-br -kernel kernel-pvh.elf -drive if=none,id=maiosdisk,file=$(MAIOS_DISK),format=raw -device virtio-blk-pci,drive=maiosdisk,disable-modern=on -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8070-:8070,hostfwd=tcp:127.0.0.1:2222-:22 -serial stdio -no-reboot
 
 grub-iso: $(KERNEL_IMAGE) grub/grub.cfg
 	command -v grub-mkrescue >/dev/null || { echo "Falta grub-mkrescue. No Arch: sudo pacman -S grub xorriso mtools; no Debian/Ubuntu: sudo apt install grub-pc-bin grub-common xorriso mtools."; exit 1; }
@@ -238,7 +239,8 @@ grub-iso: $(KERNEL_IMAGE) grub/grub.cfg
 
 run-grub: grub-iso $(MAIOS_DISK) $(FIREFOX_PACKAGE)
 	tools/firefox/update-run-image.sh $(MAIOS_DISK) $(FIREFOX_PACKAGE) $(CURDIR)/build/maios-wayland-run-image
-	qemu-system-x86_64 $(QEMU_ACCEL_FLAGS) $(QEMU_DISPLAY_FLAGS) -m 4096M -cpu max -k pt-br -cdrom $(GRUB_ISO) -boot d -drive if=none,id=maiosdisk,file=$(MAIOS_DISK),format=raw -device virtio-blk-pci,drive=maiosdisk,disable-modern=on -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8070-:8070,hostfwd=tcp:127.0.0.1:2222-:22 -serial stdio -no-reboot
+	tools/install-locale.sh $(MAIOS_DISK)
+	qemu-system-x86_64 $(QEMU_ACCEL_FLAGS) $(QEMU_DISPLAY_FLAGS) -m 8192M -cpu max -k pt-br -cdrom $(GRUB_ISO) -boot d -drive if=none,id=maiosdisk,file=$(MAIOS_DISK),format=raw -device virtio-blk-pci,drive=maiosdisk,disable-modern=on -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8070-:8070,hostfwd=tcp:127.0.0.1:2222-:22 -serial stdio -no-reboot
 
 clean:
 	rm -f boot.o scheduler.o build/scheduler.d kernel.o build/kernel.d $(CPYTHON_KERNEL_OBJECT) $(CPYTHON_KERNEL_OBJECT:.o=.d) terminal_auth.o build/login_screen.o build/platform_power.o pacman.o archpkg.o archrepo.o zstd.o linux_compat.o linux_socket.o linux_pty.o linux_elf.o linux_fs.o memory.o gitpack.o ext4.o virtio_blk.o e1000.o net.o https.o https_roots.o freestanding.o libbearssl-maios.a kernel.elf kernel-cpython.elf kernel-pvh.elf $(GRUB_ISO)

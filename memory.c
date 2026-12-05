@@ -17,12 +17,16 @@
 #define PAGE_LAZY (1ull << 54)
 #define PAGE_LAZY_WRITABLE (1ull << 55)
 #define PAGE_ADDRESS 0x000ffffffffff000ull
-#define IDENTITY_MAPPED_MEMORY_LIMIT 0x100000000ull
-#define FREE_PAGE_CAPACITY (IDENTITY_MAPPED_MEMORY_LIMIT / PAGE_SIZE)
+#define FREE_PAGE_CAPACITY (MAIOS_PHYSICAL_LIMIT / PAGE_SIZE)
 
+/* Pages are handed out in address order through the RAM ranges, skipping the
+ * holes between them (e.g. the PCI hole below 4 GiB); next_free_page is the
+ * next fresh page and current_range the range that holds it. */
+static memory_range_t ranges[MAIOS_MEMORY_RANGE_LIMIT];
+static unsigned int range_count, current_range;
 static uint64_t next_free_page;
-static uint64_t physical_memory_limit;
-static uint32_t free_pages[FREE_PAGE_CAPACITY];
+static uint64_t physical_memory_limit; /* end of the highest range */
+static uint32_t free_pages[FREE_PAGE_CAPACITY]; /* page numbers (address / PAGE_SIZE) */
 static uint32_t free_page_count;
 static uint16_t shared_page_mappings[FREE_PAGE_CAPACITY];
 static uint16_t cow_page_mappings[FREE_PAGE_CAPACITY];
@@ -37,13 +41,53 @@ static uint64_t align_page(uint64_t address)
     return (address + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
 }
 
-int memory_init(uint64_t memory_limit)
+/* Index of the range that holds address, or the first range after it
+ * (range_count when there is none). An address at a range's end belongs to it:
+ * that is where a range's last allocation leaves next_free_page. */
+static unsigned int range_at(uint64_t address)
 {
-    if (memory_limit > IDENTITY_MAPPED_MEMORY_LIMIT)
-        memory_limit = IDENTITY_MAPPED_MEMORY_LIMIT;
-    next_free_page = align_page((uint64_t)(uintptr_t)_kernel_end);
-    if (next_free_page >= memory_limit) return 0;
-    physical_memory_limit = memory_limit;
+    unsigned int i = 0;
+    while (i < range_count && address > ranges[i].end) ++i;
+    return i;
+}
+
+static int page_in_ram(uint64_t address)
+{
+    unsigned int i = range_at(address);
+    return i < range_count && address >= ranges[i].base && address < ranges[i].end;
+}
+
+int memory_init(const memory_range_t *input, unsigned int count)
+{
+    uint64_t kernel_end = align_page((uint64_t)(uintptr_t)_kernel_end);
+    range_count = 0;
+    for (unsigned int i = 0; i < count; ++i) {
+        uint64_t base = align_page(input[i].base);
+        uint64_t end = input[i].end & ~(PAGE_SIZE - 1);
+        if (base < kernel_end) base = kernel_end;
+        if (end > MAIOS_PHYSICAL_LIMIT) end = MAIOS_PHYSICAL_LIMIT;
+        if (base >= end) continue;
+        /* Insert sorted by base; overlapping entries are merged. */
+        unsigned int at = 0;
+        while (at < range_count && ranges[at].base < base) ++at;
+        if (at > 0 && ranges[at - 1].end >= base) {
+            if (ranges[at - 1].end < end) ranges[at - 1].end = end;
+            continue;
+        }
+        if (at < range_count && ranges[at].base <= end) {
+            ranges[at].base = base;
+            if (ranges[at].end < end) ranges[at].end = end;
+            continue;
+        }
+        if (range_count == MAIOS_MEMORY_RANGE_LIMIT) continue;
+        for (unsigned int j = range_count; j > at; --j) ranges[j] = ranges[j - 1];
+        ranges[at] = (memory_range_t){base, end};
+        ++range_count;
+    }
+    if (!range_count) return 0;
+    current_range = 0;
+    next_free_page = ranges[0].base;
+    physical_memory_limit = ranges[range_count - 1].end;
     first_free_page = next_free_page;
     free_page_count = 0;
     pml4_table[0] |= PAGE_USER;
@@ -58,12 +102,24 @@ int memory_init(uint64_t memory_limit)
     return 1;
 }
 
+uint64_t memory_usable_bytes(void)
+{
+    uint64_t total = 0;
+    for (unsigned int i = 0; i < range_count; ++i) total += ranges[i].end - ranges[i].base;
+    return total;
+}
+
 uint64_t memory_alloc_page(void)
 {
     uint64_t page;
-    if (free_page_count) page = free_pages[--free_page_count];
+    if (free_page_count) page = (uint64_t)free_pages[--free_page_count] * PAGE_SIZE;
     else {
-        if (!next_free_page || next_free_page + PAGE_SIZE > physical_memory_limit) return 0;
+        if (!next_free_page) return 0;
+        while (current_range < range_count &&
+               next_free_page + PAGE_SIZE > ranges[current_range].end) {
+            if (++current_range < range_count) next_free_page = ranges[current_range].base;
+        }
+        if (current_range >= range_count) return 0;
         page = next_free_page;
         next_free_page += PAGE_SIZE;
     }
@@ -75,9 +131,10 @@ uint64_t memory_alloc_page(void)
 void memory_free_page(uint64_t physical_address)
 {
     if (physical_address < first_free_page || physical_address >= next_free_page ||
-        (physical_address & (PAGE_SIZE - 1)) || free_page_count >= FREE_PAGE_CAPACITY)
+        (physical_address & (PAGE_SIZE - 1)) || free_page_count >= FREE_PAGE_CAPACITY ||
+        !page_in_ram(physical_address))
         return;
-    free_pages[free_page_count++] = physical_address;
+    free_pages[free_page_count++] = (uint32_t)(physical_address / PAGE_SIZE);
 }
 
 uint64_t memory_checkpoint(void)
@@ -93,6 +150,7 @@ void memory_reset_user(uint64_t checkpoint)
     uint64_t *active_pdpt = (uint64_t *)(uintptr_t)(active_pml4[0] & PAGE_ADDRESS);
     for (unsigned int i = 256; i < 512; ++i) active_pdpt[i] = 0;
     next_free_page = checkpoint;
+    current_range = range_at(checkpoint);
     for (size_t i = 0; i < FREE_PAGE_CAPACITY; ++i) cow_page_mappings[i] = 0;
     uint64_t cr3;
     __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));

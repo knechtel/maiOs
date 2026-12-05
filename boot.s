@@ -42,7 +42,7 @@ pdpt_table:
 .skip 4096
 .align 4096
 page_directories:
-.skip 16384
+.skip 65536 /* 16 page directories: 16 GiB identity map (MAIOS_PHYSICAL_LIMIT) */
 
 .section .text
 .code32
@@ -61,19 +61,22 @@ protected32:
     mov %ax, %es
     mov %ax, %ss
 
-    /* Build identity mappings for the first 4 GiB with 2 MiB pages. */
+    /* Build identity mappings for the first 16 GiB with 2 MiB pages, so RAM
+       above the PCI hole (4 GiB and up) is reachable at its physical address.
+       User space starts at 256 GiB (MAIOS_USER_BASE) and does not overlap. */
     movl $pdpt_table, %eax
     orl $0x03, %eax
     movl %eax, pml4_table
     movl $page_directories, %eax
     orl $0x03, %eax
-    movl %eax, pdpt_table
+    xorl %ecx, %ecx
+2:
+    movl %eax, pdpt_table(,%ecx,8)
+    movl $0, pdpt_table+4(,%ecx,8)
     addl $4096, %eax
-    movl %eax, pdpt_table + 8
-    addl $4096, %eax
-    movl %eax, pdpt_table + 16
-    addl $4096, %eax
-    movl %eax, pdpt_table + 24
+    incl %ecx
+    cmpl $16, %ecx
+    jne 2b
 
     xorl %ecx, %ecx
 1:
@@ -81,9 +84,11 @@ protected32:
     shll $21, %eax
     orl $0x83, %eax
     movl %eax, page_directories(,%ecx,8)
-    movl $0, page_directories+4(,%ecx,8)
+    movl %ecx, %eax
+    shrl $11, %eax /* bits 32 and up of the 2 MiB page address */
+    movl %eax, page_directories+4(,%ecx,8)
     incl %ecx
-    cmpl $2048, %ecx
+    cmpl $8192, %ecx
     jne 1b
 
     movl $pml4_table, %eax

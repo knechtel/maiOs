@@ -7,7 +7,21 @@
 #define MAIOS_USER_BASE 0x0000004000000000ull
 #define MAIOS_USER_LIMIT 0x0000800000000000ull
 
-int memory_init(uint64_t physical_memory_limit);
+/* boot.s identity-maps physical memory up to this address; RAM above it is
+ * ignored. */
+#define MAIOS_PHYSICAL_LIMIT 0x0000000400000000ull /* 16 GiB */
+#define MAIOS_MEMORY_RANGE_LIMIT 16
+
+/* Usable RAM [base, end), from the firmware memory map. */
+typedef struct {
+    uint64_t base, end;
+} memory_range_t;
+
+/* Hands out pages from the given ranges (in any order; parts below the kernel
+ * image or above MAIOS_PHYSICAL_LIMIT are dropped). Returns 0 without RAM. */
+int memory_init(const memory_range_t *ranges, unsigned int count);
+/* Bytes of RAM available for pages after the kernel image. */
+uint64_t memory_usable_bytes(void);
 uint64_t memory_alloc_page(void);
 void memory_free_page(uint64_t physical_address);
 uint64_t memory_checkpoint(void);

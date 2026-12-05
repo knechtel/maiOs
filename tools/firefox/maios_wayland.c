@@ -640,15 +640,35 @@ static void keyboard_enter(struct wl_resource *resource, struct wl_resource *sur
 
 static const struct wl_keyboard_interface keyboard_impl = { .release = noop_destroy };
 
+/* Evdev code of the first spare key that carries Latin-1 characters. The
+ * kernel delivers characters, not scancodes, so ç, á, ã and the rest of
+ * Latin-1 (0xA0-0xFF) go on 48 otherwise unused keys of two levels each. */
+enum { LATIN1_FIRST_KEY = 200 };
+
 static char *make_keymap(void)
 {
+    char symbols[8192];
+    size_t used = 0;
+    for (unsigned int key = 0; key < 48; ++key) {
+        char lower[64], upper[64];
+        xkb_keysym_get_name(0xA0 + 2 * key, lower, sizeof(lower));
+        xkb_keysym_get_name(0xA1 + 2 * key, upper, sizeof(upper));
+        used += (size_t)snprintf(symbols + used, sizeof(symbols) - used,
+            "key <I%u> { type = \"TWO_LEVEL\", [ %s, %s ] };\n",
+            LATIN1_FIRST_KEY + 8 + key, lower, upper);
+    }
+    char source[12288];
+    snprintf(source, sizeof(source),
+        "xkb_keymap {\n"
+        "xkb_keycodes { include \"evdev+aliases(qwerty)\" };\n"
+        "xkb_types { include \"complete\" };\n"
+        "xkb_compat { include \"complete\" };\n"
+        "xkb_symbols { include \"pc+us+inet(evdev)\"\n%s};\n"
+        "};\n", symbols);
     struct xkb_context *context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     if (!context) return NULL;
-    const struct xkb_rule_names rules = {
-        .rules = "evdev", .model = "pc105", .layout = "us"
-    };
-    struct xkb_keymap *keymap = xkb_keymap_new_from_names(
-        context, &rules, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    struct xkb_keymap *keymap = xkb_keymap_new_from_string(
+        context, source, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
     xkb_context_unref(context);
     if (!keymap) return NULL;
     char *text = xkb_keymap_get_as_string(keymap, XKB_KEYMAP_FORMAT_TEXT_V1);
@@ -837,6 +857,10 @@ static void deliver_character(uint32_t character)
     if (character >= 'A' && character <= 'Z') { deliver_key_with_shift(letter_codes[character-'A'], 1); return; }
     if (character >= '1' && character <= '9') { deliver_key_with_shift(2u + character-'1', 0); return; }
     if (character == '0') { deliver_key_with_shift(11, 0); return; }
+    if (character >= 0xA0 && character <= 0xFF) {
+        deliver_key_with_shift(LATIN1_FIRST_KEY + (character - 0xA0) / 2, (character - 0xA0) & 1);
+        return;
+    }
     switch (character) {
     case ' ': deliver_key_with_shift(57, 0); break;
     case '\n': case '\r': deliver_key_with_shift(28, 0); break;

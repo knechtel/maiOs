@@ -2545,6 +2545,46 @@ static void ansi_finish_csi(char final)
     update_hardware_cursor();
 }
 
+/* Closest glyph in the Latin-1 terminal font for a Unicode code point. */
+static char linux_console_glyph(uint32_t code)
+{
+    if (code >= 0xA0 && code <= 0xFF) return (char)code;
+    if (code == 0x2018 || code == 0x2019 || code == 0x201A) return '\'';
+    if (code == 0x201C || code == 0x201D || code == 0x201E) return '"';
+    if (code >= 0x2010 && code <= 0x2015) return '-';
+    if (code == 0x2022 || code == 0x00B7 || code == 0x2219) return '*';
+    if (code == 0x2026) return '.';
+    if (code == 0x2192 || code == 0x25B6 || code == 0x276F) return '>';
+    if (code == 0x2190 || code == 0x25C0) return '<';
+    if (code >= 0x2500 && code <= 0x257F) { /* box drawing */
+        static const char lines[] = "--||--||--||++++++++++++++++++++++++++++++++++++++++++++++++++++";
+        if (code < 0x2500 + sizeof(lines) - 1) return lines[code - 0x2500];
+        if (code >= 0x2550 && code <= 0x2551) return code == 0x2550 ? '=' : '|';
+        return '+';
+    }
+    if (code >= 0x2580 && code <= 0x259F) return '#'; /* blocks */
+    return '?';
+}
+
+/* Linux programs write UTF-8; decode it before it reaches the cell grid. */
+static uint32_t linux_utf8_value;
+static uint8_t linux_utf8_need;
+
+static void linux_console_put_utf8(unsigned char c)
+{
+    if (c >= 0x80 && c < 0xC0 && linux_utf8_need) {
+        linux_utf8_value = (linux_utf8_value << 6) | (c & 0x3Fu);
+        if (--linux_utf8_need == 0) put_char(linux_console_glyph(linux_utf8_value));
+        return;
+    }
+    if (linux_utf8_need) { linux_utf8_need = 0; put_char('?'); }
+    if (c < 0x80) put_char((char)c);
+    else if (c >= 0xC2 && c < 0xE0) { linux_utf8_value = c & 0x1Fu; linux_utf8_need = 1; }
+    else if (c >= 0xE0 && c < 0xF0) { linux_utf8_value = c & 0x0Fu; linux_utf8_need = 2; }
+    else if (c >= 0xF0 && c < 0xF5) { linux_utf8_value = c & 0x07u; linux_utf8_need = 3; }
+    else put_char('?');
+}
+
 static void linux_console_emit(char c)
 {
     if (ansi_state == 3) { /* consume a character-set designation after ESC ( / ) */
@@ -2611,7 +2651,7 @@ static void linux_console_emit(char c)
         return;
     }
     if (c == 0x1b) ansi_state = 1;
-    else put_char(c);
+    else linux_console_put_utf8((unsigned char)c);
 }
 
 int maios_python_read_char(void)
@@ -4225,39 +4265,88 @@ static void execute_command(char *command)
     }
 }
 
-/* Teclado PS/2 Set 1, com posições ABNT2. ç/Ç usam glifos CP437 da VGA. */
-static const char keymap[128] = {
+/* Teclado PS/2 Set 1 no layout brasileiro ABNT2. Caracteres acentuados
+ * saem em Latin-1 (0xA0-0xFF), que é o que a fonte do terminal desenha; a
+ * entrada dos programas Linux os converte para UTF-8. */
+static const unsigned char keymap[128] = {
     [0x01]=0x1b,
     [0x02]='1',[0x03]='2',[0x04]='3',[0x05]='4',[0x06]='5',
     [0x07]='6',[0x08]='7',[0x09]='8',[0x0A]='9',[0x0B]='0',
     [0x0C]='-',[0x0D]='=',[0x0E]='\b',[0x0F]='\t',
     [0x10]='q',[0x11]='w',[0x12]='e',[0x13]='r',[0x14]='t',
     [0x15]='y',[0x16]='u',[0x17]='i',[0x18]='o',[0x19]='p',
-    [0x1A]='\'',[0x1B]='[',[0x1C]='\n',[0x1E]='a',[0x1F]='s',
+    [0x1B]='[',[0x1C]='\n',[0x1E]='a',[0x1F]='s',
     [0x20]='d',[0x21]='f',[0x22]='g',[0x23]='h',[0x24]='j',
-    [0x25]='k',[0x26]='l',[0x27]=0x87,[0x28]='~',[0x29]='-',
+    [0x25]='k',[0x26]='l',[0x27]=0xE7,[0x29]='\'',
     [0x2B]=']',[0x2C]='z',[0x2D]='x',[0x2E]='c',[0x2F]='v',
     [0x30]='b',[0x31]='n',[0x32]='m',[0x33]=',',[0x34]='.',
-    [0x35]='/',[0x39]=' ',[0x56]='\\'
+    [0x35]=';',[0x37]='*',[0x39]=' ',
+    [0x47]='7',[0x48]='8',[0x49]='9',[0x4A]='-',[0x4B]='4',[0x4C]='5',
+    [0x4D]='6',[0x4E]='+',[0x4F]='1',[0x50]='2',[0x51]='3',[0x52]='0',
+    [0x53]=',',[0x56]='\\',[0x73]='/',[0x7E]='.'
 };
 
-static const char shift_keymap[128] = {
+static const unsigned char shift_keymap[128] = {
     [0x02]='!',[0x03]='@',[0x04]='#',[0x05]='$',[0x06]='%',
-    [0x07]='^',[0x08]='&',[0x09]='*',[0x0A]='(',[0x0B]=')',
-    [0x0C]='_',[0x0D]='+',[0x1A]='"',[0x1B]='{',[0x27]=0x80,
-    [0x28]='^',[0x29]='_',[0x2B]='}',[0x33]=';',[0x34]=':',
-    [0x35]='/',[0x56]='|'
+    [0x08]='&',[0x09]='*',[0x0A]='(',[0x0B]=')',
+    [0x0C]='_',[0x0D]='+',[0x1B]='{',[0x27]=0xC7,[0x29]='"',
+    [0x2B]='}',[0x33]='<',[0x34]='>',[0x35]=':',[0x56]='|',[0x73]='?'
 };
 
-static const char altgr_keymap[128] = {
-    [0x03]='@',[0x10]='@',[0x11]='|',[0x1B]='[',[0x2B]=']',
-    [0x35]='?',[0x56]='|'
+static const unsigned char altgr_keymap[128] = {
+    [0x02]=0xB9,[0x03]=0xB2,[0x04]=0xB3,[0x05]=0xA3,[0x06]=0xA2,[0x07]=0xAC,
+    [0x0D]=0xA7,[0x10]='/',[0x11]='?',[0x12]=0xB0,[0x1B]=0xAA,[0x2B]=0xBA,[0x73]=0xB0
 };
+
+/* Teclas mortas: acento agudo/grave (0x1A), til/circunflexo (0x28) e trema
+ * (Shift+6). O acento fica pendente e se combina com a próxima tecla. */
+enum { DEAD_NONE, DEAD_ACUTE, DEAD_GRAVE, DEAD_TILDE, DEAD_CIRCUMFLEX, DEAD_DIAERESIS };
+
+static int dead_key_for(uint8_t code, uint8_t shifted)
+{
+    if (code == 0x1A) return shifted ? DEAD_GRAVE : DEAD_ACUTE;
+    if (code == 0x28) return shifted ? DEAD_CIRCUMFLEX : DEAD_TILDE;
+    if (code == 0x07 && shifted) return DEAD_DIAERESIS;
+    return DEAD_NONE;
+}
+
+static unsigned char dead_key_spacing(int dead)
+{
+    static const unsigned char spacing[] = { 0, 0xB4, '`', '~', '^', 0xA8 };
+    return spacing[dead];
+}
+
+static unsigned char dead_key_compose(int dead, unsigned char base)
+{
+    static const char *const letters[] = {
+        "", "aeiouyAEIOUY", "aeiouAEIOU", "aonAON", "aeiouAEIOU", "aeiouyAEIOU"
+    };
+    static const unsigned char *const results[] = {
+        (const unsigned char *)"",
+        (const unsigned char *)"\xE1\xE9\xED\xF3\xFA\xFD\xC1\xC9\xCD\xD3\xDA\xDD",
+        (const unsigned char *)"\xE0\xE8\xEC\xF2\xF9\xC0\xC8\xCC\xD2\xD9",
+        (const unsigned char *)"\xE3\xF5\xF1\xC3\xD5\xD1",
+        (const unsigned char *)"\xE2\xEA\xEE\xF4\xFB\xC2\xCA\xCE\xD4\xDB",
+        (const unsigned char *)"\xE4\xEB\xEF\xF6\xFC\xFF\xC4\xCB\xCF\xD6\xDC"
+    };
+    for (size_t i = 0; letters[dead][i]; ++i)
+        if ((unsigned char)letters[dead][i] == base) return results[dead][i];
+    return 0;
+}
+
+/* Character that read_key_mode still owes after an uncombined dead key. */
+static int keyboard_pending_key = -1;
 
 static char read_key_mode(int wait)
 {
     static uint8_t left_shift, right_shift, left_control, right_control, left_alt, altgr, caps_lock, extended;
     static uint8_t serial_pending[4], serial_pending_offset, serial_pending_length;
+    static int dead_key;
+    if (keyboard_pending_key >= 0) {
+        char pending = (char)keyboard_pending_key;
+        keyboard_pending_key = -1;
+        return pending;
+    }
     for (;;) {
         if (wait && !gui_desktop_active && gui_mouse_available) (void)gui_mouse_poll();
         if (gui_desktop_active && (inb(0x64) & 0x21) == 0x21) return 0;
@@ -4300,6 +4389,14 @@ static char read_key_mode(int wait)
             }
             if (value == '\r') return '\n';
             if (value == 0x7f) return '\b';
+            /* The host terminal sends UTF-8; keep Latin-1 internally. */
+            if (value == 0xC2 || value == 0xC3) {
+                unsigned int spins = 100000;
+                while (!(inb(0x3FD) & 1u) && --spins) { }
+                if (!spins) return '?';
+                return (char)(((value & 0x03u) << 6) | (inb(0x3F8) & 0x3Fu));
+            }
+            if (value >= 0x80) continue;
             return (char)value;
         }
         if ((inb(0x64) & 1) && !(inb(0x64) & 0x20)) {
@@ -4323,6 +4420,8 @@ static char read_key_mode(int wait)
             if (!is_extended && code == 0x3d && gui_desktop_active) return (char)0x8c; /* F3 */
             if (!is_extended && code == 0x3e && gui_desktop_active) return (char)0x8d; /* F4 */
             if (is_extended) {
+                if (code == 0x1C) return '\n'; /* keypad Enter */
+                if (code == 0x35) return '/';  /* keypad / */
                 if (code == 0x48) return (char)0x80;
                 if (code == 0x50) return (char)0x81;
                 if (code == 0x4B) return (char)0x82;
@@ -4335,17 +4434,43 @@ static char read_key_mode(int wait)
                 if (code == 0x52) return (char)0x8A;
                 continue;
             }
-            char value = keymap[code];
             uint8_t shifted = left_shift || right_shift;
-            if ((altgr || left_alt) && altgr_keymap[code]) value = altgr_keymap[code];
-            else if (value >= 'a' && value <= 'z') {
-                if (shifted != caps_lock) value -= 'a' - 'A';
+            uint8_t control = left_control || right_control;
+            /* AltGr, or Ctrl+Alt as on Windows, selects the third level. */
+            uint8_t third_level = altgr || (control && left_alt);
+            int dead = third_level ? DEAD_NONE : dead_key_for(code, shifted);
+            if (dead) {
+                if (dead_key) {
+                    /* Two accents in a row: type the first one as a character. */
+                    unsigned char spacing = dead_key_spacing(dead_key);
+                    dead_key = dead_key == dead ? DEAD_NONE : dead;
+                    return (char)spacing;
+                }
+                dead_key = dead;
+                if (gui_desktop_active) return 0;
+                continue;
+            }
+            unsigned char value = keymap[code];
+            if (third_level && altgr_keymap[code]) value = altgr_keymap[code];
+            else if ((value >= 'a' && value <= 'z') || value == 0xE7) {
+                if (shifted != caps_lock) value = value == 0xE7 ? 0xC7 : (unsigned char)(value - ('a' - 'A'));
             } else if (shifted && shift_keymap[code]) value = shift_keymap[code];
-            if ((left_control || right_control) && value >= 'a' && value <= 'z')
-                value=(char)(value-'a'+1);
-            else if ((left_control || right_control) && value >= 'A' && value <= 'Z')
-                value=(char)(value-'A'+1);
-            if (value) return value;
+            if (control && !third_level && value >= 'a' && value <= 'z')
+                value = (unsigned char)(value - 'a' + 1);
+            else if (control && !third_level && value >= 'A' && value <= 'Z')
+                value = (unsigned char)(value - 'A' + 1);
+            if (dead_key && value) {
+                int pending_dead = dead_key;
+                dead_key = DEAD_NONE;
+                if (value == '\b' || value == 0x1b) continue; /* cancel the accent */
+                unsigned char composed = dead_key_compose(pending_dead, value);
+                if (composed) return (char)composed;
+                unsigned char spacing = dead_key_spacing(pending_dead);
+                if (value == ' ') return (char)spacing;
+                keyboard_pending_key = value;
+                return (char)spacing;
+            }
+            if (value) return (char)value;
         }
         if (!wait) return 0;
         __asm__ volatile ("pause");
@@ -4432,6 +4557,7 @@ void maios_linux_console_reset(void)
     ansi_state = 0;
     ansi_string_escape = 0;
     linux_application_cursor_keys = 0;
+    linux_utf8_need = 0;
     ansi_reset_attributes();
     ansi_cursor_visible = 1;
     ansi_scroll_top = 0;
@@ -4464,7 +4590,8 @@ static int console_next_key(int wait)
 {
     if (console_key >= 0) { int key = console_key; console_key = -1; return key; }
     for (;;) {
-        if (!wait && !(serial_console_ready && (inb(0x3FD) & 1u)) && !(inb(0x64) & 1u))
+        if (!wait && keyboard_pending_key < 0 &&
+            !(serial_console_ready && (inb(0x3FD) & 1u)) && !(inb(0x64) & 1u))
             return -1;
         unsigned char key = (unsigned char)read_key_mode(wait);
         /* On the desktop read_key returns 0 for mouse bytes, key releases and
@@ -4510,7 +4637,12 @@ int maios_linux_console_read_char(void)
         }
         return 0x1b;
     }
-    if (linux_console_echo && key < 0x80 && key != 4) put_char((char)key);
+    if (linux_console_echo && (key < 0x80 || key >= 0xA0) && key != 4) put_char((char)key);
+    if (key >= 0xA0) { /* Latin-1 from the keyboard: programs read UTF-8 */
+        console_sequence[0] = (char)(0x80 | (key & 0x3F));
+        console_sequence_length = 1;
+        return 0xC0 | (key >> 6);
+    }
     return key;
 }
 
@@ -4891,12 +5023,18 @@ static void run_local_console(void)
     terminal_auth_clear(history, sizeof(history));
 }
 
-static uint64_t boot_physical_memory_limit(uint32_t magic, uint32_t info_address)
+/* Usable RAM from the multiboot memory map (type 1 entries), including the
+ * part above the PCI hole at 3-4 GiB. Without a map, the upper-memory size or
+ * a 256 MiB guess is used. Returns the number of ranges. */
+static unsigned int boot_memory_ranges(uint32_t magic, uint32_t info_address,
+                                       memory_range_t *ranges, unsigned int capacity)
 {
     const uint64_t fallback_limit = 0x10000000ull;
-    const uint64_t identity_limit = 0x100000000ull;
-    const uint64_t kernel_start = (uint64_t)(uintptr_t)_kernel_end;
-    if (magic != 0x2BADB002u || !info_address) return fallback_limit;
+    unsigned int count = 0;
+    if (magic != 0x2BADB002u || !info_address) {
+        ranges[0] = (memory_range_t){0x100000ull, fallback_limit};
+        return 1;
+    }
 
     volatile uint32_t *info = (volatile uint32_t *)(uintptr_t)info_address;
     uint32_t flags = info[0];
@@ -4904,28 +5042,27 @@ static uint64_t boot_physical_memory_limit(uint32_t magic, uint32_t info_address
         uint32_t map_length = info[11];
         uint32_t map_address = info[12];
         uint32_t offset = 0;
-        while (map_address && offset <= map_length && map_length - offset >= 24u) {
+        while (map_address && offset <= map_length && map_length - offset >= 24u &&
+               count < capacity) {
             volatile uint8_t *entry = (volatile uint8_t *)(uintptr_t)(map_address + offset);
             uint32_t entry_size = *(volatile uint32_t *)(void *)entry;
             if (entry_size < 20u || entry_size > map_length - offset - 4u) break;
             uint64_t base = *(volatile uint64_t *)(void *)(entry + 4);
             uint64_t length = *(volatile uint64_t *)(void *)(entry + 12);
             uint32_t type = *(volatile uint32_t *)(void *)(entry + 20);
-            if (type == 1u && length <= UINT64_MAX - base &&
-                base <= kernel_start && base + length > kernel_start) {
-                uint64_t limit = base + length;
-                return limit < identity_limit ? limit : identity_limit;
-            }
+            if (type == 1u && length && length <= UINT64_MAX - base)
+                ranges[count++] = (memory_range_t){base, base + length};
             offset += entry_size + 4u;
         }
+        if (count) return count;
     }
 
     if (flags & 1u) {
-        uint64_t limit = 0x100000ull + (uint64_t)info[2] * 1024u;
-        if (limit > identity_limit) limit = identity_limit;
-        if (limit > kernel_start) return limit;
+        ranges[0] = (memory_range_t){0x100000ull, 0x100000ull + (uint64_t)info[2] * 1024u};
+        return 1;
     }
-    return fallback_limit;
+    ranges[0] = (memory_range_t){0x100000ull, fallback_limit};
+    return 1;
 }
 
 void kernel_main(uint32_t boot_magic_value, uint32_t boot_info_address)
@@ -4955,11 +5092,12 @@ void kernel_main(uint32_t boot_magic_value, uint32_t boot_info_address)
         }
     }
     clear_screen();
-    uint64_t physical_memory_limit = boot_physical_memory_limit(
-        boot_magic_value, boot_info_address);
-    if (memory_init(physical_memory_limit)) {
+    memory_range_t memory_ranges[MAIOS_MEMORY_RANGE_LIMIT];
+    unsigned int memory_range_count = boot_memory_ranges(
+        boot_magic_value, boot_info_address, memory_ranges, MAIOS_MEMORY_RANGE_LIMIT);
+    if (memory_init(memory_ranges, memory_range_count)) {
         print("Memoria x86_64 disponivel: ");
-        print_u32((uint32_t)(physical_memory_limit >> 20));
+        print_u32((uint32_t)(memory_usable_bytes() >> 20));
         print(" MiB para paginas de usuario.\n");
     }
     else print("Memoria insuficiente para paginas de usuario.\n");

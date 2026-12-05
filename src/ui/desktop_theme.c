@@ -210,15 +210,21 @@ static unsigned int sample(const unsigned char *bitmap, int x, int y)
     return (upper * (256 - fy) + lower * fy + 32768) >> 16;
 }
 
-static void draw_glyph(const unsigned char *data, int left, int top, int em, uint32_t color)
+/* Draws rows [first_row, last_row) of a glyph scaled to em pixels. */
+static void draw_glyph_rows(const unsigned char *data, int left, int top, int em, uint32_t color,
+                            int first_row, int last_row)
 {
     int step = SOURCE_EM * 256 / em, origin = max(0, step / 2 - 128);
-    int rows = SOURCE_H * em / SOURCE_EM;
-    for (int j = 0; j < rows; ++j)
+    for (int j = first_row; j < last_row; ++j)
         for (int i = 0; i < em; ++i) {
             unsigned int alpha = sample(data + 1, origin + i * step, origin + j * step);
             if (alpha) point(left + i, top + j, color, alpha + (alpha == 255));
         }
+}
+
+static void draw_glyph(const unsigned char *data, int left, int top, int em, uint32_t color)
+{
+    draw_glyph_rows(data, left, top, em, color, 0, SOURCE_H * em / SOURCE_EM);
 }
 
 static int p_text_width(const char *text, int size_px)
@@ -244,8 +250,12 @@ static void p_mono_char(int x, int y, unsigned char c, int cell_w, int cell_h, u
 {
     if (c <= ' ') return;
     int em = min(cell_w * SOURCE_EM / 14, cell_h + 1);
-    int advance = 14 * em / SOURCE_EM;
-    draw_glyph(glyph(theme_mono_font, c), x + (cell_w - advance) / 2, y - em / 8, em, color);
+    int advance = 14 * em / SOURCE_EM, rows = SOURCE_H * em / SOURCE_EM;
+    /* Stay inside the cell: ink above it (the accent of É, Õ...) would not be
+       erased when the cell is redrawn and would linger on the screen. */
+    int top = y + (cell_h - rows) / 2;
+    draw_glyph_rows(glyph(theme_mono_font, c), x + (cell_w - advance) / 2, top, em, color,
+                    max(0, y - top), min(rows, y + cell_h - top));
 }
 
 static void ring(int cx, int cy, int radius, int thickness, uint32_t color, int gap_top)
