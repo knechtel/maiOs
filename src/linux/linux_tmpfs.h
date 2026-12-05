@@ -37,6 +37,8 @@ int64_t tmpfs_readlink(const char *canonical, char *buffer, size_t capacity);
 
 int tmpfs_is_directory(unsigned int node);
 uint32_t tmpfs_size(unsigned int node);
+/* Capacity and free space in 4 KiB pages, and node totals, for statfs. */
+void tmpfs_space(uint64_t *pages, uint64_t *free_pages, uint64_t *nodes, uint64_t *free_nodes);
 uint64_t tmpfs_inode(unsigned int node);
 void tmpfs_ref(unsigned int node);
 void tmpfs_unref(unsigned int node);

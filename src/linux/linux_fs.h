@@ -20,6 +20,8 @@ int64_t linux_fs_write(uint64_t fd, uint64_t user_buffer, uint64_t count,
                        uint64_t offset, int positional);
 int64_t linux_fs_seek(uint64_t fd, int64_t offset, uint64_t whence);
 int64_t linux_fs_fstat(uint64_t fd, uint64_t user_stat);
+/* statfs (is_fd 0, target is a user path) and fstatfs (is_fd 1). */
+int64_t linux_fs_statfs(uint64_t target, int is_fd, uint64_t user_buffer);
 int64_t linux_fs_getdents64(uint64_t fd, uint64_t user_buffer, uint64_t count);
 int64_t linux_fs_stat_path(uint64_t user_path, uint64_t user_stat);
 int64_t linux_fs_statx_path(uint64_t user_path, uint64_t user_statx);

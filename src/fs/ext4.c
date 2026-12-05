@@ -845,6 +845,12 @@ static int ext4_symlink_impl(const char *target,const char *name){
     return 1;
 }
 
+void ext4_space(uint64_t *blocks, uint64_t *free_blocks, uint64_t *inodes, uint64_t *free_inodes)
+{
+    *blocks = blocks_count; *inodes = inodes_count;
+    *free_blocks = blocks_count ? rd32(super + 12) : 0;
+    *free_inodes = inodes_count ? rd32(super + 16) : 0;
+}
 int ext4_mount(void){scheduler_critical_enter();int ok=ext4_mount_impl();scheduler_critical_leave();return ok;}
 int ext4_mount_last_error(void){return mount_error;}
 int ext4_unlink(const char *name){scheduler_critical_enter();int ok=ext4_unlink_impl(name);scheduler_critical_leave();return ok;}

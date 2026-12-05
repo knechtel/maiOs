@@ -425,6 +425,16 @@ int tmpfs_is_directory(unsigned int handle)
     return node && node->directory;
 }
 
+void tmpfs_space(uint64_t *pages, uint64_t *free_pages, uint64_t *node_total, uint64_t *free_nodes)
+{
+    uint64_t used_nodes = 0;
+    for (unsigned int i = 0; i < TMPFS_NODE_COUNT; ++i) used_nodes += nodes[i].used;
+    *pages = TMPFS_PAGE_LIMIT;
+    *free_pages = pages_in_use < TMPFS_PAGE_LIMIT ? TMPFS_PAGE_LIMIT - pages_in_use : 0;
+    *node_total = TMPFS_NODE_COUNT;
+    *free_nodes = TMPFS_NODE_COUNT - used_nodes;
+}
+
 uint32_t tmpfs_size(unsigned int handle)
 {
     tmpfs_node_t *node = node_at(handle);

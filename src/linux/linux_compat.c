@@ -1648,12 +1648,8 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
         return 0;
     }
     if (nr == 137 || nr == 138) { /* statfs / fstatfs */
-        struct __attribute__((packed)) {
-            int64_t type; int64_t bsize; uint64_t blocks, bfree, bavail, files, ffree;
-            int32_t fsid[2]; int64_t namelen, frsize, flags, spare[4];
-        } info = { .type = 0xef53, .bsize = 1024, .namelen = 255, .frsize = 1024 };
         if (nr == 138 && !linux_fd_valid(a1)) return -LINUX_EBADF;
-        return memory_copy_to_user(a2, &info, sizeof(info)) ? 0 : -14;
+        return linux_fs_statfs(a1, nr == 138, a2);
     }
     if (nr == 131) return 0; /* sigaltstack */
     if (nr == 96 || nr == 201) { /* gettimeofday / time */

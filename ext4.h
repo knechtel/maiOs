@@ -10,6 +10,8 @@ typedef struct {
 } ext4_entry_t;
 
 int ext4_mount(void);
+/* Block (1 KiB) and inode totals and free counts from the superblock. */
+void ext4_space(uint64_t *blocks, uint64_t *free_blocks, uint64_t *inodes, uint64_t *free_inodes);
 int ext4_mount_last_error(void);
 int ext4_list(ext4_entry_t *entries, size_t capacity);
 void ext4_capture_background_directory(void);

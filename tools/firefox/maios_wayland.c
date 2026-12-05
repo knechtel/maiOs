@@ -1322,6 +1322,57 @@ static void bind_xdg_wm(struct wl_client *client, void *data, uint32_t version, 
     fprintf(stderr, "maiOS Wayland: cliente associou xdg_wm_base\n");
 }
 
+/* The profile lives in /tmp (profile I/O on ext4 starves the compositor),
+ * and maiOS empties /tmp at every Linux session. Cookies are kept on ext4:
+ * restored before Firefox starts and saved when it exits. Firefox writes each
+ * cookie right away to cookies.sqlite and its write-ahead log, so the pair is
+ * complete even when the session ends without a clean Firefox shutdown. */
+static const char cookie_store[] = "/root/.maios-firefox";
+static const char *const cookie_files[] = { "cookies.sqlite", "cookies.sqlite-wal" };
+
+static int copy_file(const char *from, const char *to)
+{
+    int in = open(from, O_RDONLY);
+    if (in < 0) return 0;
+    int out = open(to, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (out < 0) { close(in); return 0; }
+    char buffer[16384];
+    int ok = 1;
+    for (;;) {
+        ssize_t count = read(in, buffer, sizeof(buffer));
+        if (count < 0) { ok = 0; break; }
+        if (count == 0) break;
+        for (ssize_t done = 0; done < count;) {
+            ssize_t written = write(out, buffer + done, (size_t)(count - done));
+            if (written <= 0) { ok = 0; break; }
+            done += written;
+        }
+        if (!ok) break;
+    }
+    close(in);
+    if (close(out) < 0) ok = 0;
+    return ok;
+}
+
+/* Copies cookies.sqlite and its log as a pair: a log left from another copy
+ * of the database would be replayed into it, so a missing one is removed. */
+static void copy_cookies(const char *from_dir, const char *to_dir)
+{
+    char from[256], to[256];
+    snprintf(from, sizeof(from), "%s/%s", from_dir, cookie_files[0]);
+    if (access(from, F_OK) != 0) return;
+    for (size_t i = 0; i < sizeof(cookie_files) / sizeof(cookie_files[0]); ++i) {
+        snprintf(from, sizeof(from), "%s/%s", from_dir, cookie_files[i]);
+        snprintf(to, sizeof(to), "%s/%s", to_dir, cookie_files[i]);
+        if (access(from, F_OK) == 0) {
+            if (!copy_file(from, to))
+                fprintf(stderr, "maiOS Firefox: falha ao copiar %s para %s\n", from, to);
+        } else {
+            (void)unlink(to);
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *browser = argc > 1 ? argv[1] : "/apps/firefox/firefox";
@@ -1393,6 +1444,8 @@ int main(int argc, char **argv)
     (void)maios_call(87, (uintptr_t)profile_lock, 0);
     (void)maios_call(87, (uintptr_t)profile_parent_lock, 0);
     (void)maios_call(87, (uintptr_t)profile_legacy_lock, 0);
+    (void)maios_call(83, (uintptr_t)cookie_store, 0700); /* EEXIST is fine */
+    copy_cookies(cookie_store, profile);
 
     browser_pid = fork();
     if (browser_pid < 0) return 5;
@@ -1418,6 +1471,7 @@ int main(int argc, char **argv)
         dispatch_input();
         if (quit_requested) break;
     }
+    copy_cookies(profile, cookie_store);
     if (WIFEXITED(browser_status))
         fprintf(stderr, "maiOS Wayland: Firefox exited with status %d\n",
                 WEXITSTATUS(browser_status));

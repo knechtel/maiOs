@@ -968,6 +968,39 @@ int64_t linux_fs_seek(uint64_t fd, int64_t offset, uint64_t whence)
     return file->position;
 }
 
+int64_t linux_fs_statfs(uint64_t target, int is_fd, uint64_t user_buffer)
+{
+    struct __attribute__((packed)) {
+        int64_t type, bsize;
+        uint64_t blocks, bfree, bavail, files, ffree;
+        int32_t fsid[2];
+        int64_t namelen, frsize, flags, spare[4];
+    } info = {0};
+    int temporary;
+    if (is_fd) {
+        linux_file_t *file = target >= 3 ? get_file(target) : 0;
+        temporary = file && file->tmpfs;
+    } else {
+        char canonical[128];
+        temporary = tmpfs_user_path(target, canonical);
+        if (temporary < 0) return temporary;
+    }
+    /* Real capacities matter: Firefox sizes its site-data quota (localStorage,
+       IndexedDB) from the free space here, and zero makes every write fail. */
+    if (temporary) {
+        info.type = 0x01021994; /* TMPFS_MAGIC */
+        info.bsize = info.frsize = 4096;
+        tmpfs_space(&info.blocks, &info.bfree, &info.files, &info.ffree);
+    } else {
+        info.type = 0xef53; /* EXT4_SUPER_MAGIC */
+        info.bsize = info.frsize = FILE_BLOCK_SIZE;
+        ext4_space(&info.blocks, &info.bfree, &info.files, &info.ffree);
+    }
+    info.bavail = info.bfree;
+    info.namelen = 255;
+    return memory_copy_to_user(user_buffer, &info, sizeof(info)) ? 0 : -LINUX_EFAULT;
+}
+
 int64_t linux_fs_fstat(uint64_t fd, uint64_t user_stat)
 {
     if (linux_memfd_fd_valid(fd)) return linux_memfd_fstat(fd, user_stat);
