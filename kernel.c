@@ -873,6 +873,40 @@ static void gui_terminal_bounds(int *x, int *y, int *w, int *h)
 {
  gui_window_bounds(1,x,y,w,h);
 }
+/* Windows on screen, back to front; the last one has the keyboard focus.
+ * Minimized and closed windows are not in the stack. */
+static int gui_stack[6], gui_stack_count;
+static int gui_terminal_painting; /* gui_draw paints back to front: draw it all */
+static int gui_window_shown(int window)
+{
+ for(int i=0;i<gui_stack_count;++i)if(gui_stack[i]==window)return 1;
+ return 0;
+}
+static void gui_unstack(int window)
+{
+ int kept=0;
+ for(int i=0;i<gui_stack_count;++i)if(gui_stack[i]!=window)gui_stack[kept++]=gui_stack[i];
+ gui_stack_count=kept;
+}
+static int gui_rects_overlap(int ax,int ay,int aw,int ah,int bx,int by,int bw,int bh)
+{
+ return ax<bx+bw&&bx<ax+aw&&ay<by+bh&&by<ay+ah;
+}
+/* The terminal repaints changed cells straight to the screen, which is only
+ * right when no window in front of it covers them. */
+static int gui_terminal_drawable(void)
+{
+ if(gui_terminal_painting)return 1;
+ int i=0;
+ while(i<gui_stack_count&&gui_stack[i]!=1)++i;
+ if(i==gui_stack_count)return 0;
+ int tx,ty,tw,th;gui_terminal_bounds(&tx,&ty,&tw,&th);
+ for(++i;i<gui_stack_count;++i){
+  int wx,wy,ww,wh;gui_window_bounds(gui_stack[i],&wx,&wy,&ww,&wh);
+  if(gui_rects_overlap(tx,ty,tw,th,wx,wy,ww,wh))return 0;
+ }
+ return 1;
+}
 static const uint32_t gui_terminal_background=0x00300a24;
 static const uint32_t gui_terminal_foreground=0x00f7f2f5;
 
@@ -946,7 +980,7 @@ static void term_draw_cell(int px,int py,int cw,int ch,uint32_t value){
 }
 /* Draws the cells that changed since the last call (all of them when forced). */
 static void gui_terminal_flush(int force){
- if(!gui_fb||!gui_desktop_active||!gui_terminal_active||gui_netsurf_active||term_defer_flush)return;
+ if(!gui_fb||!gui_desktop_active||!gui_terminal_drawable()||gui_netsurf_active||term_defer_flush)return;
  if(term_cells!=term_shadow)return;
  int x,y,w,h,cw,ch; gui_terminal_area(&x,&y,&w,&h,&cw,&ch);
  if(x!=term_view_x||y!=term_view_y||(int)term_cols!=term_view_cols||cw!=term_view_cell){
@@ -1539,13 +1573,14 @@ int64_t maios_display_syscall(uint64_t number, uint64_t argument, uint64_t timeo
     return 0;
 }
 
-static void gui_window(int x,int y,int w,int h,const char *title,int window)
+static void gui_window(int x,int y,int w,int h,const char *title,int window,int focused)
 {
  int terminal=window==1,full=x==0&&w==gui_ui_width;
  int radius=full?0:12;
  uint32_t body=terminal?gui_terminal_background:THEME_WINDOW;
  uint32_t header_top=terminal?0x3b3842:0xf4f2f6,header_bottom=terminal?0x2f2c35:0xe7e4eb;
  uint32_t title_color=terminal?0xf2f0f4:THEME_TEXT;
+ if(!focused)title_color=terminal?0x8f8996:THEME_TEXT_MUTED;
  gui_theme();
  if(!full)theme_shadow(x,y,w,h,radius,16,120);
  theme_fill(x,y,w,h,radius,body,256);
@@ -1994,10 +2029,11 @@ typedef struct {
 
 static int gui_dock_running(int target, int window)
 {
+ (void)window;
  switch (target) {
- case 1: return window == 1 || gui_terminal_minimized;
- case 4: return window == 4 || gui_editor_minimized;
- case 2: case 3: case 5: return window == target;
+ case 1: return gui_window_shown(1) || gui_terminal_minimized;
+ case 4: return gui_window_shown(4) || gui_editor_minimized;
+ case 2: case 3: case 5: return gui_window_shown(target);
  default: return 0;
  }
 }
@@ -2019,7 +2055,8 @@ static void gui_dock_layout(gui_dock_layout_t *dock, int window, int mouse_x, in
  if (gui_netsurf_available) gui_dock_add(dock, 6, THEME_ICON_NETSURF, "NetSurf", 0);
  if (gui_firefox_available) gui_dock_add(dock, 7, THEME_ICON_FIREFOX, "Firefox", 0);
  int trailing = 1;
- if (window == 4 || gui_editor_minimized) { gui_dock_add(dock, 4, THEME_ICON_EDITOR, "Editor de texto", 1); trailing = 0; }
+ (void)window;
+ if (gui_window_shown(4) || gui_editor_minimized) { gui_dock_add(dock, 4, THEME_ICON_EDITOR, "Editor de texto", 1); trailing = 0; }
  gui_dock_add(dock, 3, THEME_ICON_INFO, "Sobre o maiOS", trailing);
 
  int separators = 0;
@@ -2092,9 +2129,9 @@ static void gui_draw(int menu,int window);
 static void gui_dock_refresh(int menu, int window)
 {
  int band_top = gui_dock_band_top();
- if (window) {
+ for (int i = 0; i < gui_stack_count; ++i) {
   int wx, wy, ww, wh;
-  gui_window_bounds(window, &wx, &wy, &ww, &wh);
+  gui_window_bounds(gui_stack[i], &wx, &wy, &ww, &wh);
   if (wy + wh > band_top) { gui_cursor_restore(); gui_draw(menu, window); return; }
  }
  gui_cursor_restore();
@@ -2121,21 +2158,79 @@ static int gui_dock_hover_key(int window)
  return (x / 3) * 64 + dock.hovered + 1;
 }
 
+/* Brings a window to the front and gives it the keyboard. */
+static void gui_focus(int *window,int target){
+ if(target<1||target>5)return;
+ gui_unstack(target);
+ gui_stack[gui_stack_count++]=target;
+ *window=target;
+ gui_terminal_active=target==1;
+ if(target==1){gui_terminal_minimized=0;gui_terminal_begin();}
+ if(target==4)gui_editor_minimized=0;
+}
+/* Takes a window off the screen (closed or minimized); the one behind it
+ * gets the focus. */
+static void gui_hide(int *window,int target){
+ gui_unstack(target);
+ *window=gui_stack_count?gui_stack[gui_stack_count-1]:0;
+ gui_terminal_active=*window==1;
+}
+/* Closes the focused window. The editor may refuse once to warn about
+ * unsaved changes. */
+static void gui_close_focused(int *window,size_t *command_length){
+ int target=*window;
+ if(!target)return;
+ if(target==4){
+  if(!gui_editor_close())return;
+  gui_hide(window,4);
+  if(gui_window_shown(gui_editor_return_window))gui_focus(window,gui_editor_return_window);
+  return;
+ }
+ if(target==1){*command_length=0;gui_terminal_close();gui_terminal_maximized=0;gui_terminal_minimized=0;}
+ gui_hide(window,target);
+}
+/* Topmost window under a point, or 0. */
+static int gui_window_at(int x,int y){
+ for(int i=gui_stack_count-1;i>=0;--i){
+  int wx,wy,ww,wh;gui_window_bounds(gui_stack[i],&wx,&wy,&ww,&wh);
+  if(x>=wx&&x<wx+ww&&y>=wy&&y<wy+wh)return gui_stack[i];
+ }
+ return 0;
+}
+/* Opens the selected file (or a new one) in the editor, which edits one file
+ * at a time: if it is already open, it just comes to the front. */
+static void gui_files_edit(int *window,int create){
+ if(gui_editor_minimized||gui_window_shown(4)){gui_focus(window,4);return;}
+ if(create?gui_editor_open(1,gui_files_path,0):
+    gui_editor_open(0,gui_files_path,gui_files_entries[gui_files_selected].name)){
+  gui_editor_return_window=2;gui_focus(window,4);
+ }
+}
+/* Opens what the menu or the dock asked for. */
+static void gui_open_target(int *window,int target){
+ if(target==6){gui_netsurf_launch();return;}
+ if(target==7){gui_firefox_launch();return;}
+ if(target==2&&!gui_window_shown(2))gui_files_refresh(".");
+ gui_focus(window,target);
+}
 static void gui_draw(int menu,int window){
  gui_theme();
  theme_wallpaper(0,GUI_BAR_HEIGHT,gui_ui_width,gui_ui_height-GUI_BAR_HEIGHT);
- if(window){
-  int wx,wy,ww,wh;gui_window_bounds(window,&wx,&wy,&ww,&wh);
-  gui_window(wx,wy,ww,wh,window==1?"Terminal":window==2?"Arquivos":window==4?"Editor de texto":
-             window==5?"Navegador HTTP":"Sobre o maiOS",window);
-  if(window==1){
+ for(int i=0;i<gui_stack_count;++i){
+  int shown=gui_stack[i];
+  int wx,wy,ww,wh;gui_window_bounds(shown,&wx,&wy,&ww,&wh);
+  gui_window(wx,wy,ww,wh,shown==1?"Terminal":shown==2?"Arquivos":shown==4?"Editor de texto":
+             shown==5?"Navegador HTTP":"Sobre o maiOS",shown,shown==window);
+  if(shown==1){
    theme_text(wx+14,wy+8,"F2 maximiza  F3 minimiza",12,0x9d95a3);
    gui_terminal_sync_size();
+   gui_terminal_painting=1;
    gui_terminal_flush(1);
+   gui_terminal_painting=0;
   }
-  else if(window==2)gui_files_draw(wx,wy);
-  else if(window==4)gui_editor_draw(wx,wy,ww,wh);
-  else if(window==5)gui_browser_draw(wx,wy);
+  else if(shown==2)gui_files_draw(wx,wy);
+  else if(shown==4)gui_editor_draw(wx,wy,ww,wh);
+  else if(shown==5)gui_browser_draw(wx,wy);
   else gui_about_draw(wx,wy,ww);
  }
  gui_panel_background(0,gui_ui_width);
@@ -2187,44 +2282,30 @@ static void win_desktop(void){
   }
   if(click){
    int x=gui_logical(gui_mouse_x),y=gui_logical(gui_mouse_y),wx=gui_ui_width/2-250,wy=gui_ui_height/2-170,ww=500,wh=340;
-   if(window)gui_window_bounds(window,&wx,&wy,&ww,&wh);
    int menu_row=y-(GUI_BAR_HEIGHT+4+GUI_MENU_FIRST_ROW);
-   if(menu&&x>=8&&x<228&&menu_row>=0&&menu_row<gui_menu_count()*35){
+   int in_menu=menu&&x>=8&&x<228&&menu_row>=0&&menu_row<gui_menu_count()*35;
+   int dock_target=in_menu||menu?-1:gui_dock_hit(window,x,y);
+   /* A click on a window behind the focused one brings it to the front and
+      also acts on what was clicked, such as its close button. */
+   if(!in_menu&&dock_target<0){
+    int hit=gui_window_at(x,y);
+    if(hit&&hit!=window)gui_focus(&window,hit);
+   }
+   if(window)gui_window_bounds(window,&wx,&wy,&ww,&wh);
+   if(in_menu){
     gui_menu_selection=menu_row/35;
-    window=gui_menu_window(gui_menu_selection);
+    int target=gui_menu_window(gui_menu_selection);
     menu=0;
-    if(!gui_terminal_minimized)command_length=0;
-    gui_terminal_active=window==1;
-    if(window==6){gui_netsurf_launch();window=0;}
-    if(window==7){gui_firefox_launch();window=0;}
-    if(window==2)gui_files_refresh(".");
-    if(gui_terminal_active)gui_terminal_minimized=0;
-    if(gui_terminal_active)gui_terminal_begin();
+    if(target)gui_open_target(&window,target);
+    else gui_close_focused(&window,&command_length); /* "Fechar janela" */
    }
-   else if(!menu&&gui_dock_hit(window,x,y)>=0){
-    int target=gui_dock_hit(window,x,y);
-    if(target==window){}
-    else if(target==1){
-     if(window==4)gui_editor_minimized=1;
-     window=1;gui_terminal_active=1;gui_terminal_minimized=0;
-     gui_terminal_begin();
-    }else if(target==4){
-     if(window==1){gui_terminal_active=0;gui_terminal_minimized=1;}
-     window=4;gui_editor_minimized=0;
-    }else{
-     /* Switching apps keeps the terminal and editor around, minimized. */
-     if(window==1){gui_terminal_active=0;gui_terminal_minimized=1;}
-     if(window==4)gui_editor_minimized=1;
-     window=target;
-     if(window==6){gui_netsurf_launch();window=0;}
-     if(window==7){gui_firefox_launch();window=0;}
-     if(window==2)gui_files_refresh(".");
-    }
+   else if(dock_target>=0){
+    if(dock_target!=window)gui_open_target(&window,dock_target);
    }
-   else if(window&&x>=wx+ww-30&&x<wx+ww&&y>=wy&&y<wy+28){if(window==4){if(gui_editor_close()){window=gui_editor_return_window;if(window==1){gui_terminal_active=1;gui_terminal_minimized=0;}}}else {if(window==1){command_length=0;gui_terminal_close();gui_terminal_maximized=0;gui_terminal_minimized=0;}window=0;menu=0;gui_terminal_active=0;}}
-   else if(window==4&&x>=wx+ww-86&&x<wx+ww-58&&y>=wy&&y<wy+28){window=0;gui_editor_minimized=1;}
+   else if(window&&x>=wx+ww-30&&x<wx+ww&&y>=wy&&y<wy+28){gui_close_focused(&window,&command_length);menu=0;}
+   else if(window==4&&x>=wx+ww-86&&x<wx+ww-58&&y>=wy&&y<wy+28){gui_editor_minimized=1;gui_hide(&window,4);}
    else if(window==4&&x>=wx+ww-58&&x<wx+ww-30&&y>=wy&&y<wy+28){gui_editor_maximized=!gui_editor_maximized;}
-   else if(window==1&&x>=wx+ww-86&&x<wx+ww-58&&y>=wy&&y<wy+28){window=0;menu=0;gui_terminal_active=0;gui_terminal_minimized=1;}
+   else if(window==1&&x>=wx+ww-86&&x<wx+ww-58&&y>=wy&&y<wy+28){menu=0;gui_terminal_minimized=1;gui_hide(&window,1);}
    else if(window==5&&!menu&&
            x>=wx+GUI_BROWSER_SLASH_X&&x<wx+GUI_BROWSER_SLASH_X+GUI_BROWSER_SLASH_WIDTH&&
            y>=wy+GUI_BROWSER_SLASH_Y&&y<wy+GUI_BROWSER_SLASH_Y+GUI_BROWSER_SLASH_HEIGHT){
@@ -2232,13 +2313,13 @@ static void win_desktop(void){
    }
    else if(window==2&&x>=wx+4&&x<wx+129&&y>=wy+62&&y<wy+93){gui_files_refresh("/");}
    else if(window==2&&x>=wx+4&&x<wx+129&&y>=wy+93&&y<wy+123){gui_files_refresh("..");}
-   else if(window==2&&x>=wx+135&&x<wx+487&&y>=wy+70&&y<wy+70+GUI_FILES_ROWS*27){int index=gui_files_scroll+(y-wy-70)/27;if(index<gui_files_count){if(index==gui_files_selected){if(gui_files_entries[index].directory)gui_files_open_selected();else if(!gui_editor_minimized&&gui_editor_open(0,gui_files_path,gui_files_entries[gui_files_selected].name)){gui_editor_return_window=2;window=4;}}else gui_files_selected=index;}}
+   else if(window==2&&x>=wx+135&&x<wx+487&&y>=wy+70&&y<wy+70+GUI_FILES_ROWS*27){int index=gui_files_scroll+(y-wy-70)/27;if(index<gui_files_count){if(index==gui_files_selected){if(gui_files_entries[index].directory)gui_files_open_selected();else gui_files_edit(&window,0);}else gui_files_selected=index;}}
    else if(window==1&&x>=wx+ww-58&&x<wx+ww-30&&y>=wy&&y<wy+28){gui_terminal_maximized=!gui_terminal_maximized;}
    else if(window&&y>=wy&&y<wy+28&&x>=wx+8&&x<wx+ww-86&&
            !((window==1&&gui_terminal_maximized)||(window==4&&gui_editor_maximized))){
     gui_dragging_window=window;gui_drag_last_x=x;gui_drag_last_y=y;
    }
-   else if(y<GUI_BAR_HEIGHT&&x<140){if(window==4){gui_editor_minimized=1;window=0;}menu=!menu;if(menu)gui_menu_open();}
+   else if(y<GUI_BAR_HEIGHT&&x<140){menu=!menu;if(menu)gui_menu_open();}
    gui_cursor_restore();gui_draw(menu,window);old_x=gui_mouse_x;old_y=gui_mouse_y;
   }
   if(old_x!=gui_mouse_x||old_y!=gui_mouse_y){
@@ -2258,30 +2339,22 @@ static void win_desktop(void){
    char key=read_key();
    if(!key)continue;
    if((uint8_t)key==0x8b && window==4){gui_editor_maximized=!gui_editor_maximized;gui_cursor_restore();gui_draw(menu,window);}
-   else if((uint8_t)key==0x8c && window==4){window=0;gui_editor_minimized=1;gui_cursor_restore();gui_draw(menu,window);}
-   else if((uint8_t)key==0x8c && window==0 && gui_editor_minimized){window=4;gui_editor_minimized=0;gui_cursor_restore();gui_draw(menu,window);}
-   else if((uint8_t)key==0x8c && window!=4 && (gui_terminal_active||gui_terminal_minimized)){if(gui_terminal_minimized){window=1;gui_terminal_active=1;gui_terminal_minimized=0;}else{window=0;gui_terminal_active=0;gui_terminal_minimized=1;}menu=0;gui_cursor_restore();gui_draw(menu,window);}
+   else if((uint8_t)key==0x8c && window==4){gui_editor_minimized=1;gui_hide(&window,4);gui_cursor_restore();gui_draw(menu,window);}
+   else if((uint8_t)key==0x8c && window==0 && gui_editor_minimized){gui_focus(&window,4);gui_cursor_restore();gui_draw(menu,window);}
+   else if((uint8_t)key==0x8c && window!=4 && (gui_terminal_active||gui_terminal_minimized)){if(gui_terminal_minimized)gui_focus(&window,1);else{gui_terminal_minimized=1;gui_hide(&window,1);}menu=0;gui_cursor_restore();gui_draw(menu,window);}
    else if((uint8_t)key==0x8b && gui_terminal_active){gui_terminal_maximized=!gui_terminal_maximized;gui_cursor_restore();gui_draw(menu,window);}
-   else if((uint8_t)key==0x1b && window==4){if(gui_editor_close()){window=gui_editor_return_window;if(window==1){gui_terminal_active=1;gui_terminal_minimized=0;}}gui_cursor_restore();gui_draw(menu,window);}
-   else if((uint8_t)key==0x1b && !window && gui_editor_minimized){window=4;gui_editor_minimized=0;gui_cursor_restore();gui_draw(menu,window);}
-   else if((uint8_t)key==0x1b){if(window){if(window==1){gui_terminal_close();gui_terminal_maximized=0;command_length=0;}gui_terminal_active=0;window=0;gui_draw(menu,window);}else break;}
+   else if((uint8_t)key==0x1b && !window && gui_editor_minimized){gui_focus(&window,4);gui_cursor_restore();gui_draw(menu,window);}
+   else if((uint8_t)key==0x1b){if(window){gui_close_focused(&window,&command_length);gui_cursor_restore();gui_draw(menu,window);}else break;}
    else if(menu&&((uint8_t)key==0x80||(uint8_t)key==0x81)){
     gui_menu_selection=(gui_menu_selection+((uint8_t)key==0x80?gui_menu_count()-1:1))%gui_menu_count();
     gui_cursor_restore();gui_draw(menu,window);
    }
    else if(menu&&key=='\n'){
-    window=gui_menu_window(gui_menu_selection);
+    int target=gui_menu_window(gui_menu_selection);
     menu=0;
-    if(!gui_terminal_minimized)command_length=0;
-    gui_terminal_active=window==1;
-    if(window==6){gui_netsurf_launch();window=0;}
-    if(window==7){gui_firefox_launch();window=0;}
-    if(window==2)gui_files_refresh(".");
-    if(gui_terminal_active){
-     gui_terminal_minimized=0;
-     gui_terminal_begin();
-     gui_cursor_restore();gui_draw(menu,window);
-    }
+    if(target)gui_open_target(&window,target);
+    else gui_close_focused(&window,&command_length);
+    gui_cursor_restore();gui_draw(menu,window);
    }
    else if(window==5&&!menu){
     if(key=='\n'){
@@ -2294,8 +2367,8 @@ static void win_desktop(void){
    else if(window==2&&!menu){
     if((uint8_t)key==0x80)gui_files_select(-1);
     else if((uint8_t)key==0x81)gui_files_select(1);
-    else if(key=='\n'){if(gui_files_count&&gui_files_entries[gui_files_selected].directory)gui_files_open_selected();else if(gui_files_count&&!gui_editor_minimized&&gui_editor_open(0,gui_files_path,gui_files_entries[gui_files_selected].name)){gui_editor_return_window=2;window=4;}}
-    else if((uint8_t)key==0x8d){if(!gui_editor_minimized&&gui_editor_open(1,gui_files_path,0)){gui_editor_return_window=2;window=4;}}
+    else if(key=='\n'){if(gui_files_count&&gui_files_entries[gui_files_selected].directory)gui_files_open_selected();else if(gui_files_count)gui_files_edit(&window,0);}
+    else if((uint8_t)key==0x8d)gui_files_edit(&window,1);
     else if(key=='\b')gui_files_refresh("..");
     gui_cursor_restore();gui_draw(menu,window);
    }
@@ -2306,7 +2379,7 @@ static void win_desktop(void){
       const char *arg=command+4;while(*arg==' ')++arg;
       char resolved[512],previous[512],name[64];int ok=0;
       if(!*arg)print("Uso: edit ARQUIVO\n");
-      else if(gui_editor_minimized)print("Restaure ou feche o editor aberto.\n");
+      else if(gui_editor_minimized||gui_window_shown(4))print("Restaure ou feche o editor aberto.\n");
       else if(!disk_ready)print("Disco indisponivel.\n");
       else if(!ext4_resolve_path(arg,resolved,sizeof(resolved),1))print("Caminho invalido.\n");
       else {
@@ -2325,7 +2398,7 @@ static void win_desktop(void){
        }
       }
       gui_console_char('\n');gui_terminal_prompt();
-      if(ok){gui_editor_return_window=1;gui_terminal_active=0;gui_terminal_minimized=1;window=4;gui_cursor_restore();gui_draw(menu,window);}
+      if(ok){gui_editor_return_window=1;gui_focus(&window,4);gui_cursor_restore();gui_draw(menu,window);}
      }else {execute_command(command);if(local_session_active){gui_console_char('\n');gui_terminal_prompt();}}
      command_length=0;
     }
@@ -2343,7 +2416,7 @@ static void win_desktop(void){
   if(serial_console_ready&&(inb(0x3FD)&1)){if(inb(0x3F8)==27)break;}
   __asm__ volatile("hlt");
  }
- gui_terminal_active=0;gui_terminal_minimized=0;
+ gui_terminal_active=0;gui_terminal_minimized=0;gui_stack_count=0;
  if(!local_session_active){
   terminal_auth_clear(command,sizeof(command));
   terminal_auth_clear(gui_editor_text,sizeof(gui_editor_text));
