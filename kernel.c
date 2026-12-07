@@ -93,8 +93,11 @@ static int gui_custom_cursor_active, gui_custom_cursor_hidden;
 static int gui_custom_cursor_width, gui_custom_cursor_height;
 static int gui_custom_cursor_hot_x, gui_custom_cursor_hot_y;
 static uint8_t gui_terminal_active;
-static int gui_terminal_maximized, gui_terminal_minimized;
-static int gui_editor_maximized,gui_editor_minimized,gui_editor_return_window=2;
+static int gui_terminal_maximized;
+/* Minimized windows, indexed by window id: 0 = not minimized, otherwise the
+ * order in which it was minimized (the taskbar lists them in that order). */
+static int gui_minimized[6], gui_minimize_serial;
+static int gui_editor_maximized,gui_editor_return_window=2;
 static volatile int background_ssh_running, background_ssh_stop;
 static unsigned int background_ssh_task;
 static uint16_t background_ssh_port;
@@ -851,41 +854,34 @@ static void gui_panel_button(int x,int w,int icon,const char *label,uint32_t col
  if(icon>=0){theme_icon(icon,x+8,top+10,24);text_x=x+38;}
  theme_text(text_x,top+12,label,15,0xffffff);
 }
+/* Clock format chosen on the login screen (12 or 24 hours). */
+static int gui_clock_12h;
+static void login_clock(char clock[40], int twelve_hours);
 static void gui_clock_draw(void)
 {
+ /* "Seg, 07 de dez   13:11" from login_clock: date first, time after it. */
  static uint64_t last_second = (uint64_t)-1;
- static char clock_text[6] = "--:--";
+ static char text[40];
  uint64_t second = scheduler_ticks() / 100;
- if (second != last_second) {
-  last_second = second;
-  for (unsigned int attempt = 0; attempt < 1000; ++attempt) {
-   if (rtc_read_register(0x0A) & 0x80) continue;
-   uint8_t hour = rtc_read_register(0x04), minute = rtc_read_register(0x02);
-   uint8_t status = rtc_read_register(0x0B);
-   if (rtc_read_register(0x0A) & 0x80) continue;
-   uint8_t pm = (hour & 0x80) != 0;
-   hour &= 0x7f;
-   if (!(status & 0x04)) {
-    hour = (uint8_t)((hour & 0x0f) + (hour >> 4) * 10);
-    minute = (uint8_t)((minute & 0x0f) + (minute >> 4) * 10);
-   }
-   if (!(status & 0x02)) { hour %= 12; if (pm) hour += 12; }
-   if (hour > 23 || minute > 59) break;
-   hour = (uint8_t)((hour + 24 + LOCAL_UTC_OFFSET_HOURS) % 24);
-   clock_text[0] = (char)('0' + hour / 10);
-   clock_text[1] = (char)('0' + hour % 10);
-   clock_text[2] = ':';
-   clock_text[3] = (char)('0' + minute / 10);
-   clock_text[4] = (char)('0' + minute % 10);
-   clock_text[5] = '\0';
-   break;
-  }
+ if (second != last_second) { last_second = second; login_clock(text, gui_clock_12h); }
+ char date[16] = "", time_text[16] = "--:--";
+ if (text[0]) {
+  size_t i = 0;
+  for (; i < 14 && text[i]; ++i) date[i] = text[i];
+  date[i] = 0;
+  size_t t = 0;
+  for (i = 17; text[i] && t < sizeof(time_text) - 1; ++i) time_text[t++] = text[i];
+  time_text[t] = 0;
  }
  gui_theme();
- int left = gui_ui_width - 84, top = 0;
- gui_panel_background(left, 84);
- theme_fill(left + 4, top + 8, 72, 28, 10, 0x2f2c35, 256);
- theme_text(left + 40 - theme_text_width(clock_text, 16) / 2, top + 11, clock_text, 16, 0xffffff);
+ enum { AREA = 300 }; /* cleared every time: the date's width changes */
+ int time_w = theme_text_width(time_text, 16), date_w = date[0] ? theme_text_width(date, 14) : 0;
+ int box_w = time_w + 24 + (date_w ? date_w + 14 : 0);
+ int left = gui_ui_width - box_w - 8, top = 0;
+ gui_panel_background(gui_ui_width - AREA, AREA);
+ theme_fill(left, top + 8, box_w, 28, 10, 0x2f2c35, 256);
+ if (date_w) theme_text(left + 12, top + 12, date, 14, 0xb9b2c0);
+ theme_text(left + box_w - 12 - time_w, top + 11, time_text, 16, 0xffffff);
 }
 static void gui_window_bounds(int window,int *x,int *y,int *w,int *h)
 {
@@ -1162,7 +1158,7 @@ static void gui_editor_save(void){
 }
 static int gui_editor_close(void){
  if(gui_editor_dirty&&!gui_editor_ask_close){gui_editor_ask_close=1;gui_editor_status="NAO SALVO: ESC NOVAMENTE DESCARTA";return 0;}
- gui_editor_ask_close=0;gui_editor_minimized=0;gui_editor_maximized=0;if(gui_editor_return_window==2)gui_files_refresh(".");return 1;
+ gui_editor_ask_close=0;gui_minimized[4]=0;gui_editor_maximized=0;if(gui_editor_return_window==2)gui_files_refresh(".");return 1;
 }
 static void gui_editor_draw(int x,int y,int w,int h){
  int columns=(w-36)/12,rows=(h-96)/18;
@@ -1606,6 +1602,9 @@ int64_t maios_display_syscall(uint64_t number, uint64_t argument, uint64_t timeo
     return 0;
 }
 
+/* Left edge of the minimize button, from the window's right edge: windows
+ * that cannot be maximized put it where the maximize button would be. */
+static int gui_minimize_offset(int window){return window==1||window==4?86:58;}
 static void gui_window(int x,int y,int w,int h,const char *title,int window,int focused)
 {
  int terminal=window==1,full=x==0&&w==gui_ui_width;
@@ -1625,12 +1624,15 @@ static void gui_window(int x,int y,int w,int h,const char *title,int window,int 
  /* Buttons keep their hit boxes: close x+w-30, maximize x+w-58, minimize x+w-86. */
  theme_disk(x+w-17,y+15,10,THEME_ACCENT,256);
  theme_icon(THEME_ICON_CLOSE,x+w-27,y+5,20);
- if(terminal||window==4){
+ {
   uint32_t button=terminal?0x4a4652:0xd9d5de,glyph=terminal?0xf2f0f4:0x4a4650;
-  theme_disk(x+w-44,y+15,10,button,256);
-  theme_outline(x+w-49,y+10,10,10,2,glyph,256);
-  theme_disk(x+w-72,y+15,10,button,256);
-  theme_fill(x+w-77,y+16,10,2,1,glyph,256);
+  int minimize=x+w-gui_minimize_offset(window);
+  if(terminal||window==4){
+   theme_disk(x+w-44,y+15,10,button,256);
+   theme_outline(x+w-49,y+10,10,10,2,glyph,256);
+  }
+  theme_disk(minimize+14,y+15,10,button,256);
+  theme_fill(minimize+9,y+16,10,2,1,glyph,256);
  }
  /* Content: square top under the header, rounded bottom like the frame. */
  theme_fill(x+1,y+33,w-2,h-34-radius,0,body,256);
@@ -2064,9 +2066,7 @@ static int gui_dock_running(int target, int window)
 {
  (void)window;
  switch (target) {
- case 1: return gui_window_shown(1) || gui_terminal_minimized;
- case 4: return gui_window_shown(4) || gui_editor_minimized;
- case 2: case 3: case 5: return gui_window_shown(target);
+ case 1: case 2: case 3: case 4: case 5: return gui_window_shown(target) || gui_minimized[target];
  default: return 0;
  }
 }
@@ -2089,7 +2089,7 @@ static void gui_dock_layout(gui_dock_layout_t *dock, int window, int mouse_x, in
  if (gui_firefox_available) gui_dock_add(dock, 7, THEME_ICON_FIREFOX, "Firefox", 0);
  int trailing = 1;
  (void)window;
- if (gui_window_shown(4) || gui_editor_minimized) { gui_dock_add(dock, 4, THEME_ICON_EDITOR, "Editor de texto", 1); trailing = 0; }
+ if (gui_window_shown(4) || gui_minimized[4]) { gui_dock_add(dock, 4, THEME_ICON_EDITOR, "Editor de texto", 1); trailing = 0; }
  gui_dock_add(dock, 3, THEME_ICON_INFO, "Sobre o maiOS", trailing);
 
  int separators = 0;
@@ -2200,8 +2200,8 @@ static void gui_focus(int *window,int target){
  gui_stack[gui_stack_count++]=target;
  *window=target;
  gui_terminal_active=target==1;
- if(target==1){gui_terminal_minimized=0;gui_terminal_begin();}
- if(target==4)gui_editor_minimized=0;
+ gui_minimized[target]=0;
+ if(target==1)gui_terminal_begin();
 }
 /* Takes a window off the screen (closed or minimized); the one behind it
  * gets the focus. */
@@ -2209,6 +2209,48 @@ static void gui_hide(int *window,int target){
  gui_unstack(target);
  *window=gui_stack_count?gui_stack[gui_stack_count-1]:0;
  gui_terminal_active=*window==1;
+}
+/* Moves a window from the screen to the taskbar. */
+static void gui_minimize(int *window,int target){
+ if(target<1||target>5)return;
+ gui_minimized[target]=++gui_minimize_serial;
+ gui_hide(window,target);
+}
+/* The most recently minimized window, or 0. */
+static int gui_last_minimized(void){
+ int best=0;
+ for(int i=1;i<6;++i)if(gui_minimized[i]&&(!best||gui_minimized[i]>gui_minimized[best]))best=i;
+ return best;
+}
+static const char *gui_window_title(int window){
+ switch(window){
+ case 1:return "Terminal"; case 2:return "Arquivos"; case 4:return "Editor de texto";
+ case 5:return "Navegador HTTP"; default:return "Sobre o maiOS";
+ }
+}
+/* Minimized windows sit in the taskbar, right of "Iniciar", oldest first.
+ * Draws them when draw is set; returns the one at (x,y), or 0. */
+static int gui_taskbar_minimized(int draw,int x,int y){
+ enum { FIRST_X = 140, GAP = 6, CLOCK_AREA = 308 };
+ int left=FIRST_X,previous=0;
+ gui_theme();
+ for(;;){
+  int next=0;
+  for(int i=1;i<6;++i)
+   if(gui_minimized[i]>previous&&(!next||gui_minimized[i]<gui_minimized[next]))next=i;
+  if(!next)return 0;
+  previous=gui_minimized[next];
+  const char *label=gui_window_title(next);
+  int w=38+theme_text_width(label,15)+12;
+  if(left+w>gui_ui_width-CLOCK_AREA)return 0;
+  int icon=next==4?THEME_ICON_EDITOR:gui_menu_icon(next);
+  if(draw){
+   gui_panel_button(left,w,icon,label,0x3a3641);
+   theme_outline(left,6,w,32,10,0xffffff,40);
+  }
+  else if(x>=left&&x<left+w&&y>=6&&y<38)return next;
+  left+=w+GAP;
+ }
 }
 /* Closes the focused window. The editor may refuse once to warn about
  * unsaved changes. */
@@ -2221,7 +2263,8 @@ static void gui_close_focused(int *window,size_t *command_length){
   if(gui_window_shown(gui_editor_return_window))gui_focus(window,gui_editor_return_window);
   return;
  }
- if(target==1){*command_length=0;gui_terminal_close();gui_terminal_maximized=0;gui_terminal_minimized=0;}
+ if(target==1){*command_length=0;gui_terminal_close();gui_terminal_maximized=0;}
+ gui_minimized[target]=0;
  gui_hide(window,target);
 }
 /* Topmost window under a point, or 0. */
@@ -2235,7 +2278,7 @@ static int gui_window_at(int x,int y){
 /* Opens the selected file (or a new one) in the editor, which edits one file
  * at a time: if it is already open, it just comes to the front. */
 static void gui_files_edit(int *window,int create){
- if(gui_editor_minimized||gui_window_shown(4)){gui_focus(window,4);return;}
+ if(gui_minimized[4]||gui_window_shown(4)){gui_focus(window,4);return;}
  if(create?gui_editor_open(1,gui_files_path,0):
     gui_editor_open(0,gui_files_path,gui_files_entries[gui_files_selected].name)){
   gui_editor_return_window=2;gui_focus(window,4);
@@ -2260,8 +2303,7 @@ static void gui_draw_scene(int menu,int window){
  for(int i=0;i<gui_stack_count;++i){
   int shown=gui_stack[i];
   int wx,wy,ww,wh;gui_window_bounds(shown,&wx,&wy,&ww,&wh);
-  gui_window(wx,wy,ww,wh,shown==1?"Terminal":shown==2?"Arquivos":shown==4?"Editor de texto":
-             shown==5?"Navegador HTTP":"Sobre o maiOS",shown,shown==window);
+  gui_window(wx,wy,ww,wh,gui_window_title(shown),shown,shown==window);
   if(shown==1){
    theme_text(wx+14,wy+8,"F2 maximiza  F3 minimiza",12,0x9d95a3);
    gui_terminal_sync_size();
@@ -2276,6 +2318,7 @@ static void gui_draw_scene(int menu,int window){
  }
  gui_panel_background(0,gui_ui_width);
  gui_panel_button(8,122,THEME_ICON_GRID,"Iniciar",menu?THEME_ACCENT_DARK:THEME_ACCENT);
+ gui_taskbar_minimized(1,0,0);
  gui_clock_draw();
  gui_dock_draw(window);
  if(menu){
@@ -2326,9 +2369,10 @@ static void win_desktop(void){
    int menu_row=y-(GUI_BAR_HEIGHT+4+GUI_MENU_FIRST_ROW);
    int in_menu=menu&&x>=8&&x<228&&menu_row>=0&&menu_row<gui_menu_count()*35;
    int dock_target=in_menu||menu?-1:gui_dock_hit(window,x,y);
+   int bar_target=in_menu||y>=GUI_BAR_HEIGHT?0:gui_taskbar_minimized(0,x,y);
    /* A click on a window behind the focused one brings it to the front and
       also acts on what was clicked, such as its close button. */
-   if(!in_menu&&dock_target<0){
+   if(!in_menu&&dock_target<0&&!bar_target){
     int hit=gui_window_at(x,y);
     if(hit&&hit!=window)gui_focus(&window,hit);
    }
@@ -2340,13 +2384,13 @@ static void win_desktop(void){
     if(target)gui_open_target(&window,target);
     else gui_close_focused(&window,&command_length); /* "Fechar janela" */
    }
+   else if(bar_target){menu=0;gui_focus(&window,bar_target);}
    else if(dock_target>=0){
     if(dock_target!=window)gui_open_target(&window,dock_target);
    }
    else if(window&&x>=wx+ww-30&&x<wx+ww&&y>=wy&&y<wy+28){gui_close_focused(&window,&command_length);menu=0;}
-   else if(window==4&&x>=wx+ww-86&&x<wx+ww-58&&y>=wy&&y<wy+28){gui_editor_minimized=1;gui_hide(&window,4);}
+   else if(window&&x>=wx+ww-gui_minimize_offset(window)&&x<wx+ww-gui_minimize_offset(window)+28&&y>=wy&&y<wy+28){menu=0;gui_minimize(&window,window);}
    else if(window==4&&x>=wx+ww-58&&x<wx+ww-30&&y>=wy&&y<wy+28){gui_editor_maximized=!gui_editor_maximized;}
-   else if(window==1&&x>=wx+ww-86&&x<wx+ww-58&&y>=wy&&y<wy+28){menu=0;gui_terminal_minimized=1;gui_hide(&window,1);}
    else if(window==5&&!menu&&
            x>=wx+GUI_BROWSER_SLASH_X&&x<wx+GUI_BROWSER_SLASH_X+GUI_BROWSER_SLASH_WIDTH&&
            y>=wy+GUI_BROWSER_SLASH_Y&&y<wy+GUI_BROWSER_SLASH_Y+GUI_BROWSER_SLASH_HEIGHT){
@@ -2356,7 +2400,7 @@ static void win_desktop(void){
    else if(window==2&&x>=wx+4&&x<wx+129&&y>=wy+93&&y<wy+123){gui_files_refresh("..");}
    else if(window==2&&x>=wx+135&&x<wx+487&&y>=wy+70&&y<wy+70+GUI_FILES_ROWS*27){int index=gui_files_scroll+(y-wy-70)/27;if(index<gui_files_count){if(index==gui_files_selected){if(gui_files_entries[index].directory)gui_files_open_selected();else gui_files_edit(&window,0);}else gui_files_selected=index;}}
    else if(window==1&&x>=wx+ww-58&&x<wx+ww-30&&y>=wy&&y<wy+28){gui_terminal_maximized=!gui_terminal_maximized;}
-   else if(window&&y>=wy&&y<wy+28&&x>=wx+8&&x<wx+ww-86&&
+   else if(window&&y>=wy&&y<wy+28&&x>=wx+8&&x<wx+ww-gui_minimize_offset(window)&&
            !((window==1&&gui_terminal_maximized)||(window==4&&gui_editor_maximized))){
     gui_dragging_window=window;gui_drag_last_x=x;gui_drag_last_y=y;
    }
@@ -2380,11 +2424,13 @@ static void win_desktop(void){
    char key=read_key();
    if(!key)continue;
    if((uint8_t)key==0x8b && window==4){gui_editor_maximized=!gui_editor_maximized;gui_cursor_restore();gui_draw(menu,window);}
-   else if((uint8_t)key==0x8c && window==4){gui_editor_minimized=1;gui_hide(&window,4);gui_cursor_restore();gui_draw(menu,window);}
-   else if((uint8_t)key==0x8c && window==0 && gui_editor_minimized){gui_focus(&window,4);gui_cursor_restore();gui_draw(menu,window);}
-   else if((uint8_t)key==0x8c && window!=4 && (gui_terminal_active||gui_terminal_minimized)){if(gui_terminal_minimized)gui_focus(&window,1);else{gui_terminal_minimized=1;gui_hide(&window,1);}menu=0;gui_cursor_restore();gui_draw(menu,window);}
+   else if((uint8_t)key==0x8c && (window||gui_last_minimized())){
+    /* F3 minimizes the focused window; with none, restores the last one. */
+    if(window)gui_minimize(&window,window);else gui_focus(&window,gui_last_minimized());
+    menu=0;gui_cursor_restore();gui_draw(menu,window);
+   }
    else if((uint8_t)key==0x8b && gui_terminal_active){gui_terminal_maximized=!gui_terminal_maximized;gui_cursor_restore();gui_draw(menu,window);}
-   else if((uint8_t)key==0x1b && !window && gui_editor_minimized){gui_focus(&window,4);gui_cursor_restore();gui_draw(menu,window);}
+   else if((uint8_t)key==0x1b && !window && gui_last_minimized()){gui_focus(&window,gui_last_minimized());gui_cursor_restore();gui_draw(menu,window);}
    else if((uint8_t)key==0x1b){if(window){gui_close_focused(&window,&command_length);gui_cursor_restore();gui_draw(menu,window);}else break;}
    else if(menu&&((uint8_t)key==0x80||(uint8_t)key==0x81)){
     gui_menu_selection=(gui_menu_selection+((uint8_t)key==0x80?gui_menu_count()-1:1))%gui_menu_count();
@@ -2420,7 +2466,7 @@ static void win_desktop(void){
       const char *arg=command+4;while(*arg==' ')++arg;
       char resolved[512],previous[512],name[64];int ok=0;
       if(!*arg)print("Uso: edit ARQUIVO\n");
-      else if(gui_editor_minimized||gui_window_shown(4))print("Restaure ou feche o editor aberto.\n");
+      else if(gui_minimized[4]||gui_window_shown(4))print("Restaure ou feche o editor aberto.\n");
       else if(!disk_ready)print("Disco indisponivel.\n");
       else if(!ext4_resolve_path(arg,resolved,sizeof(resolved),1))print("Caminho invalido.\n");
       else {
@@ -2457,7 +2503,7 @@ static void win_desktop(void){
   if(serial_console_ready&&(inb(0x3FD)&1)){if(inb(0x3F8)==27)break;}
   __asm__ volatile("hlt");
  }
- gui_terminal_active=0;gui_terminal_minimized=0;gui_stack_count=0;
+ gui_terminal_active=0;for(int i=0;i<6;++i)gui_minimized[i]=0;gui_stack_count=0;
  if(!local_session_active){
   terminal_auth_clear(command,sizeof(command));
   terminal_auth_clear(gui_editor_text,sizeof(gui_editor_text));
@@ -2466,7 +2512,7 @@ static void win_desktop(void){
   terminal_auth_clear(gui_browser_text,sizeof(gui_browser_text));
   gui_browser_length=gui_browser_scroll=0;
   gui_browser_status="Digite um endereco HTTP e pressione Enter.";
-  gui_editor_length=0;gui_editor_dirty=0;gui_editor_ask_close=0;gui_editor_minimized=0;
+  gui_editor_length=0;gui_editor_dirty=0;gui_editor_ask_close=0;gui_minimized[4]=0;
  }
  gui_desktop_active=0;clear_screen();print("Desktop encerrado.\n");
 }
@@ -4912,7 +4958,6 @@ static int edit_login_value(char *value, size_t capacity, unsigned char key, int
 
 static void graphical_login(int *setup)
 {
-    static int clock_12h;
     char user[TERMINAL_USER_CAPACITY] = {0};
     char password[TERMINAL_PASSWORD_CAPACITY] = {0};
     char confirmation[TERMINAL_PASSWORD_CAPACITY] = {0};
@@ -4923,10 +4968,10 @@ static void graphical_login(int *setup)
     login_view_t view = {
         .user = user, .password = password, .clock = clock,
         .status = *setup ? "Primeiro acesso: escolha um usu\341rio e uma senha." : "",
-        .setup = *setup, .focus = LOGIN_USER, .clock_12h = clock_12h,
+        .setup = *setup, .focus = LOGIN_USER, .clock_12h = gui_clock_12h,
         .can_shutdown = platform_can_shutdown(), .network_link = e1000_link_up()
     };
-    login_clock(clock, clock_12h);
+    login_clock(clock, gui_clock_12h);
     gui_cursor_restore();
     gui_mouse_x = (int)gui_width / 2;
     gui_mouse_y = (int)gui_height / 2;
@@ -4946,7 +4991,7 @@ static void graphical_login(int *setup)
         uint64_t now = scheduler_ticks();
         if (now >= next_clock) {
             char updated[40];
-            login_clock(updated, clock_12h);
+            login_clock(updated, gui_clock_12h);
             int link = e1000_link_up();
             if (link != view.network_link || !streq(clock, updated)) {
                 view.network_link = link;
@@ -4998,8 +5043,8 @@ static void graphical_login(int *setup)
             break;
         case LOGIN_CLOCK_FORMAT:
             view.focus = LOGIN_CLOCK_FORMAT;
-            view.clock_12h = clock_12h = !clock_12h;
-            login_clock(clock, clock_12h);
+            view.clock_12h = gui_clock_12h = !gui_clock_12h;
+            login_clock(clock, gui_clock_12h);
             dirty |= LOGIN_FORM | LOGIN_HEADER;
             break;
         case LOGIN_RESTART:
