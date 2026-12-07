@@ -47,7 +47,9 @@ DROPBEAR_OBJECT = $(DROPBEAR_BUILD)/ssh_server.o
 SSH_SHELL_BINARY = $(CURDIR)/build/maios-ssh-shell
 SSH_SHELL_OBJECT = $(CURDIR)/build/maios_ssh_shell.o
 MAIOS_DISK ?= ext4-2g.netsurf.img
-FIREFOX_ARCHIVE ?= /tmp/maios-firefox/firefox-latest.tar.bz2
+FIREFOX_VERSION = 161.0.1
+FIREFOX_ARCHIVE ?= build/firefox-$(FIREFOX_VERSION).tar.xz
+FIREFOX_ARCHIVE_URL = https://archive.mozilla.org/pub/firefox/releases/$(FIREFOX_VERSION)/linux-x86_64/en-US/firefox-$(FIREFOX_VERSION).tar.xz
 FIREFOX_PIXBUF_ARCHIVE = build/gdk-pixbuf-2.44.8.tar.xz
 FIREFOX_PACKAGE = build/firefox-maios-161.0.1-1-x86_64.pkg.tar.zst
 GRUB_ISO = maios-grub.iso
@@ -212,7 +214,12 @@ $(FIREFOX_PIXBUF_ARCHIVE):
 	printf '%s  %s\n' 919f529512961a12e81cd4b4b466a48c3933469e7f9a310c6513cd4fb252ba3c $@.tmp | sha256sum --check
 	mv $@.tmp $@
 
-$(FIREFOX_PACKAGE): tools/firefox/build.py tools/firefox/maios_wayland.c src/linux/maios_display.h tools/firefox/fonts.conf tools/firefox/maios.js tools/firefox/org.gnome.desktop.interface.gschema.xml $(FIREFOX_ARCHIVE) $(FIREFOX_PIXBUF_ARCHIVE)
+$(FIREFOX_ARCHIVE):
+	mkdir -p $(dir $@)
+	curl -fL --retry 2 $(FIREFOX_ARCHIVE_URL) -o $@.tmp
+	mv $@.tmp $@
+
+$(FIREFOX_PACKAGE): tools/firefox/build.py tools/firefox/maios_wayland.c src/linux/maios_display.h tools/firefox/fonts.conf tools/firefox/maios.js tools/firefox/org.gnome.desktop.interface.gschema.xml $(FIREFOX_PIXBUF_ARCHIVE) | $(FIREFOX_ARCHIVE)
 	python3 tools/firefox/build.py $(FIREFOX_ARCHIVE) --pixbuf-archive $(FIREFOX_PIXBUF_ARCHIVE) --output $@
 
 firefox-package: $(FIREFOX_PACKAGE)
