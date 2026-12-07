@@ -798,6 +798,38 @@ static void gui_theme(void){
  }
 }
 static int gui_bar_physical(void){gui_theme();return GUI_BAR_HEIGHT*gui_ui_scale/100;}
+/* Double buffering: a full redraw paints the wallpaper and then every window
+ * on top, and doing that on the visible framebuffer makes the screen flicker
+ * (most of all while a window is dragged). Such redraws go to this buffer and
+ * reach the screen as one copy of the finished frame. */
+enum { GUI_BACK_MAX_W = 1920, GUI_BACK_MAX_H = 1200 };
+static uint32_t gui_back_buffer[GUI_BACK_MAX_W * GUI_BACK_MAX_H];
+static uint32_t *gui_front_fb;
+static uint32_t gui_front_pitch;
+static int gui_offscreen_begin(void)
+{
+ gui_theme();
+ if(!gui_fb||gui_front_fb||gui_width>GUI_BACK_MAX_W||gui_height>GUI_BACK_MAX_H)return 0;
+ /* Callers repaint every row they show; the rest of the buffer is stale. */
+ gui_front_fb=gui_fb;gui_front_pitch=gui_pitch;
+ gui_fb=gui_back_buffer;gui_pitch=gui_width*4;
+ theme_init(gui_fb,gui_pitch,(int)gui_width,(int)gui_height);
+ return 1;
+}
+/* Shows physical rows [top, bottom) of the finished frame. */
+static void gui_offscreen_end(int top,int bottom)
+{
+ if(!gui_front_fb)return;
+ gui_fb=gui_front_fb;gui_pitch=gui_front_pitch;gui_front_fb=0;
+ theme_init(gui_fb,gui_pitch,(int)gui_width,(int)gui_height);
+ if(top<0)top=0;
+ if(bottom>(int)gui_height)bottom=(int)gui_height;
+ for(int y=top;y<bottom;++y){
+  const uint64_t *from=(const uint64_t*)(gui_back_buffer+(uint32_t)y*gui_width);
+  volatile uint64_t *to=(volatile uint64_t*)((uintptr_t)gui_fb+(uint32_t)y*gui_pitch);
+  for(uint32_t x=0;x<gui_width/2;++x)to[x]=from[x];
+ }
+}
 /* Monospace text keeps the old 6x8 cell grid, now anti-aliased DejaVu Sans Mono. */
 static void gui_char(int x,int y,char ch,uint32_t c,int scale){
  gui_theme();
@@ -997,7 +1029,8 @@ static void gui_terminal_flush(int force){
    size_t i=row*term_cols+col;
    uint32_t value=term_shadow[i]|(i==cursor?0x10000u:0u);
    if(!force&&term_shown[i]==value)continue;
-   if(!pointer_hidden){gui_cursor_restore();pointer_hidden=1;}
+   /* gui_draw draws the pointer itself once the whole frame is painted. */
+   if(!pointer_hidden&&!gui_terminal_painting){gui_cursor_restore();pointer_hidden=1;}
    term_draw_cell(px,py,cw,ch,value);
    term_shown[i]=value;
   }
@@ -2135,8 +2168,10 @@ static void gui_dock_refresh(int menu, int window)
   if (wy + wh > band_top) { gui_cursor_restore(); gui_draw(menu, window); return; }
  }
  gui_cursor_restore();
+ int offscreen = gui_offscreen_begin();
  theme_wallpaper(0, band_top, gui_ui_width, gui_ui_height - band_top);
  gui_dock_draw(window);
+ if (offscreen) gui_offscreen_end(gui_scaled(band_top), (int)gui_height);
  gui_cursor_draw();
 }
 
@@ -2213,7 +2248,13 @@ static void gui_open_target(int *window,int target){
  if(target==2&&!gui_window_shown(2))gui_files_refresh(".");
  gui_focus(window,target);
 }
+static void gui_draw_scene(int menu,int window);
 static void gui_draw(int menu,int window){
+ int offscreen=gui_offscreen_begin();
+ gui_draw_scene(menu,window);
+ if(offscreen)gui_offscreen_end(0,(int)gui_height);
+}
+static void gui_draw_scene(int menu,int window){
  gui_theme();
  theme_wallpaper(0,GUI_BAR_HEIGHT,gui_ui_width,gui_ui_height-GUI_BAR_HEIGHT);
  for(int i=0;i<gui_stack_count;++i){
