@@ -16,8 +16,8 @@ ser chamadas por tarefas concorrentes sem sincronização.
 
 Comandos disponíveis: `help`, `clear`, `echo`, `about`, `date`, `time`, `tasks`, `parallel`, `ls`, `cd`, `pwd`, `vi`,
 `touch`, `mkdir`, `rmdir`, `rm`, `delete`, `mv`, `write`, `cat`, `python`, `python-stop`, `sqlite3`, `curl`, `halt` e `reboot`. O kernel lê e grava uma imagem ext4
-por um dispositivo virtio-blk com filas DMA. `make run` cria e conecta `ext4-2g.img`, uma imagem ext4
-de 2 GiB, preservando `disk.img` e `ext4.img` preexistentes.
+por um dispositivo virtio-blk com filas DMA. `make run` conecta `images/ext4-2g.netsurf.img` (altere com `MAIOS_DISK=...`);
+`make install-python-stdlib` cria `images/ext4-2g.img`, uma imagem ext4 de 2 GiB.
 O driver mapeia blocos diretos e indiretos simples, duplos e triplos.
 O comando `help` pagina a lista; pressione qualquer tecla para avançar ou `q`
 para sair.
@@ -314,16 +314,20 @@ Os módulos C agrupados em `src/` seguem o subsistema responsável por eles.
 - `src/packages/` reúne o gerenciador de pacotes e a integração com os repositórios do Arch.
 - `src/ui/` reúne a tela de login e a autenticação local.
 
-O ponto de entrada do kernel, o escalonador e a memória ficam na raiz.
-Os cabeçalhos públicos `net.h`, `ext4.h`, `virtio_blk.h` e `scheduler.h`
-também ficam ali para os ports que os incluem diretamente. O Makefile gera os objetos dos
-módulos agrupados em `build/maios/`.
+- `src/kernel/` reúne o ponto de entrada do kernel, o escalonador, a memória, o controle de energia e a libc freestanding.
+- `src/arch/x86_64/` reúne o código de boot, os linker scripts e o `grub.cfg`.
+- `include/` reúne os cabeçalhos públicos (`net.h`, `ext4.h`, `virtio_blk.h`, `scheduler.h`)
+  usados também pelos ports em `third_party/`.
+- `images/` guarda as imagens de disco ext4 (não versionadas).
+
+Todas as saídas de compilação ficam em `build/`: objetos em `build/maios/<módulo>/`,
+os kernels `build/kernel-cpython.elf` e `build/kernel-pvh.elf` e a ISO `build/maios-grub.iso`.
 
 ## Requisitos
 
 - GCC com suporte a compilação `-m64`
 - GNU `ld`, `make` e `qemu-system-x86_64`
-- `mke2fs` (pacote e2fsprogs), para criar `ext4-2g.img`
+- `mke2fs` (pacote e2fsprogs), para criar `images/ext4-2g.img`
 - `python3`, para gerar as tabelas do runtime MicroPython
 
 ## Compilar e executar
@@ -358,7 +362,7 @@ continua em UTC; a exibição usa um deslocamento fixo, sem ajuste automático d
 horário de verão.
 
 Se sua instalação do QEMU não aceitar um ELF Multiboot diretamente com
-`-kernel`, será necessário empacotar o mesmo `kernel.elf` em uma imagem de
+`-kernel`, será necessário empacotar o mesmo `build/kernel-cpython.elf` em uma imagem de
 boot Multiboot (por exemplo, com GRUB).
 
 Para iniciar pelo GRUB em uma ISO, instale as ferramentas do host. No Arch
@@ -416,7 +420,7 @@ Para gerar o pacote novamente num host Linux x86-64, baixe o arquivo
 de curl, OpenSSL, JPEG, PNG, Expat e zlib do host. O resultado em `build/`
 pode ser instalado no maiOS com `pacman -U ARQUIVO.pkg.tar.zst`.
 
-O alvo `grub-iso` gera `maios-grub.iso`; `run-grub` inicia essa ISO no QEMU e
+O alvo `grub-iso` gera `build/maios-grub.iso`; `run-grub` inicia essa ISO no QEMU e
 anexa a imagem ext4 do maiOS.
 # maiOs
 
