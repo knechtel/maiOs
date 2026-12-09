@@ -181,7 +181,7 @@ db.close()
 ```
 
 Por enquanto os nomes precisam ser simples, sem subdiretórios, e os arquivos
-transferidos pelo MicroPython são limitados a 64 KiB.
+transferidos são limitados a 64 KiB.
 
 O módulo CPython built-in `webserver` oferece um servidor HTTP sequencial.
 Grave o script como `server.py` e execute `python server.py`:
@@ -374,7 +374,7 @@ os kernels `build/kernel-cpython.elf` e `build/kernel-pvh.elf` e a ISO `build/ma
 - GCC com suporte a compilação `-m64`
 - GNU `ld`, `make` e `qemu-system-x86_64`
 - `mke2fs` (pacote e2fsprogs), para criar `images/ext4-2g.img`
-- `python3`, para gerar as tabelas do runtime MicroPython
+- `python3`, para os scripts de build (stdlib do Python, Firefox, Dropbear)
 
 ## Compilar e executar
 
