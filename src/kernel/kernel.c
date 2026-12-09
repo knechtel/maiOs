@@ -84,7 +84,7 @@ static int gui_window_pos_x[GUI_WINDOWS], gui_window_pos_y[GUI_WINDOWS];
 static uint8_t gui_window_positioned[GUI_WINDOWS];
 static int gui_menu_selection;
 /* Taskbar along the top edge; windows and the browser view live below it. */
-enum { GUI_BAR_HEIGHT = 44 };
+enum { GUI_BAR_HEIGHT = 32 };
 /* macOS-like dock along the bottom edge (logical units). */
 enum {
  GUI_DOCK_BASE = 48, GUI_DOCK_GROW = 26, GUI_DOCK_RANGE = 120, GUI_DOCK_GAP = 10,
@@ -888,10 +888,10 @@ static void gui_panel_background(int x,int w){
 }
 static void gui_panel_button(int x,int w,int icon,const char *label,uint32_t color){
  int top=0;
- theme_fill(x,top+6,w,32,10,color,256);
- int text_x=x+12;
- if(icon>=0){theme_icon(icon,x+8,top+10,24);text_x=x+38;}
- theme_text(text_x,top+12,label,15,0xffffff);
+ theme_fill(x,top+4,w,24,8,color,256);
+ int text_x=x+10;
+ if(icon>=0){theme_icon(icon,x+8,top+7,18);text_x=x+32;}
+ theme_text(text_x,top+7,label,14,0xffffff);
 }
 /* Clock format chosen on the login screen (12 or 24 hours). */
 static int gui_clock_12h;
@@ -914,13 +914,13 @@ static void gui_clock_draw(void)
  }
  gui_theme();
  enum { AREA = 300 }; /* cleared every time: the date's width changes */
- int time_w = theme_text_width(time_text, 16), date_w = date[0] ? theme_text_width(date, 14) : 0;
+ int time_w = theme_text_width(time_text, 15), date_w = date[0] ? theme_text_width(date, 13) : 0;
  int box_w = time_w + 24 + (date_w ? date_w + 14 : 0);
  int left = gui_ui_width - box_w - 8, top = 0;
  gui_panel_background(gui_ui_width - AREA, AREA);
- theme_fill(left, top + 8, box_w, 28, 10, 0x2f2c35, 256);
- if (date_w) theme_text(left + 12, top + 12, date, 14, 0xb9b2c0);
- theme_text(left + box_w - 12 - time_w, top + 11, time_text, 16, 0xffffff);
+ theme_fill(left, top + 4, box_w, 24, 8, 0x2f2c35, 256);
+ if (date_w) theme_text(left + 12, top + 7, date, 13, 0xb9b2c0);
+ theme_text(left + box_w - 12 - time_w, top + 6, time_text, 15, 0xffffff);
 }
 static void gui_window_bounds(int window,int *x,int *y,int *w,int *h)
 {
@@ -2345,14 +2345,14 @@ static int gui_taskbar_minimized(int draw,int x,int y){
   if(!next)return 0;
   previous=gui_minimized[next];
   const char *label=gui_window_title(next);
-  int w=38+theme_text_width(label,15)+12;
+  int w=32+theme_text_width(label,14)+12;
   if(left+w>gui_ui_width-CLOCK_AREA)return 0;
   int icon=next==4?THEME_ICON_EDITOR:gui_menu_icon(next);
   if(draw){
    gui_panel_button(left,w,icon,label,0x3a3641);
-   theme_outline(left,6,w,32,10,0xffffff,40);
+   theme_outline(left,4,w,24,8,0xffffff,40);
   }
-  else if(x>=left&&x<left+w&&y>=6&&y<38)return next;
+  else if(x>=left&&x<left+w&&y>=4&&y<28)return next;
   left+=w+GAP;
  }
 }
