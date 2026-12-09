@@ -79,6 +79,9 @@ QEMU_ACCEL_FLAGS = -accel $(QEMU_ACCEL) $(if $(filter kvm,$(QEMU_ACCEL)),-accel 
 # zoom-to-fit scales the guest screen to the window: a 1920x1080 guest does not
 # fit 1:1 on HiDPI hosts, and an oversized window makes the absolute pointer jitter.
 QEMU_DISPLAY_FLAGS ?= -display gtk,zoom-to-fit=on
+# Número de CPUs da VM: o BSP roda o escalonador e os APs são acordados via
+# INIT/SIPI. Use QEMU_SMP=1 para testar o caminho de uma CPU só.
+QEMU_SMP ?= 4
 
 .PHONY: all run run-grub run-pvh grub-iso clean micropython-force install-python-stdlib firefox-package firefox-stage
 
@@ -94,8 +97,9 @@ $(ARCH_STAMP): $(TMPDIR)/.ready
 
 MAIOS_CPPFLAGS = -Iinclude -Isrc/kernel -Isrc/net -Isrc/fs -Isrc/linux -Isrc/packages -Isrc/ui
 KERNEL_OBJECTS = \
-    $(OBJ_DIR)/arch/x86_64/boot.o \
+    $(OBJ_DIR)/arch/x86_64/boot.o $(OBJ_DIR)/arch/x86_64/ap_trampoline.o \
     $(OBJ_DIR)/kernel/scheduler.o $(OBJ_DIR)/kernel/memory.o $(OBJ_DIR)/kernel/platform_power.o \
+    $(OBJ_DIR)/kernel/apic.o $(OBJ_DIR)/kernel/acpi.o $(OBJ_DIR)/kernel/smp.o $(OBJ_DIR)/kernel/klock.o $(OBJ_DIR)/kernel/percpu.o $(OBJ_DIR)/kernel/tlb.o $(OBJ_DIR)/kernel/fslock.o \
     $(CPYTHON_KERNEL_OBJECT) \
     $(OBJ_DIR)/linux/linux_compat.o $(OBJ_DIR)/linux/linux_socket.o $(OBJ_DIR)/linux/linux_pty.o \
     $(OBJ_DIR)/linux/linux_memfd.o $(OBJ_DIR)/linux/linux_tmpfs.o $(OBJ_DIR)/linux/linux_elf.o \
@@ -131,7 +135,8 @@ $(MAIOS_C_OBJECTS): $(OBJ_DIR)/%.o: src/%.c Makefile $(ARCH_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(MAIOS_CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
 
-$(OBJ_DIR)/arch/x86_64/boot.o: $(ARCH_DIR)/boot.s $(ARCH_STAMP)
+# Assembly: src/arch/<arq>.s -> build/maios/arch/<arq>.o
+$(OBJ_DIR)/arch/%.o: src/arch/%.s $(ARCH_STAMP)
 	@mkdir -p $(dir $@)
 	$(AS) $(ASFLAGS) -c $< -o $@
 
@@ -241,7 +246,7 @@ run: run-grub
 
 run-pvh: $(KERNEL_PVH_IMAGE) $(MAIOS_DISK)
 	tools/install-locale.sh $(MAIOS_DISK)
-	qemu-system-x86_64 $(QEMU_ACCEL_FLAGS) $(QEMU_DISPLAY_FLAGS) -m 8192M -cpu max -k pt-br -kernel $(KERNEL_PVH_IMAGE) -drive if=none,id=maiosdisk,file=$(MAIOS_DISK),format=raw -device virtio-blk-pci,drive=maiosdisk,disable-modern=on -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8070-:8070,hostfwd=tcp:127.0.0.1:2222-:22 -serial stdio -no-reboot
+	qemu-system-x86_64 $(QEMU_ACCEL_FLAGS) $(QEMU_DISPLAY_FLAGS) -m 8192M -cpu max -smp $(QEMU_SMP) -k pt-br -kernel $(KERNEL_PVH_IMAGE) -drive if=none,id=maiosdisk,file=$(MAIOS_DISK),format=raw -device virtio-blk-pci,drive=maiosdisk,disable-modern=on -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8070-:8070,hostfwd=tcp:127.0.0.1:2222-:22 -serial stdio -no-reboot
 
 grub-iso: $(KERNEL_IMAGE) $(GRUB_CFG)
 	command -v grub-mkrescue >/dev/null || { echo "Falta grub-mkrescue. No Arch: sudo pacman -S grub xorriso mtools; no Debian/Ubuntu: sudo apt install grub-pc-bin grub-common xorriso mtools."; exit 1; }
@@ -257,7 +262,7 @@ grub-iso: $(KERNEL_IMAGE) $(GRUB_CFG)
 run-grub: grub-iso $(MAIOS_DISK) $(FIREFOX_PACKAGE)
 	tools/firefox/update-run-image.sh $(MAIOS_DISK) $(FIREFOX_PACKAGE) $(CURDIR)/build/maios-wayland-run-image
 	tools/install-locale.sh $(MAIOS_DISK)
-	qemu-system-x86_64 $(QEMU_ACCEL_FLAGS) $(QEMU_DISPLAY_FLAGS) -m 8192M -cpu max -k pt-br -cdrom $(GRUB_ISO) -boot d -drive if=none,id=maiosdisk,file=$(MAIOS_DISK),format=raw -device virtio-blk-pci,drive=maiosdisk,disable-modern=on -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8070-:8070,hostfwd=tcp:127.0.0.1:2222-:22 -serial stdio -no-reboot
+	qemu-system-x86_64 $(QEMU_ACCEL_FLAGS) $(QEMU_DISPLAY_FLAGS) -m 8192M -cpu max -smp $(QEMU_SMP) -k pt-br -cdrom $(GRUB_ISO) -boot d -drive if=none,id=maiosdisk,file=$(MAIOS_DISK),format=raw -device virtio-blk-pci,drive=maiosdisk,disable-modern=on -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8070-:8070,hostfwd=tcp:127.0.0.1:2222-:22 -serial stdio -no-reboot
 
 clean:
 	rm -rf $(OBJ_DIR) build/bearssl
