@@ -45,6 +45,8 @@ void scheduler_switch_finish(void);
 void task_sleep_one_tick(void);
 unsigned int task_count(void);
 uint64_t scheduler_ticks(void);
+/* Nanossegundos desde o início do escalonador (TSC; mesma base dos ticks). */
+uint64_t scheduler_time_ns(void);
 uint64_t *scheduler_tick(uint64_t *saved_stack, uint64_t hardware_irq);
 void scheduler_init(void);
 /* Carrega a IDT do kernel na CPU atual (BSP ou AP). */
@@ -53,6 +55,16 @@ void scheduler_load_idt(void);
  * Numa seção crítica, quem precisa esperar outra tarefa a suspende antes
  * (senão task_yield() não troca de tarefa) e a retoma depois. */
 int scheduler_can_block(void);
+/* Evento de E/S: produtores (pipes, sockets, eventfd, rede) chamam
+ * io_event_signal() quando algo pode ter ficado pronto; quem espera lê
+ * io_event_generation() antes de conferir e chama io_event_wait() com esse
+ * valor e um prazo (em ticks) se nada estava pronto. */
+uint32_t io_event_generation(void);
+void io_event_signal(void);
+/* 1 = acordou por evento, -1 = prazo, 0 = o evento já tinha acontecido. */
+int io_event_wait(uint32_t seen, uint64_t deadline);
+/* Esperas encerradas por evento e por prazo (comando about). */
+void io_event_stats(uint64_t *woken, uint64_t *timed_out);
 uint64_t scheduler_critical_suspend(void);
 void scheduler_critical_resume(uint64_t saved);
 void scheduler_critical_enter(void);

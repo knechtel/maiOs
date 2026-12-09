@@ -356,6 +356,7 @@ static void udp_input(uint32_t source, const uint8_t *datagram, uint16_t length)
         entry->length = (uint16_t)(udp_length - 8u);
         memcpy(entry->data, datagram + 8, entry->length);
         ++u->count;
+        io_event_signal();
         return;
     }
 }
@@ -379,6 +380,9 @@ int netsock_input(uint32_t source, uint8_t protocol, const uint8_t *payload, uin
         if (c->state != TCP_FREE && c->local_port == destination_port &&
             c->remote_port == source_port && c->remote_ip == source) {
             tcp_input(c, payload, length);
+            /* Dados, ACK (libera espaço para enviar), FIN ou RST: quem espera
+             * em poll/recv/send/connect confere de novo. */
+            io_event_signal();
             return 1;
         }
     }
@@ -393,7 +397,9 @@ void netsock_service(void)
     for (unsigned int i = 0; i < NS_TCP_COUNT; ++i) {
         ns_tcp_t *c = &tcp[i];
         if (c->state == TCP_FREE) continue;
+        uint8_t before = c->state;
         tcp_timeout(c, now);
+        if (c->state != before) io_event_signal(); /* desistiu: conexão morta */
         /* Reopen the window once the application has drained the buffer. */
         if (c->state == TCP_OPEN && c->advertised < NS_MSS && receive_window(c) >= NS_MSS)
             c->ack_pending = 1;

@@ -174,6 +174,7 @@ static int socket_release_transport(unsigned int index)
             if (peer->state != SOCKET_FREE && peer->local_peer == index) {
                 peer->peer_closed = 1;
                 peer->local_peer = UINT8_MAX;
+                io_event_signal();
             }
         }
     } else if (socket->net_tcp) {
@@ -504,6 +505,7 @@ static int64_t inet_receive(linux_socket_t *socket, uint64_t buffer, uint64_t co
     int nonblock = socket->nonblock || (flags & MSG_DONTWAIT);
     int peek = (flags & MSG_PEEK) != 0;
     for (;;) {
+        uint32_t seen = io_event_generation();
         netsock_service();
         uint32_t capacity = count < sizeof(data) ? (uint32_t)count : (uint32_t)sizeof(data);
         uint32_t source = 0;
@@ -524,7 +526,7 @@ static int64_t inet_receive(linux_socket_t *socket, uint64_t buffer, uint64_t co
             return result;
         }
         if (result != -EAGAIN || nonblock) return result;
-        task_sleep_one_tick();
+        io_event_wait(seen, scheduler_ticks() + 1u);
     }
 }
 
@@ -551,8 +553,9 @@ static int64_t inet_send(linux_socket_t *socket, uint64_t buffer, uint64_t count
         if (sent > 0) { done += (uint64_t)sent; continue; }
         if (sent != -EAGAIN || done) return done ? (int64_t)done : sent;
         if (nonblock) return -EAGAIN;
+        uint32_t seen = io_event_generation();
         netsock_service();
-        task_sleep_one_tick();
+        io_event_wait(seen, scheduler_ticks() + 1u);
     }
     return (int64_t)done;
 }
@@ -584,12 +587,14 @@ int64_t linux_socket_read(uint64_t fd, uint64_t buffer, uint64_t count)
     if (!socket) return -EBADF;
     if (socket->is_local) {
         if (!count) return 0;
-        while (!socket->local_size && !socket->peer_closed) {
+        for (;;) {
+            uint32_t seen = io_event_generation();
+            if (socket->local_size || socket->peer_closed) break;
             if (socket->nonblock) {
                 trace_local_eagain("recv local socket");
                 return -EAGAIN;
             }
-            task_sleep_one_tick();
+            (void)io_event_wait(seen, scheduler_ticks() + 1u);
         }
         if (!socket->local_size) return 0;
         uint64_t length = count < socket->local_size ? count : socket->local_size;
@@ -603,6 +608,8 @@ int64_t linux_socket_read(uint64_t fd, uint64_t buffer, uint64_t count)
                 socket->local_buffer, (size_t)(length - first)))) return -EFAULT;
         socket->local_head = (uint16_t)((socket->local_head + length) %
                                         LOCAL_SOCKET_BUFFER_SIZE);
+        /* Buffer cheio antes da leitura: um escritor pode estar esperando. */
+        if (socket->local_size == LOCAL_SOCKET_BUFFER_SIZE) io_event_signal();
         socket->local_size = (uint16_t)(socket->local_size - length);
         return (int64_t)length;
     }
@@ -649,6 +656,7 @@ int64_t linux_socket_write(uint64_t fd, uint64_t buffer, uint64_t count)
                 buffer + first, (size_t)(length - first)))) return -EFAULT;
         trace_local_data("local send data", fd, length, peer->local_buffer + tail);
         peer->local_size = (uint16_t)(peer->local_size + length);
+        io_event_signal();
         return (int64_t)length;
     }
     if (socket->net_tcp || socket->net_udp) return inet_send(socket, buffer, count, 0, 0, 0);
@@ -698,11 +706,12 @@ static int64_t udp_message(linux_socket_t *socket, uint64_t user_message,
     uint32_t source = 0; uint16_t port = 0;
     int result;
     for (;;) {
+        uint32_t seen = io_event_generation();
         netsock_service();
         result = netsock_udp_recv(socket->net_udp - 1, data, sizeof(data), &source, &port,
                                   (flags & MSG_PEEK) != 0);
         if (result != -EAGAIN || socket->nonblock || (flags & MSG_DONTWAIT)) break;
-        task_sleep_one_tick();
+        io_event_wait(seen, scheduler_ticks() + 1u);
     }
     if (result < 0) return result;
     uint64_t copied = 0;
@@ -967,12 +976,14 @@ int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
         if (!server) return -EBADF;
         if (server->state != SOCKET_LISTENING) return -EINVAL;
         if (server->is_local) {
-            while (!server->local_pending_count) {
+            for (;;) {
+                uint32_t seen = io_event_generation();
+                if (server->local_pending_count) break;
                 if (server->nonblock) {
                     trace_local_eagain("accept local socket");
                     return -EAGAIN;
                 }
-                task_sleep_one_tick();
+                io_event_wait(seen, scheduler_ticks() + 1u);
             }
             unsigned int peer = server->local_pending[server->local_pending_head];
             server->local_pending_head = (server->local_pending_head + 1u) % LOCAL_PENDING_MAX;
@@ -1037,6 +1048,7 @@ int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
                                 LOCAL_PENDING_MAX;
             server->local_pending[tail] = (uint8_t)peer;
             ++server->local_pending_count;
+            io_event_signal();
             trace_local_path("connected to", path);
             return 0;
         }
@@ -1075,9 +1087,11 @@ int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
         socket->peer_address = ip;
         socket->peer_port = port;
         if (socket->nonblock) return -EINPROGRESS;
-        while (netsock_tcp_state(handle) == NETSOCK_CONNECTING) {
+        for (;;) {
+            uint32_t seen = io_event_generation();
             netsock_service();
-            task_sleep_one_tick();
+            if (netsock_tcp_state(handle) != NETSOCK_CONNECTING) break;
+            io_event_wait(seen, scheduler_ticks() + 1u);
         }
         if (netsock_tcp_state(handle) == NETSOCK_CONNECTED) return 0;
         int error = netsock_tcp_take_error(handle);

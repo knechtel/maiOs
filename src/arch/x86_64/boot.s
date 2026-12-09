@@ -238,6 +238,36 @@ virtio_blk_irq_stub:
     popq %rax
     iretq
 
+/* Interrupção do e1000 (0xF3, pelo IOAPIC). */
+.global net_irq_stub
+net_irq_stub:
+    pushq %rax
+    pushq %rcx
+    pushq %rdx
+    pushq %rsi
+    pushq %rdi
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    pushq %r12
+    movq %rsp, %r12
+    andq $-16, %rsp
+    cld
+    call net_irq_handler
+    movq %r12, %rsp
+    popq %r12
+    popq %r11
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rdi
+    popq %rsi
+    popq %rdx
+    popq %rcx
+    popq %rax
+    iretq
+
 /* Spurious do LAPIC (0xFF) e IRQs mascarados do 8259: não pedem EOI. */
 .global interrupt_ignore_stub
 interrupt_ignore_stub:

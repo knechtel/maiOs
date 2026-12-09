@@ -9,7 +9,18 @@
 #define REG_STATUS 0x0008
 #define STATUS_LINK_UP (1u << 1)
 #define REG_ICR  0x00C0
+#define REG_ITR  0x00C4
+#define REG_IMS  0x00D0
 #define REG_IMC  0x00D8
+#define REG_RDTR 0x2820
+/* Interrupções usadas: pacote recebido (RXT0), anel quase vazio (RXDMT0),
+ * anel estourado (RXO) e mudança de link (LSC). */
+#define IMS_LSC (1u << 2)
+#define IMS_RXDMT0 (1u << 4)
+#define IMS_RXO (1u << 6)
+#define IMS_RXT0 (1u << 7)
+/* Intervalo mínimo entre interrupções, em unidades de 256 ns (~50 us). */
+#define ITR_INTERVAL 200u
 #define REG_RCTL 0x0100
 #define REG_TCTL 0x0400
 #define REG_TIPG 0x0410
@@ -28,8 +39,10 @@
 
 #define CTRL_RST (1u << 26)
 #define CTRL_SLU (1u << 6)
-#define RX_COUNT 8
-#define TX_COUNT 8
+/* Com 8 descritores cabiam só 8 quadros entre duas passadas da pilha; o
+ * resto esperava no QEMU. */
+#define RX_COUNT 256
+#define TX_COUNT 64
 #define RX_BUFFER_SIZE 2048
 #define MAX_FRAME_SIZE 1518
 #define RX_STATUS_DD 0x01
@@ -66,7 +79,8 @@ static tx_descriptor_t tx_ring[TX_COUNT] __attribute__((aligned(128)));
 static uint8_t rx_buffers[RX_COUNT][RX_BUFFER_SIZE] __attribute__((aligned(16)));
 static uint8_t tx_buffers[TX_COUNT][MAX_FRAME_SIZE] __attribute__((aligned(16)));
 static volatile uint32_t *e1000_regs;
-static uint8_t rx_index, tx_index, e1000_ready;
+static uint16_t rx_index, tx_index;
+static uint8_t e1000_ready, irq_line;
 
 static void bytes_copy(uint8_t *to, const uint8_t *from, uint16_t length)
 {
@@ -206,6 +220,8 @@ int e1000_init(uint8_t mac[6])
     /* Enable memory-space access and PCI bus mastering, preserving other bits. */
     uint16_t command = (uint16_t)pci_read32(bus, device, function, 0x04);
     command |= 0x0006u;
+    command &= (uint16_t)~0x0400u; /* INTx habilitado (e1000_irq_enable decide) */
+    irq_line = (uint8_t)pci_read32(bus, device, function, 0x3C);
     pci_write32(bus, device, function, 0x04, command);
 
     volatile uint32_t *registers = (volatile uint32_t *)(uintptr_t)mmio_base;
@@ -259,7 +275,7 @@ int e1000_send(const uint8_t *frame, uint16_t length)
     desc->command = TX_CMD_EOP | TX_CMD_IFCS | TX_CMD_RS;
     desc->status = 0;
     compiler_barrier();
-    tx_index = (uint8_t)((tx_index + 1) % TX_COUNT);
+    tx_index = (uint16_t)((tx_index + 1) % TX_COUNT);
     e1000_regs[REG_TDT / 4] = tx_index;
     return 1;
 }
@@ -283,6 +299,39 @@ int e1000_receive(uint8_t *frame, uint16_t capacity)
     desc->special = 0;
     compiler_barrier();
     e1000_regs[REG_RDT / 4] = rx_index;
-    rx_index = (uint8_t)((rx_index + 1) % RX_COUNT);
+    rx_index = (uint16_t)((rx_index + 1) % RX_COUNT);
     return valid ? length : -1;
+}
+
+uint8_t e1000_irq_line(void)
+{
+    return e1000_ready ? irq_line : 0;
+}
+
+void e1000_irq_enable(void)
+{
+    if (!e1000_ready) return;
+    e1000_regs[REG_RDTR / 4] = 0;
+    e1000_regs[REG_ITR / 4] = ITR_INTERVAL;
+    (void)e1000_regs[REG_ICR / 4];
+    e1000_regs[REG_IMS / 4] = IMS_RXT0 | IMS_RXDMT0 | IMS_RXO | IMS_LSC;
+}
+
+void e1000_irq_disable(void)
+{
+    if (!e1000_ready) return;
+    e1000_regs[REG_IMC / 4] = 0xFFFFFFFFu;
+    (void)e1000_regs[REG_ICR / 4];
+}
+
+uint32_t e1000_irq_ack(void)
+{
+    return e1000_ready ? e1000_regs[REG_ICR / 4] : 0;
+}
+
+int e1000_rx_pending(void)
+{
+    if (!e1000_ready) return 0;
+    compiler_barrier();
+    return (rx_ring[rx_index].status & RX_STATUS_DD) != 0;
 }

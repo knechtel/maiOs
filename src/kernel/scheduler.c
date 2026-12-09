@@ -88,6 +88,7 @@ extern void interrupt_ignore_stub(void);
 extern void resched_ipi_stub(void);
 extern void tlb_ipi_stub(void);
 extern void virtio_blk_irq_stub(void);
+extern void net_irq_stub(void);
 extern void *linux_exception_stub_table[];
 extern uint8_t kernel_stack_top[];
 extern void linux_scheduler_set_context(uint64_t fs_base, uint64_t gs_base,
@@ -145,6 +146,7 @@ void scheduler_init(void)
     idt_set_gate(RESCHEDULE_VECTOR, resched_ipi_stub, 0x8E);
     idt_set_gate(TLB_SHOOTDOWN_VECTOR, tlb_ipi_stub, 0x8E);
     idt_set_gate(VIRTIO_BLK_VECTOR, virtio_blk_irq_stub, 0x8E);
+    idt_set_gate(NET_VECTOR, net_irq_stub, 0x8E);
     idt_set_gate(LAPIC_SPURIOUS_VECTOR, interrupt_ignore_stub, 0x8E);
     for (unsigned int vector = 0; vector < 32; ++vector)
         idt_set_gate(vector, (void (*)(void))linux_exception_stub_table[vector], 0x8E);
@@ -580,6 +582,21 @@ uint64_t scheduler_ticks(void)
     return now > seen ? now : seen;
 }
 
+uint64_t scheduler_time_ns(void)
+{
+    if (!tsc_per_tick) return scheduler_ticks() * (1000000000u / SCHEDULER_HZ);
+    static uint64_t last_ns;
+    uint64_t hz = tsc_per_tick * SCHEDULER_HZ;
+    uint64_t delta = __builtin_ia32_rdtsc() - tsc_base;
+    uint64_t ns = delta / hz * 1000000000u + delta % hz * 1000000000u / hz;
+    /* Nunca volta, mesmo se os TSCs das CPUs diferirem um pouco. */
+    uint64_t seen = __atomic_load_n(&last_ns, __ATOMIC_RELAXED);
+    while (ns > seen &&
+           !__atomic_compare_exchange_n(&last_ns, &seen, ns, 1,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    return ns > seen ? ns : seen;
+}
+
 int scheduler_can_block(void)
 {
     uint64_t flags = irq_save();
@@ -587,6 +604,47 @@ int scheduler_can_block(void)
     if (current_task >= MAIOS_TASK_LIMIT) can = 0;
     irq_restore(flags);
     return can;
+}
+
+/* ---- Evento de E/S -------------------------------------------------------
+ * Um contador global que muda sempre que algo que poll/epoll/read podem
+ * esperar muda (dado num pipe ou socket, eventfd, pacote recebido...). Quem
+ * espera guarda o valor, confere o que quer e dorme se nada mudou; quem
+ * produz incrementa e acorda todos os que esperam. */
+#define IO_EVENT_KEY 0x494f455600000001ull /* "IOEV" */
+static volatile uint32_t io_generation;
+static volatile uint32_t io_waiters;
+
+uint32_t io_event_generation(void)
+{
+    return __atomic_load_n(&io_generation, __ATOMIC_ACQUIRE);
+}
+
+void io_event_signal(void)
+{
+    __atomic_add_fetch(&io_generation, 1, __ATOMIC_ACQ_REL);
+    if (__atomic_load_n(&io_waiters, __ATOMIC_ACQUIRE))
+        (void)task_wake_key(IO_EVENT_KEY, MAIOS_TASK_LIMIT);
+}
+
+/* Estatísticas: esperas que terminaram por evento e por prazo. */
+static uint64_t io_stat_woken, io_stat_timeout, io_stat_immediate;
+
+void io_event_stats(uint64_t *woken, uint64_t *timed_out)
+{
+    *woken = io_stat_woken + io_stat_immediate;
+    *timed_out = io_stat_timeout;
+}
+
+int io_event_wait(uint32_t seen, uint64_t deadline)
+{
+    __atomic_add_fetch(&io_waiters, 1, __ATOMIC_ACQ_REL);
+    int result = task_block_on_if_u32_unchanged(IO_EVENT_KEY, &io_generation, seen, deadline);
+    __atomic_sub_fetch(&io_waiters, 1, __ATOMIC_ACQ_REL);
+    if (result > 0) ++io_stat_woken;
+    else if (result < 0) ++io_stat_timeout;
+    else ++io_stat_immediate;
+    return result;
 }
 
 uint64_t scheduler_critical_suspend(void)
@@ -689,6 +747,8 @@ uint64_t *scheduler_tick(uint64_t *saved_stack, uint64_t hardware_irq)
 {
     cpu_local_t *cpu = this_cpu();
     cpu->switch_from = CPU_NO_TASK;
+    /* Lido antes de zerar: o tick que acorda um `hlt` conta como ocioso. */
+    uint32_t was_halted = cpu->halted;
     cpu->halted = 0; /* a tarefa pode trocar; quem dorme marca de novo */
     if (hardware_irq == 2) {
         /* IPI de reescalonamento: se o lock está ocupado, pede para ser
@@ -704,7 +764,7 @@ uint64_t *scheduler_tick(uint64_t *saved_stack, uint64_t hardware_irq)
         if (!tsc_per_tick && cpu->index == 0)
             __atomic_add_fetch(&timer_ticks, 1, __ATOMIC_RELAXED);
         uint64_t now = scheduler_ticks();
-        if (cpu->current_task < MAIOS_TASK_LIMIT && !cpu->halted) ++cpu->busy_ticks;
+        if (cpu->current_task < MAIOS_TASK_LIMIT && !was_halted) ++cpu->busy_ticks;
         else ++cpu->idle_ticks;
         timer_eoi();
         if (!kernel_lock_try_acquire()) return saved_stack;

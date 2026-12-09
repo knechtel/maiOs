@@ -279,8 +279,12 @@ int virtio_blk_init(void)
     if (bar == 0xFFFFFFFFu || !(bar & 1u) || !(bar & ~3u)) { last_error = 2; return 0; }
     io_base = (uint16_t)(bar & ~3u);
     uint32_t command = pci_read(bus, device, function, 0x04);
-    /* I/O (registradores legados), memória (tabela MSI-X) e bus master. */
-    pci_write(bus, device, function, 0x04, (command & 0xFFFFu) | 0x0007u);
+    /* I/O (registradores legados), memória (tabela MSI-X) e bus master, com
+       INTx desligado (bit 10): o driver usa MSI-X ou polling, e a linha INTx
+       é compartilhada (no QEMU, com o e1000). Ligada, ela ficaria em nível
+       alto para sempre, porque ninguém lê o ISR para baixá-la. */
+    pci_write(bus, device, function, 0x04, (command & 0xFFFFu) | 0x0407u);
+    (void)inb(io_base + 19); /* ISR: lê e limpa o que ficou pendente */
 
     outb(io_base + 18, 0);
     outb(io_base + 18, VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER);

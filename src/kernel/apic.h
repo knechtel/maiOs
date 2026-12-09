@@ -10,6 +10,7 @@
 #define RESCHEDULE_VECTOR 0xF0u     /* IPI: rode o escalonador */
 #define TLB_SHOOTDOWN_VECTOR 0xF1u  /* IPI: invalide o TLB (tlb.c) */
 #define VIRTIO_BLK_VECTOR 0xF2u     /* MSI-X do virtio-blk: pedido concluído */
+#define NET_VECTOR 0xF3u            /* e1000 (INTx pelo IOAPIC) */
 #define LAPIC_SPURIOUS_VECTOR 0xFFu
 
 typedef enum {

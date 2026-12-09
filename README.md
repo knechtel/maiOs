@@ -34,9 +34,21 @@ outras CPUs seguem rodando o resto do kernel. Quem precisa de arquivos nesse
 meio-tempo dorme esperando o fs lock. Antes, cada escrita (vários
 milissegundos no QEMU) parava as quatro CPUs.
 
+A rede tem uma tarefa de kernel própria (`src/net/netthread.c`): a interrupção
+do e1000 chega pelo IOAPIC (`src/kernel/ioapic.c`, vetor `0xF3`; o e1000 do
+QEMU não tem MSI) e acorda a tarefa, que processa os quadros, os timers TCP e
+as saídas do netsock. Antes, os pacotes só eram processados quando alguma
+syscall chamava `netsock_service()`, no máximo uma vez por tick. Quem espera
+em `poll`, `epoll`, `read`/`accept` de sockets e `eventfd` dorme num evento de
+E/S (`io_event_wait`) que pipes, sockets Unix, eventfd e a rede sinalizam, em
+vez de conferir de novo só no próximo tick; o tick continua como prazo de
+segurança. `clock_gettime` e `gettimeofday` têm resolução de nanossegundos
+(TSC). No QEMU, a ida e volta de um `fetch` do Firefox ao host caiu de ~80 ms
+para ~6 ms.
+
 O comando `about` mostra a ocupação, as trocas de tarefa, os IPIs e o tempo
-esperando o kernel lock de cada CPU, além dos pedidos ao disco e do cache de
-escrita do ext4; `make run QEMU_SMP=N` escolhe quantas CPUs a VM tem (padrão 4).
+esperando o kernel lock de cada CPU, além dos pedidos ao disco, da tarefa de
+rede, das esperas de E/S e do cache de escrita do ext4; `make run QEMU_SMP=N` escolhe quantas CPUs a VM tem (padrão 4).
 `parallel` inicia duas tarefas de cálculo concorrentes e `tasks` mostra quantas
 continuam ativas. Código do kernel pode criar tarefas com `task_create()` e
 ceder a CPU com `task_yield()`. As tarefas compartilham memória e executam no

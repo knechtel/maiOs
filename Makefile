@@ -99,7 +99,7 @@ MAIOS_CPPFLAGS = -Iinclude -Isrc/kernel -Isrc/net -Isrc/fs -Isrc/linux -Isrc/pac
 KERNEL_OBJECTS = \
     $(OBJ_DIR)/arch/x86_64/boot.o $(OBJ_DIR)/arch/x86_64/ap_trampoline.o \
     $(OBJ_DIR)/kernel/scheduler.o $(OBJ_DIR)/kernel/memory.o $(OBJ_DIR)/kernel/platform_power.o \
-    $(OBJ_DIR)/kernel/apic.o $(OBJ_DIR)/kernel/acpi.o $(OBJ_DIR)/kernel/smp.o $(OBJ_DIR)/kernel/klock.o $(OBJ_DIR)/kernel/percpu.o $(OBJ_DIR)/kernel/tlb.o $(OBJ_DIR)/kernel/fslock.o \
+    $(OBJ_DIR)/kernel/apic.o $(OBJ_DIR)/kernel/acpi.o $(OBJ_DIR)/kernel/smp.o $(OBJ_DIR)/kernel/klock.o $(OBJ_DIR)/kernel/percpu.o $(OBJ_DIR)/kernel/tlb.o $(OBJ_DIR)/kernel/fslock.o $(OBJ_DIR)/kernel/ioapic.o \
     $(CPYTHON_KERNEL_OBJECT) \
     $(OBJ_DIR)/linux/linux_compat.o $(OBJ_DIR)/linux/linux_socket.o $(OBJ_DIR)/linux/linux_pty.o \
     $(OBJ_DIR)/linux/linux_memfd.o $(OBJ_DIR)/linux/linux_tmpfs.o $(OBJ_DIR)/linux/linux_elf.o \
@@ -108,7 +108,7 @@ KERNEL_OBJECTS = \
     $(OBJ_DIR)/packages/gitpack.o \
     $(OBJ_DIR)/ui/terminal_auth.o $(OBJ_DIR)/ui/login_screen.o $(OBJ_DIR)/ui/desktop_theme.o \
     $(OBJ_DIR)/fs/ext4.o $(OBJ_DIR)/fs/virtio_blk.o \
-    $(OBJ_DIR)/net/e1000.o $(OBJ_DIR)/net/net.o $(OBJ_DIR)/net/netsock.o \
+    $(OBJ_DIR)/net/e1000.o $(OBJ_DIR)/net/net.o $(OBJ_DIR)/net/netsock.o $(OBJ_DIR)/net/netthread.o \
     $(OBJ_DIR)/net/https.o $(OBJ_DIR)/net/https_roots.o \
     $(DROPBEAR_OBJECT) $(SSH_SHELL_OBJECT) \
     $(ZSTD_OBJECT) $(OBJ_DIR)/kernel/freestanding.o $(BEARSSL_LIBRARY)

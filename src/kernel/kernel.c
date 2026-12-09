@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include "ext4.h"
 #include "virtio_blk.h"
+#include "netthread.h"
 #include "e1000.h"
 #include "net.h"
 #include "gitpack.h"
@@ -5435,6 +5436,21 @@ static void print_cpu_summary(void)
                                    : "% do tempo com pedido no dispositivo (polling)\n");
     uint64_t block_writes, flushes, room_flushes, write_requests;
     ext4_cache_stats(&block_writes, &flushes, &room_flushes, &write_requests);
+    uint64_t net_interrupts, net_rounds;
+    int net_irq;
+    net_thread_stats(&net_interrupts, &net_rounds, &net_irq);
+    print("  Rede: ");
+    print_u32((uint32_t)net_rounds);
+    print(" passadas da tarefa de rede, ");
+    print_u32((uint32_t)net_interrupts);
+    print(net_irq ? " interrupcoes (IOAPIC)\n" : " interrupcoes (sem IOAPIC: a cada tick)\n");
+    uint64_t io_woken, io_timed_out;
+    io_event_stats(&io_woken, &io_timed_out);
+    print("  Esperas de E/S (poll, epoll, sockets, eventfd): ");
+    print_u32((uint32_t)io_woken);
+    print(" acordadas por evento, ");
+    print_u32((uint32_t)io_timed_out);
+    print(" pelo tick\n");
     print("  Cache ext4: ");
     print_u32((uint32_t)block_writes);
     print(" blocos escritos, ");
@@ -5522,6 +5538,7 @@ void kernel_main(uint32_t boot_magic_value, uint32_t boot_info_address)
     }
     scheduler_init();
     smp_init(boot_magic_value, boot_info_address);
+    if (network_stack_ready) net_thread_start();
     initialize_realtime();
     print_cpu_summary();
     print("Preparando autenticacao...\n");

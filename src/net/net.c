@@ -326,7 +326,7 @@ static void net_poll_frames(int poll_keyboard)
         if (maios_poll_keyboard_interrupt()) interrupt_pending = 1;
     }
     uint8_t frame[ETH_FRAME_MAX];
-    for(uint8_t i=0;i<8;i++){
+    for(uint8_t i=0;i<64;i++){
         int length=e1000_receive(frame,sizeof(frame));
         if(length==0)break;
         if(length<0)continue;

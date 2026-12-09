@@ -11,6 +11,34 @@
 
 #define MADT_LOCAL_APIC 0u
 #define MADT_LOCAL_X2APIC 9u
+#define MADT_IO_APIC 1u
+#define MADT_SOURCE_OVERRIDE 2u
+#define OVERRIDE_LIMIT 16u
+
+/* Primeiro IOAPIC e redirecionamentos de IRQ legados (ISA/PCI -> GSI), lidos
+ * junto com as CPUs. */
+static uint32_t ioapic_address, ioapic_gsi_base;
+static struct { uint8_t irq; uint16_t flags; uint32_t gsi; } overrides[OVERRIDE_LIMIT];
+static unsigned int override_count;
+
+int acpi_ioapic(uint32_t *address, uint32_t *gsi_base)
+{
+    if (!ioapic_address) return 0;
+    *address = ioapic_address;
+    *gsi_base = ioapic_gsi_base;
+    return 1;
+}
+
+uint32_t acpi_irq_to_gsi(uint8_t irq, uint16_t *flags)
+{
+    for (unsigned int i = 0; i < override_count; ++i)
+        if (overrides[i].irq == irq) {
+            *flags = overrides[i].flags;
+            return overrides[i].gsi;
+        }
+    *flags = 0;
+    return irq;
+}
 #define MADT_CPU_ENABLED 1u
 #define MADT_CPU_ONLINE_CAPABLE 2u
 
@@ -140,12 +168,22 @@ unsigned int acpi_madt_cpus(uint32_t boot_magic, uint32_t boot_info,
     unsigned int count = 0;
     const uint8_t *cursor = (const uint8_t *)madt + sizeof(*madt) + 8; /* LAPIC addr + flags */
     const uint8_t *end = (const uint8_t *)madt + madt->length;
-    while (cursor + 2 <= end && count < capacity) {
+    override_count = 0;
+    while (cursor + 2 <= end) {
         uint8_t type = cursor[0], length = cursor[1];
         if (length < 2 || cursor + length > end) break;
         uint32_t apic_id = 0, flags = 0;
         int processor = 0;
-        if (type == MADT_LOCAL_APIC && length >= 8) {
+        if (type == MADT_IO_APIC && length >= 12 && !ioapic_address) {
+            __builtin_memcpy(&ioapic_address, cursor + 4, 4);
+            __builtin_memcpy(&ioapic_gsi_base, cursor + 8, 4);
+        } else if (type == MADT_SOURCE_OVERRIDE && length >= 10 &&
+                   override_count < OVERRIDE_LIMIT) {
+            overrides[override_count].irq = cursor[3];
+            __builtin_memcpy(&overrides[override_count].gsi, cursor + 4, 4);
+            __builtin_memcpy(&overrides[override_count].flags, cursor + 8, 2);
+            ++override_count;
+        } else if (type == MADT_LOCAL_APIC && length >= 8) {
             apic_id = cursor[3];
             __builtin_memcpy(&flags, cursor + 4, 4);
             processor = 1;
@@ -154,7 +192,8 @@ unsigned int acpi_madt_cpus(uint32_t boot_magic, uint32_t boot_info,
             __builtin_memcpy(&flags, cursor + 8, 4);
             processor = 1;
         }
-        if (processor && (flags & (MADT_CPU_ENABLED | MADT_CPU_ONLINE_CAPABLE))) {
+        if (processor && count < capacity &&
+            (flags & (MADT_CPU_ENABLED | MADT_CPU_ONLINE_CAPABLE))) {
             int duplicate = 0;
             for (unsigned int i = 0; i < count; ++i) duplicate |= apic_ids[i] == apic_id;
             if (!duplicate) apic_ids[count++] = apic_id;

@@ -310,6 +310,7 @@ static int64_t epoll_wait_linux(uint64_t epfd, uint64_t output, uint64_t maximum
     uint64_t start = scheduler_ticks();
     uint64_t timeout_ticks = timeout_ms < 0 ? UINT64_MAX : ((uint64_t)timeout_ms + 9u) / 10u;
     for (;;) {
+        uint32_t seen = io_event_generation();
         linux_epoll_event_t ready_events[EPOLL_WATCH_COUNT];
         unsigned int count = 0;
         linux_epoll_t *epoll = &epolls[index];
@@ -326,7 +327,10 @@ static int64_t epoll_wait_linux(uint64_t epfd, uint64_t output, uint64_t maximum
         }
         if (!timeout_ticks || (timeout_ticks != UINT64_MAX &&
             scheduler_ticks() - start >= timeout_ticks)) return 0;
-        task_sleep_one_tick();
+        /* Dorme até um evento de E/S (ou um tick, para fontes que não avisam
+         * e para o prazo); o valor lido antes da varredura evita perder um
+         * evento que chegou no meio dela. */
+        (void)io_event_wait(seen, scheduler_ticks() + 1u);
     }
 }
 
@@ -440,9 +444,13 @@ static int64_t eventfd_io(int index, uint64_t address, uint64_t size, int write)
         if (increment == UINT64_MAX) return -22;
         if (increment > UINT64_MAX - 1u - value) return -11;
         eventfds[index].value += increment;
+        io_event_signal();
     } else {
         while (!value && !eventfds[index].nonblock && eventfds[index].used) {
-            kernel_lock_wait_interrupt();
+            uint32_t seen = io_event_generation();
+            value = eventfds[index].value;
+            if (value) break;
+            io_event_wait(seen, scheduler_ticks() + 1u);
             value = eventfds[index].value;
         }
         if (!eventfds[index].used) return -LINUX_EBADF;
@@ -668,6 +676,11 @@ static int64_t linux_fork_process(uint64_t *saved_registers, uint64_t child_stac
 {
     unsigned int parent_task = task_current_id();
     if (parent_task >= MAIOS_TASK_LIMIT) return -11;
+    /* O fs lock vem antes de criar o filho: copiar as tabelas de arquivos
+     * (linux_fs_process_fork) pode esperar por ele, e a criança já estaria
+     * pronta para rodar em outra CPU sem seus descritores. Solto antes da
+     * espera do vfork, porque o execve do filho precisa dele. */
+    fs_lock_enter();
     scheduler_critical_enter();
     unsigned int slot;
     for (slot = 1; slot < MAIOS_TASK_LIMIT; ++slot) {
@@ -676,11 +689,13 @@ static int64_t linux_fork_process(uint64_t *saved_registers, uint64_t child_stac
     }
     if (slot == MAIOS_TASK_LIMIT) {
         scheduler_critical_leave();
+        fs_lock_leave();
         return -11;
     }
     uint64_t child_address_space;
     if (!memory_clone_address_space(&child_address_space)) {
         scheduler_critical_leave();
+        fs_lock_leave();
         return -12;
     }
     uint64_t registers[15];
@@ -698,6 +713,7 @@ static int64_t linux_fork_process(uint64_t *saved_registers, uint64_t child_stac
     if (child_task < 0) {
         memory_destroy_address_space(child_address_space);
         scheduler_critical_leave();
+        fs_lock_leave();
         return -11;
     }
     syscall_cpus[child_task].kernel_rsp = child_kernel_stack;
@@ -728,6 +744,7 @@ static int64_t linux_fork_process(uint64_t *saved_registers, uint64_t child_stac
     epoll_process_fork(parent_task, (unsigned int)child_task);
     linux_pty_process_fork(parent_task, (unsigned int)child_task);
     scheduler_critical_leave();
+        fs_lock_leave();
     if (wait_for_exec) {
         linux_process_t *child = &linux_processes[child_task];
         volatile uint64_t *generation = &child->vfork_generation;
@@ -985,6 +1002,20 @@ static void linux_report_exception(const char *kind, uint64_t vector, uint64_t e
     maios_linux_console_write(error_label, sizeof(error_label) - 1);
     linux_print_hex64(error);
     maios_linux_console_write(suffix, sizeof(suffix) - 1);
+    /* Cópia na serial: com uma janela gráfica por cima, o terminal some. */
+    linux_trace_write("maiOS: excecao ", 15);
+    linux_trace_write(kind, __builtin_strlen(kind));
+    linux_trace_write(" pid=0x", 7);
+    linux_trace_hex64(task_current_id());
+    linux_trace_write(" vetor=0x", 9);
+    linux_trace_hex64(vector);
+    linux_trace_write(" RIP=0x", 7);
+    linux_trace_hex64(rip);
+    linux_trace_write(" CR2=0x", 7);
+    linux_trace_hex64(address);
+    linux_trace_write(" erro=0x", 8);
+    linux_trace_hex64(error);
+    linux_trace_write("\n", 1);
 }
 
 void linux_report_user_exception(uint64_t vector, uint64_t error, uint64_t rip,
@@ -1185,6 +1216,80 @@ static int64_t linux_close_any(uint64_t fd)
     if (linux_socket_fd_valid(fd)) return linux_socket_close(fd);
     if (linux_pty_fd_valid(fd)) return linux_pty_close(fd);
     return linux_fs_close(fd);
+}
+
+/* Corpo do mmap depois de validar os argumentos. Para arquivos, quem chama
+ * segura o fs lock: mapear o arquivo pode esperar por ele (soltando o kernel
+ * lock), e outra thread do processo escolheria a mesma faixa livre. */
+static int64_t linux_mmap(unsigned int task_id, uint64_t a1, uint64_t a3, uint64_t a4,
+                          uint64_t a5, uint64_t a6, uint64_t length, uint64_t ceiling,
+                          int anonymous, int shared_memfd)
+{
+    const uint64_t map_fixed = 0x10u, map_fixed_noreplace = 0x100000u;
+    uint64_t address = a1;
+    if (address < MAIOS_USER_BASE || address >= ceiling || (address & 4095u)) {
+        if (a4 & (map_fixed | map_fixed_noreplace)) return -22;
+        address = linux_vm_layout(task_id)->mmap_cursor;
+    }
+    if (a4 & (map_fixed | map_fixed_noreplace)) {
+        if (address > ceiling || length > ceiling - address) return -12;
+        uint64_t page = address;
+        while (page < address + length && !memory_user_page_mapped(page)) page += 4096u;
+        if (page < address + length) {
+            if (a4 & map_fixed_noreplace) return -17;
+            memory_unmap_user(address, (size_t)length);
+        }
+    }
+    for (;;) {
+        if (address > ceiling || length > ceiling - address) return -12;
+        uint64_t page = address;
+        while (page < address + length && !memory_user_page_mapped(page))
+            page += 4096u;
+        if (page == address + length) break;
+        address = page + 4096u;
+    }
+    uint64_t mapped = address;
+    int cached_file = 0;
+    if (!anonymous && !shared_memfd && !linux_memfd_fd_valid(a5)) {
+        /* Read-only ext4 files come from the page cache, mapped copy-on-write. */
+        int64_t result = linux_fs_map_file_cow(a5, a6, address, length, (a3 & 2u) != 0);
+        if (result < 0) return result;
+        cached_file = result == 1;
+    }
+    if (cached_file) {
+        /* already mapped */
+    } else if (anonymous) {
+        /* Physical pages arrive on first touch (memory_protect_user only
+         * records the permissions of untouched reserved pages): thread
+         * stacks and allocator arenas are mostly never used. */
+        if (!memory_reserve_user(address, (size_t)length)) return -12;
+        if (a3) (void)memory_protect_user(address, (size_t)length, (int)a3);
+    } else if (shared_memfd) {
+        int64_t result = linux_memfd_map_shared(a5, a6, address, length,
+                                                 (a3 & 2u) != 0);
+        if (result < 0) return result;
+    } else {
+        for (uint64_t page = address; page < address + length; page += 4096u) {
+            uint64_t physical = memory_alloc_page();
+            if (!physical || !memory_map_user_page(page, physical, (a3 & 2u) != 0)) {
+                if (physical) memory_free_page(physical);
+                uint64_t count = page - mapped;
+                if (count) memory_unmap_user(mapped, (size_t)count);
+                return -12;
+            }
+        }
+    }
+    linux_vm_layout(task_id)->mmap_cursor = address + length;
+    if (!anonymous && !shared_memfd && !cached_file) {
+        int64_t mapped_file = linux_memfd_fd_valid(a5)
+            ? linux_memfd_copy_mapping(a5, a6, address, length)
+            : linux_fs_map_file(a5, a6, address, length);
+        if (mapped_file < 0) {
+            memory_unmap_user(address, (size_t)length);
+            return mapped_file;
+        }
+    }
+    return (int64_t)address;
 }
 
 static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers);
@@ -1448,6 +1553,7 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
         }
         uint64_t start_ticks = scheduler_ticks();
         for (;;) {
+            uint32_t seen = io_event_generation();
             uint64_t ready = 0;
             for (uint64_t i = 0; i < a2; ++i) {
                 linux_pollfd_t item;
@@ -1467,7 +1573,7 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
             if (ready || timeout_ticks == 0) return (int64_t)ready;
             if (timeout_ticks != UINT64_MAX &&
                 scheduler_ticks() - start_ticks >= timeout_ticks) return 0;
-            task_sleep_one_tick();
+            (void)io_event_wait(seen, scheduler_ticks() + 1u);
         }
     }
     if (nr == 19) return linux_readv(a1, a2, a3);
@@ -1563,6 +1669,7 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
         if (child_fs && (child_fs < MAIOS_USER_BASE || child_fs >= MAIOS_USER_LIMIT ||
                          !memory_user_page_mapped(child_fs))) return -14;
         uint64_t child_gs = rdmsr64(MSR_KERNEL_GS_BASE);
+        fs_lock_enter(); /* ver linux_fork_process */
         scheduler_critical_enter();
         unsigned int slot = 0;
         /* Reserve an unused CPU context; task creation chooses the same free slot. */
@@ -1571,6 +1678,7 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
         }
         if (slot == MAIOS_TASK_LIMIT) {
             scheduler_critical_leave();
+            fs_lock_leave();
             static unsigned int reported;
             linux_report_limit("tarefas para novas threads (MAIOS_TASK_LIMIT)", &reported);
             linux_trace_thread_clone(a1, -11);
@@ -1580,6 +1688,7 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
         if (((a1 & clone_parent_settid) && !memory_copy_to_user(a3, &value, sizeof(value))) ||
             ((a1 & clone_child_settid) && !memory_copy_to_user(a4, &value, sizeof(value)))) {
             scheduler_critical_leave();
+            fs_lock_leave();
             return -14;
         }
         uint64_t child_kstack = (uint64_t)(uintptr_t)
@@ -1590,6 +1699,7 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
             memory_current_address_space());
         if (tid < 0) {
             scheduler_critical_leave();
+            fs_lock_leave();
             linux_trace_thread_clone(a1, -11);
             return -11;
         }
@@ -1608,6 +1718,7 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
         linux_process_pids[tid] = linux_process_pids[task_current_id()];
         linux_thread_clear_tid[tid] = a1 & clone_child_cleartid ? a4 : 0;
         scheduler_critical_leave();
+            fs_lock_leave();
         linux_trace_thread_clone(a1, (int64_t)tid + 1);
         return (int64_t)tid + 1;
     }
@@ -1681,10 +1792,10 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
     }
     if (nr == 131) return 0; /* sigaltstack */
     if (nr == 96 || nr == 201) { /* gettimeofday / time */
-        uint64_t ticks = scheduler_ticks();
+        uint64_t ns = scheduler_time_ns();
         int64_t time[2] = {
-            maios_realtime_offset() + (int64_t)(ticks / 100u),
-            (int64_t)(ticks % 100u) * 10000
+            maios_realtime_offset() + (int64_t)(ns / 1000000000u),
+            (int64_t)(ns % 1000000000u / 1000u)
         };
         if (nr == 201) {
             if (a1 && !memory_copy_to_user(a1, time, sizeof(time[0]))) return -14;
@@ -1695,12 +1806,14 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
         if (a2 && !memory_copy_to_user(a2, zone, sizeof(zone))) return -14;
         return 0;
     }
-    if (nr == 228) { /* clock_gettime from the 100 Hz PIT */
+    if (nr == 228) { /* clock_gettime: resolução de nanossegundos pelo TSC */
         struct { int64_t seconds, nanoseconds; } time;
-        uint64_t ticks = scheduler_ticks();
-        time.seconds = (int64_t)(ticks / 100u);
+        /* Com 10 ms de resolução (o tick), o Firefox via o tempo andar aos
+         * saltos e calculava esperas e timers grosseiros. */
+        uint64_t ns = scheduler_time_ns();
+        time.seconds = (int64_t)(ns / 1000000000u);
         if (a1 == 0) time.seconds += maios_realtime_offset();
-        time.nanoseconds = (int64_t)(ticks % 100u) * 10000000;
+        time.nanoseconds = (int64_t)(ns % 1000000000u);
         return memory_copy_to_user(a2, &time, sizeof(time)) ? 0 : -14;
     }
     if (nr == 302 || nr == 97) { /* prlimit64 / getrlimit */
@@ -1992,7 +2105,6 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
     }
     if (nr == 9) { /* mmap: anonymous, private file-backed, or shared memfd */
         const uint64_t map_shared = 0x01u, map_private = 0x02u, map_anonymous = 0x20u;
-        const uint64_t map_fixed = 0x10u, map_fixed_noreplace = 0x100000u;
         int anonymous = (a4 & map_anonymous) != 0;
         int shared_memfd = !anonymous && (a4 & map_shared) && linux_memfd_fd_valid(a5);
         if (!a2 || (!!(a4 & map_private) == !!(a4 & map_shared)) ||
@@ -2001,70 +2113,11 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
         if (a2 > SIZE_MAX - 4095u) return -22;
         uint64_t length = (a2 + 4095u) & ~4095ull;
         uint64_t ceiling = MAIOS_USER_LIMIT - 16u * 1024u * 1024u;
-        uint64_t address = a1;
-        if (address < MAIOS_USER_BASE || address >= ceiling || (address & 4095u)) {
-            if (a4 & (map_fixed | map_fixed_noreplace)) return -22;
-            address = linux_vm_layout(task_id)->mmap_cursor;
-        }
-        if (a4 & (map_fixed | map_fixed_noreplace)) {
-            if (address > ceiling || length > ceiling - address) return -12;
-            uint64_t page = address;
-            while (page < address + length && !memory_user_page_mapped(page)) page += 4096u;
-            if (page < address + length) {
-                if (a4 & map_fixed_noreplace) return -17;
-                memory_unmap_user(address, (size_t)length);
-            }
-        }
-        for (;;) {
-            if (address > ceiling || length > ceiling - address) return -12;
-            uint64_t page = address;
-            while (page < address + length && !memory_user_page_mapped(page))
-                page += 4096u;
-            if (page == address + length) break;
-            address = page + 4096u;
-        }
-        uint64_t mapped = address;
-        int cached_file = 0;
-        if (!anonymous && !shared_memfd && !linux_memfd_fd_valid(a5)) {
-            /* Read-only ext4 files come from the page cache, mapped copy-on-write. */
-            int64_t result = linux_fs_map_file_cow(a5, a6, address, length, (a3 & 2u) != 0);
-            if (result < 0) return result;
-            cached_file = result == 1;
-        }
-        if (cached_file) {
-            /* already mapped */
-        } else if (anonymous) {
-            /* Physical pages arrive on first touch (memory_protect_user only
-             * records the permissions of untouched reserved pages): thread
-             * stacks and allocator arenas are mostly never used. */
-            if (!memory_reserve_user(address, (size_t)length)) return -12;
-            if (a3) (void)memory_protect_user(address, (size_t)length, (int)a3);
-        } else if (shared_memfd) {
-            int64_t result = linux_memfd_map_shared(a5, a6, address, length,
-                                                     (a3 & 2u) != 0);
-            if (result < 0) return result;
-        } else {
-            for (uint64_t page = address; page < address + length; page += 4096u) {
-                uint64_t physical = memory_alloc_page();
-                if (!physical || !memory_map_user_page(page, physical, (a3 & 2u) != 0)) {
-                    if (physical) memory_free_page(physical);
-                    uint64_t count = page - mapped;
-                    if (count) memory_unmap_user(mapped, (size_t)count);
-                    return -12;
-                }
-            }
-        }
-        linux_vm_layout(task_id)->mmap_cursor = address + length;
-        if (!anonymous && !shared_memfd && !cached_file) {
-            int64_t mapped_file = linux_memfd_fd_valid(a5)
-                ? linux_memfd_copy_mapping(a5, a6, address, length)
-                : linux_fs_map_file(a5, a6, address, length);
-            if (mapped_file < 0) {
-                memory_unmap_user(address, (size_t)length);
-                return mapped_file;
-            }
-        }
-        return (int64_t)address;
+        if (!anonymous) fs_lock_enter();
+        int64_t result = linux_mmap(task_id, a1, a3, a4, a5, a6, length, ceiling,
+                                    anonymous, shared_memfd);
+        if (!anonymous) fs_lock_leave();
+        return result;
     }
     if (nr == 10) { /* mprotect */
         if (a2 > SIZE_MAX - 4095u || !a2) return -22;
