@@ -7,7 +7,36 @@ O mapa do kernel segue ABNT2, com Shift, Caps Lock e AltGr (Alt direito).
 `make run` passa `-k pt-br` ao QEMU. O terminal VGA ainda não oferece suporte
 Unicode geral para acentos.
 
-O escalonador usa o PIT a 100 Hz para alternar tarefas de kernel em uma CPU.
+O escalonador alterna tarefas a 100 Hz usando o LAPIC timer, calibrado pelo
+canal 2 do PIT (sem LAPIC, volta ao PIT no IRQ0). O relógio (`scheduler_ticks`,
+também usado por `clock_gettime`) vem do TSC, calibrado no mesmo canal: contar
+interrupções perdia ticks sempre que a CPU 0 ficava com interrupções desligadas. No boot, o kernel lê a MADT
+(ACPI) e acorda os demais núcleos com INIT/SIPI/SIPI: cada AP entra em long
+mode pelo trampolim em `0x8000`, carrega o próprio TSS, liga o LAPIC timer e
+passa a rodar o escalonador. Sem tarefa pronta, a CPU fica num laço ocioso
+em `hlt`.
+
+A exclusão mútua é um "big kernel lock" (`src/kernel/klock.c`, ticket lock
+recursivo): código de kernel (tarefas de kernel, syscalls, falhas de página)
+roda com o lock, e só código de usuário das aplicações Linux roda em paralelo
+nos vários núcleos, inclusive threads do mesmo processo ao mesmo tempo.
+Quando uma tarefa fica pronta, uma CPU ociosa é acordada por IPI; quando
+tabelas de página mudam, `src/kernel/tlb.c` invalida o TLB das outras CPUs
+que usam aquele espaço de endereçamento (TLB shootdown). O estado de cada
+CPU fica em `src/kernel/percpu.c`, e o kernel identifica a CPU pelo
+registrador TR.
+
+Arquivos têm um lock próprio (`src/kernel/fslock.c`): um mutex recursivo, por
+tarefa, que protege linux_fs, ext4 e virtio-blk. Com ele, a espera pelo disco
+solta o kernel lock: a tarefa gira ~100 µs e depois dorme até a interrupção
+MSI-X do virtio-blk (vetor `0xF2`) avisar que o pedido terminou, enquanto as
+outras CPUs seguem rodando o resto do kernel. Quem precisa de arquivos nesse
+meio-tempo dorme esperando o fs lock. Antes, cada escrita (vários
+milissegundos no QEMU) parava as quatro CPUs.
+
+O comando `about` mostra a ocupação, as trocas de tarefa, os IPIs e o tempo
+esperando o kernel lock de cada CPU, além dos pedidos ao disco e do cache de
+escrita do ext4; `make run QEMU_SMP=N` escolhe quantas CPUs a VM tem (padrão 4).
 `parallel` inicia duas tarefas de cálculo concorrentes e `tasks` mostra quantas
 continuam ativas. Código do kernel pode criar tarefas com `task_create()` e
 ceder a CPU com `task_yield()`. As tarefas compartilham memória e executam no
@@ -242,8 +271,13 @@ admin, mantenha os apps e middlewares padrão do projeto, rode
 O driver suporta até 256 grupos ext4 com blocos de 1024 bytes. Ele não suporta
 journal, extents, checksums ou partições. A navegação por diretórios é limitada
 a 16 níveis. A imagem criada pelo Makefile desativa journal, extents e checksums.
-O driver usa um cache de leitura de 256 KiB; gravações vão ao disco e invalidam
-o bloco correspondente no cache.
+O driver usa um cache de blocos de 4 MiB com escrita adiada: gravações só
+marcam o bloco como sujo, e no fim de cada operação de arquivos (quando o fs
+lock é solto) os blocos sujos vão ao disco em ordem, com blocos contíguos
+juntados num pedido só (até 32 KiB). Alocar um bloco escrevia bitmap,
+descritor de grupo, superbloco, inode e dados em pedidos separados; agora cada
+bloco vai uma vez por operação. Arquivos Linux abertos para escrita guardam o
+trecho alterado e regravam só esses blocos no `fsync`/`close`.
 Sem journal, uma queda de energia durante a gravação pode corromper metadados.
 Evite montar a imagem simultaneamente no Linux e no QEMU.
 
@@ -314,8 +348,8 @@ Os módulos C agrupados em `src/` seguem o subsistema responsável por eles.
 - `src/packages/` reúne o gerenciador de pacotes e a integração com os repositórios do Arch.
 - `src/ui/` reúne a tela de login e a autenticação local.
 
-- `src/kernel/` reúne o ponto de entrada do kernel, o escalonador, a memória, o controle de energia e a libc freestanding.
-- `src/arch/x86_64/` reúne o código de boot, os linker scripts e o `grub.cfg`.
+- `src/kernel/` reúne o ponto de entrada do kernel, o escalonador, a memória, o LAPIC/timer (`apic.c`), a leitura da MADT (`acpi.c`), a partida dos APs (`smp.c`), o lock global (`klock.c`), os dados por CPU (`percpu.c`), o TLB shootdown (`tlb.c`), o controle de energia e a libc freestanding.
+- `src/arch/x86_64/` reúne o código de boot, o trampolim dos APs (`ap_trampoline.s`), os linker scripts e o `grub.cfg`.
 - `include/` reúne os cabeçalhos públicos (`net.h`, `ext4.h`, `virtio_blk.h`, `scheduler.h`)
   usados também pelos ports em `third_party/`.
 - `images/` guarda as imagens de disco ext4 (não versionadas).
