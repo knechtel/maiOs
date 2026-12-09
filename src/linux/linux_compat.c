@@ -92,6 +92,22 @@ static linux_vm_layout_t *linux_vm_layout(unsigned int task)
     return &linux_vm_layouts[pid ? pid - 1 : task];
 }
 static uint32_t terminal_lflag = 0x0au; /* ECHO | ICANON */
+static uint32_t terminal_iflag = 0x500u; /* ICRNL | IXON */
+extern int maios_linux_console_read_char(void);
+
+/* The Enter key is a carriage return, as on a real terminal; like Linux, the
+ * tty turns it into '\n' only while ICRNL is set. Raw-mode programs (nano)
+ * clear ICRNL and expect '\r': '\n' would be Ctrl+J. */
+static int console_input_char(void)
+{
+    for (;;) {
+        int ch = maios_linux_console_read_char();
+        if (ch == '\n') ch = '\r';
+        if (ch == '\r' && (terminal_iflag & 0x80u)) continue;      /* IGNCR */
+        if (ch == '\r' && (terminal_iflag & 0x100u)) ch = '\n';   /* ICRNL */
+        return ch;
+    }
+}
 static uint8_t canonical_line[1024];
 static size_t canonical_length, canonical_offset;
 static void wrmsr64(uint32_t msr, uint64_t value);
@@ -658,6 +674,7 @@ void linux_process_reset(void)
         linux_pending_signals[i] = (linux_pending_signal_t){0};
     }
     terminal_lflag = 0x0au;
+    terminal_iflag = 0x500u;
     canonical_length = canonical_offset = 0;
     maios_linux_console_reset();
     wrmsr64(MSR_FS_BASE, 0);
@@ -1101,7 +1118,7 @@ static int64_t linux_readv(uint64_t fd, uint64_t vector, uint64_t count)
             received = linux_fs_read(fd, item.base, item.length, 0, 0);
         else {
             if (!item.length) continue;
-            char byte = (char)maios_linux_console_read_char();
+            char byte = (char)console_input_char();
             received = memory_copy_to_user(item.base, &byte, 1) ? 1 : -14;
         }
         if (received < 0) return total ? total : received;
@@ -2156,7 +2173,7 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
         if (linux_socket_fd_valid(a1)) return linux_socket_ioctl(a1, a2, a3);
         if (a1 > 2) return -LINUX_EBADF;
         if (a2 == 0x5401u || a2 == 0x802c542au) { /* TCGETS / TCGETS2 */
-            linux_kernel_termios_t termios = { .iflag = 0x500u, .oflag = 0x5u,
+            linux_kernel_termios_t termios = { .iflag = terminal_iflag, .oflag = 0x5u,
                 .cflag = 0xbfu, .lflag = terminal_lflag };
             termios.cc[0] = 3;  /* VINTR */
             termios.cc[1] = 28; /* VQUIT */
@@ -2186,9 +2203,11 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
                 linux_kernel_termios2_t termios2;
                 if (!memory_copy_from_user(&termios2, a3, sizeof(termios2))) return -14;
                 terminal_lflag = termios2.lflag;
+                terminal_iflag = termios2.iflag;
             } else {
                 if (!memory_copy_from_user(&termios, a3, sizeof(termios))) return -14;
                 terminal_lflag = termios.lflag;
+                terminal_iflag = termios.iflag;
             }
             maios_linux_console_set_echo((terminal_lflag & 0x8u) != 0);
             if (!(terminal_lflag & 0x2u)) canonical_length = canonical_offset = 0;
@@ -2234,14 +2253,14 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
         if (a1 != 0) return -LINUX_EBADF;
         if (!a3) return 0;
         if (!(terminal_lflag & 0x2u)) {
-            int ch = maios_linux_console_read_char();
+            int ch = console_input_char();
             char c = (char)ch;
             return memory_copy_to_user(a2, &c, 1) ? 1 : -14;
         }
         if (canonical_offset >= canonical_length) {
             canonical_length = canonical_offset = 0;
             while (canonical_length < sizeof(canonical_line)) {
-                char c = (char)maios_linux_console_read_char();
+                char c = (char)console_input_char();
                 if (c == '\b' || c == 0x7f) {
                     if (canonical_length) --canonical_length;
                     continue;

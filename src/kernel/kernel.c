@@ -54,6 +54,10 @@ static int serial_console_ready;
 static uint8_t linux_console_batch;
 static uint8_t linux_console_echo = 1;
 static uint8_t ansi_state, ansi_private, ansi_param_count, ansi_param_index;
+/* VT100 "pending wrap": a Linux program that writes the last column leaves the
+ * cursor there; the line only breaks when the next printable character comes.
+ * ncurses (terminfo xenl) counts on it and positions relative to that column. */
+static uint8_t linux_wrap_pending;
 static uint8_t ansi_string_escape, linux_application_cursor_keys;
 static uint16_t ansi_params[4], saved_cursor_x, saved_cursor_y;
 static size_t ansi_scroll_top, ansi_scroll_bottom = 24;
@@ -332,7 +336,8 @@ static int network_command_conflicts_with_server(const char *command)
            starts_with(command, "tcp ") || starts_with(command, "git ") ||
            starts_with(command, "curl ") || starts_with(command, "https ") ||
            starts_with(command, "https-post ") || starts_with(command, "https-save ") ||
-           starts_with(command, "pacman -S ") || starts_with(command, "pacman -s ");
+           starts_with(command, "pacman -S") || starts_with(command, "pacman -s") ||
+           starts_with(command, "pacman -Qu");
 }
 
 int maios_python_read_char(void);
@@ -728,6 +733,7 @@ static void put_char(char c)
         while (!(inb(0x3FD) & 0x20) && --spins) { }
         if (spins) outb(0x3F8, (uint8_t)c);
     }
+    if (c == '\n' || c == '\r' || c == '\b') linux_wrap_pending = 0;
     if (c == '\n') {
         cursor_x = 0;
         ++cursor_y;
@@ -739,8 +745,16 @@ static void put_char(char c)
             VGA_MEMORY[cursor_y * VGA_WIDTH + cursor_x] = (uint16_t)((color << 8) | ' ');
         }
     } else {
+        if (linux_wrap_pending) {
+            linux_wrap_pending = 0;
+            cursor_x = 0;
+            ++cursor_y;
+            if (cursor_y == ansi_scroll_bottom + 1 || cursor_y >= VGA_HEIGHT)
+                scroll_screen();
+        }
         VGA_MEMORY[cursor_y * VGA_WIDTH + cursor_x] = (uint16_t)((color << 8) | (uint8_t)c);
-        if (++cursor_x == VGA_WIDTH) {
+        if (linux_console_batch && cursor_x + 1 == VGA_WIDTH) linux_wrap_pending = 1;
+        else if (++cursor_x == VGA_WIDTH) {
             cursor_x = 0;
             ++cursor_y;
         }
@@ -2893,6 +2907,19 @@ static void linux_console_put_utf8(unsigned char c)
         return;
     }
     if (linux_utf8_need) { linux_utf8_need = 0; put_char('?'); }
+    if (c < 0x20 || c == 0x7f) {
+        /* C0 controls move the cursor or do nothing; they never take a cell.
+         * ncurses sends SI/SO (character sets) after every attribute change. */
+        if (c == '\n' || c == '\r' || c == '\b') put_char((char)c);
+        else if (c == 0x0b || c == 0x0c) put_char('\n');
+        else if (c == '\t') {
+            linux_wrap_pending = 0;
+            cursor_x = (cursor_x + 8u) & ~(size_t)7;
+            if (cursor_x >= VGA_WIDTH) cursor_x = VGA_WIDTH - 1;
+            update_hardware_cursor();
+        }
+        return;
+    }
     if (c < 0x80) put_char((char)c);
     else if (c >= 0xC2 && c < 0xE0) { linux_utf8_value = c & 0x1Fu; linux_utf8_need = 1; }
     else if (c >= 0xE0 && c < 0xF0) { linux_utf8_value = c & 0x0Fu; linux_utf8_need = 2; }
@@ -2965,7 +2992,7 @@ static void linux_console_emit(char c)
         ansi_state = 0;
         return;
     }
-    if (c == 0x1b) ansi_state = 1;
+    if (c == 0x1b) { ansi_state = 1; linux_wrap_pending = 0; }
     else linux_console_put_utf8((unsigned char)c);
 }
 
@@ -3207,12 +3234,14 @@ static void show_file(const char *name)
 
 /* Set by vi: the program gets its own screen, and the shell screen comes
  * back when it exits (maios_linux_console_reset leaves the alternate screen). */
-static uint8_t run_linux_full_screen, linux_full_screen_pending;
+static uint8_t run_linux_full_screen, linux_full_screen_pending, run_linux_quiet;
 
 static void run_linux_file(char *command_arguments, const char *missing_message)
 {
     uint8_t full_screen = run_linux_full_screen;
+    uint8_t quiet = run_linux_quiet;
     run_linux_full_screen = 0;
+    run_linux_quiet = 0;
     if (background_ssh_running) {
         print("Use ssh-stop antes de iniciar outro executavel Linux.\n");
         return;
@@ -3280,15 +3309,60 @@ static void run_linux_file(char *command_arguments, const char *missing_message)
     /* linux_elf_run resets the console first, so the alternate screen is
        entered when the process starts (maios_linux_console_process_active). */
     if (full_screen && gui_desktop_active) linux_full_screen_pending = 1;
-    else print("Iniciando ELF64 Linux...\n");
+    else if (!quiet) print("Iniciando ELF64 Linux...\n");
     int status = linux_elf_run((const void *)(uintptr_t)first_page, size,
                                (const char *const *)arguments, argument_count);
     linux_full_screen_pending = 0;
     memory_reset_user(checkpoint);
     if (status < 0) print("ELF invalido, interpretador ausente ou recurso incompativel.\n");
-    else if (status || !full_screen) {
+    else if (status || (!full_screen && !quiet)) {
         print("Processo encerrado com codigo "); print_u32((uint32_t)status); put_char('\n');
     }
+}
+
+/* Unknown shell commands are looked up like a PATH (/usr/local/bin, /usr/bin,
+ * /bin), so programs installed with pacman run by name: "nano arquivo.txt". */
+static int run_from_path(const char *command)
+{
+    static const char *const directories[] = {"/usr/local/bin/", "/usr/bin/", "/bin/"};
+    size_t name_length = 0;
+    while (command[name_length] && command[name_length] != ' ') {
+        char c = command[name_length];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              c == '-' || c == '_' || c == '.' || c == '+')) return 0;
+        ++name_length;
+    }
+    if (!name_length || name_length > 63 || !disk_ready) return 0;
+    char original[1100];
+    if (!ext4_pwd(original, sizeof(original))) return 0;
+    char invocation[INPUT_SIZE + 32];
+    int found = 0;
+    for (size_t d = 0; d < sizeof(directories) / sizeof(directories[0]) && !found; ++d) {
+        size_t used = 0;
+        for (const char *p = directories[d]; *p; ++p) invocation[used++] = *p;
+        for (size_t i = 0; i < name_length; ++i) invocation[used++] = command[i];
+        invocation[used] = 0;
+        char directory[32];
+        size_t n = 0;
+        for (const char *p = directories[d]; *p; ++p) directory[n++] = *p;
+        directory[n] = 0;
+        if (!ext4_chdir(directory)) continue;
+        char leaf[64];
+        for (size_t i = 0; i < name_length; ++i) leaf[i] = command[i];
+        leaf[name_length] = 0;
+        int type = ext4_entry_type(leaf);
+        found = type == 1 || type == 3;
+        if (found) {
+            for (size_t i = name_length; command[i] && used + 1 < sizeof(invocation); ++i)
+                invocation[used++] = command[i];
+            invocation[used] = 0;
+        }
+    }
+    (void)ext4_chdir(original);
+    if (!found) return 0;
+    run_linux_quiet = 1;
+    run_linux_file(invocation, "Executavel ilegivel.\n");
+    return 1;
 }
 
 static void reboot(void)
@@ -3697,11 +3771,18 @@ static void show_help(void)
         "  git refs HOST REPO lista referencias remotas",
         "  git fetch HOST REPO REF ARQUIVO recebe o pack e faz checkout",
         "  git clone URL [DIRETORIO] clona um repositorio",
-        "  pacman -Q lista pacotes instalados",
+        "  pacman -Q[q] [NOME] lista pacotes instalados",
         "  pacman -Qi NOME consulta um pacote instalado",
-        "  pacman -S NOME instala pacote e dependencias do Arch",
+        "  pacman -Ql NOME lista os arquivos de um pacote",
+        "  pacman -Qo CAMINHO mostra o pacote dono do arquivo",
+        "  pacman -Qu lista atualizacoes disponiveis",
+        "  pacman -S NOME... instala pacotes e dependencias do Arch",
+        "  pacman -Ss TERMO busca nos repositorios core/extra",
+        "  pacman -Si NOME mostra informacoes do repositorio",
+        "  pacman -Syu atualiza todos os pacotes do Arch",
+        "  pacman -Sc | -Scc limpa o cache de pacotes",
         "  pacman -U ARQUIVO... instala pacotes locais em sequencia",
-        "  pacman -R NOME remove um pacote instalado",
+        "  pacman -R[dd] NOME... remove pacotes (dd ignora dependencias)",
         "  sqlite3 [ARQUIVO] abre o terminal SQL interativo",
         "  mkdir NOME cria um diretorio no disco",
         "  delete NOME apaga um diretorio e todo seu conteudo",
@@ -3982,6 +4063,7 @@ static void report_arch_install_error(void)
     }
     else if (error == ARCHREPO_ERROR_PACKAGE_INFO) print("leitura dos metadados .PKGINFO");
     else if (error == ARCHREPO_ERROR_REGISTER) print("registro do pacote na base local");
+    else if (error == ARCHREPO_ERROR_REMOVE_OLD) print("remocao dos arquivos da versao anterior");
     else print("desconhecida");
     put_char('.');put_char('\n');
 }
@@ -4006,6 +4088,288 @@ static int install_package_archive(const char *archive)
     else if (result == -3) print("O arquivo de destino ja existe em /apps.\n");
     else print("Falha ao instalar. Use .mpk, .pkg.tar ou .pkg.tar.zst.\n");
     return result == 1;
+}
+
+static void pacman_usage(void)
+{
+    print("Uso: pacman OPERACAO [ALVOS...]\n"
+          "  -Q [NOME] | -Qq | -Qi NOME | -Ql NOME | -Qo CAMINHO | -Qu\n"
+          "  -S NOME... | -Ss TERMO... | -Si NOME... | -Sy | -Syu | -Su | -Sc | -Scc\n"
+          "  -U ARQUIVO... | -R NOME... | -Rdd NOME... | -V\n");
+}
+
+static void pacman_query_missing(const char *name)
+{
+    print("erro: o pacote '"); print(name); print("' nao foi encontrado\n");
+}
+
+static void pacman_check_progress(const char *name)
+{
+    (void)name;
+    put_char('.');
+}
+
+static void pacman_print_size(uint32_t bytes)
+{
+    uint32_t tenths = (uint32_t)(((uint64_t)bytes * 10u) / (1024u * 1024u));
+    print_u32(tenths / 10u); put_char(','); print_u32(tenths % 10u); print(" MiB");
+}
+
+static void pacman_upgrade_system(int list_only)
+{
+    static archrepo_update_t updates[128];
+    if (!list_only) print(":: Iniciando atualizacao completa do sistema...\n");
+    print("Comparando pacotes instalados com core/extra");
+    int count = archrepo_check_updates(updates, sizeof(updates) / sizeof(updates[0]),
+                                       pacman_check_progress);
+    put_char('\n');
+    if (count < 0) {
+        if (net_https_last_error() != NET_HTTPS_ERROR_NONE) print_https_failure();
+        report_arch_install_error();
+        return;
+    }
+    if (count == 0) { print(list_only ? "Nenhuma atualizacao disponivel.\n" : " nada para fazer\n"); return; }
+    size_t shown = (size_t)count < sizeof(updates) / sizeof(updates[0]) ?
+                   (size_t)count : sizeof(updates) / sizeof(updates[0]);
+    uint32_t total = 0;
+    for (size_t i = 0; i < shown; ++i) {
+        print(updates[i].name); put_char(' '); print(updates[i].local_version);
+        print(" -> "); print(updates[i].remote_version); put_char('\n');
+        total += updates[i].download_size;
+    }
+    if (list_only) return;
+    print("Pacotes ("); print_u32((uint32_t)count); print(")  Tamanho total do download: ");
+    pacman_print_size(total); put_char('\n');
+    unsigned upgraded = 0;
+    for (size_t i = 0; i < shown; ++i) {
+        print(":: Atualizando "); print(updates[i].name); put_char('\n');
+        archpkg_set_progress_callback(report_arch_extract_progress);
+        int ok = archrepo_upgrade(updates[i].name, report_arch_download);
+        archpkg_set_progress_callback(0);
+        if (!ok) {
+            if (net_https_last_error() != NET_HTTPS_ERROR_NONE) print_https_failure();
+            report_arch_install_error();
+            print("Falha ao atualizar "); print(updates[i].name); print("; atualizacao interrompida.\n");
+            break;
+        }
+        ++upgraded;
+    }
+    print_u32(upgraded); print(" de "); print_u32((uint32_t)count); print(" pacotes atualizados.\n");
+}
+
+typedef struct {
+    pacman_package_t *installed;
+    int installed_count;
+    char **filters;
+    size_t filter_count;
+    unsigned shown;
+} pacman_search_view_t;
+
+static int pacman_contains_folded(const char *text, const char *term)
+{
+    for (; *text; ++text) {
+        size_t i = 0;
+        while (term[i] && text[i]) {
+            char a = text[i], b = term[i];
+            if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+            if (a != b) break;
+            ++i;
+        }
+        if (!term[i]) return 1;
+    }
+    return 0;
+}
+
+static void pacman_search_result(const char *repository, const char *name, const char *version,
+                                 const char *description, void *context)
+{
+    pacman_search_view_t *view = context;
+    for (size_t i = 0; i < view->filter_count; ++i)
+        if (!pacman_contains_folded(name, view->filters[i]) &&
+            !pacman_contains_folded(description, view->filters[i])) return;
+    ++view->shown;
+    print(repository); put_char('/'); print(name); put_char(' '); print(version);
+    for (int i = 0; i < view->installed_count; ++i) {
+        if (!streq(view->installed[i].name, name)) continue;
+        if (streq(view->installed[i].version, version)) print(" [instalado]");
+        else { print(" [instalado: "); print(view->installed[i].version); put_char(']'); }
+        break;
+    }
+    print("\n    "); print(description); put_char('\n');
+}
+
+static int pacman_remove_targets(char **targets, size_t count, int check_dependencies)
+{
+    for (size_t t = 0; t < count; ++t) {
+        int installed = pacman_package_installed(targets[t]);
+        if (installed < 0) { print("Erro ao ler a base local do pacman.\n"); return 0; }
+        if (!installed) { print("erro: alvo nao encontrado: "); print(targets[t]); put_char('\n'); return 0; }
+        if (!check_dependencies) continue;
+        static pacman_package_t required_by[16];
+        int required = pacman_required_by(targets[t], required_by, 16);
+        if (required < 0) { print("Erro ao ler as dependencias instaladas.\n"); return 0; }
+        int blocking = 0;
+        for (int r = 0; r < required && r < 16; ++r) {
+            int also_removed = 0;
+            for (size_t o = 0; o < count; ++o) if (streq(targets[o], required_by[r].name)) also_removed = 1;
+            if (also_removed) continue;
+            if (!blocking++) print("erro: falha ao preparar a transacao (dependencias nao satisfeitas)\n");
+            print(":: removendo "); print(targets[t]); print(" quebra a dependencia de ");
+            print(required_by[r].name); put_char('\n');
+        }
+        if (blocking) { print("Use pacman -Rdd para remover mesmo assim.\n"); return 0; }
+    }
+    for (size_t t = 0; t < count; ++t) {
+        int result = pacman_remove(targets[t]);
+        if (result == 1) { print("removendo "); print(targets[t]); print("...\n"); }
+        else { print("Falha ao remover o pacote "); print(targets[t]); put_char('\n'); return 0; }
+    }
+    return 1;
+}
+
+static void pacman_command(char *arguments)
+{
+    char *cursor = arguments;
+    char *operation = next_argument(&cursor);
+    char *targets[32];
+    size_t target_count = 0;
+    for (char *argument = next_argument(&cursor); argument; argument = next_argument(&cursor)) {
+        if (streq(argument, "--noconfirm") || streq(argument, "--needed")) continue;
+        if (target_count == sizeof(targets) / sizeof(targets[0])) { print("Alvos demais.\n"); return; }
+        targets[target_count++] = argument;
+    }
+    if (!operation || streq(operation, "-h") || streq(operation, "--help")) { pacman_usage(); return; }
+    if (streq(operation, "-V") || streq(operation, "--version")) {
+        print("pacman do maiOS: base local em /var/lib/pacman, repositorios core/extra do Arch.\n");
+        return;
+    }
+    if (operation[0] == '-' && operation[1] == 's') operation[1] = 'S';
+    if (!disk_ready) { print("Disco indisponivel.\n"); return; }
+
+    if (streq(operation, "-Q") || streq(operation, "-Qq")) {
+        int quiet = streq(operation, "-Qq");
+        if (!target_count) {
+            int result = pacman_list_installed(print, quiet, 0);
+            if (result < 0) print("Erro ao ler a base local do pacman.\n");
+            else if (!result) print("Nenhum pacote registrado.\n");
+        }
+        for (size_t i = 0; i < target_count; ++i) {
+            int result = pacman_list_installed(print, quiet, targets[i]);
+            if (result < 0) { print("Erro ao ler a base local do pacman.\n"); return; }
+            if (!result) pacman_query_missing(targets[i]);
+        }
+    } else if (streq(operation, "-Qi")) {
+        if (!target_count) { print("Uso: pacman -Qi NOME...\n"); return; }
+        for (size_t i = 0; i < target_count; ++i) {
+            if (i) put_char('\n');
+            int result = pacman_show_info(targets[i], print);
+            if (result < 0) { print("Erro ao ler a base local do pacman.\n"); return; }
+            if (!result) pacman_query_missing(targets[i]);
+        }
+    } else if (streq(operation, "-Ql")) {
+        if (!target_count) { print("Uso: pacman -Ql NOME...\n"); return; }
+        for (size_t i = 0; i < target_count; ++i) {
+            int result = pacman_list_files(targets[i], print);
+            if (result < 0) { print("Erro ao ler o manifesto de "); print(targets[i]); put_char('\n'); return; }
+            if (!result) pacman_query_missing(targets[i]);
+        }
+    } else if (streq(operation, "-Qo")) {
+        if (!target_count) { print("Uso: pacman -Qo CAMINHO...\n"); return; }
+        for (size_t i = 0; i < target_count; ++i) {
+            int result = pacman_owner(targets[i], print);
+            if (result < 0) { print("Erro ao consultar a base local do pacman.\n"); return; }
+            if (!result) { print("erro: nenhum pacote possui "); print(targets[i]); put_char('\n'); }
+        }
+    } else if (streq(operation, "-R") || streq(operation, "-Rdd")) {
+        if (!target_count) { print("Uso: pacman -R NOME...\n"); return; }
+        (void)pacman_remove_targets(targets, target_count, streq(operation, "-R"));
+    } else if (streq(operation, "-U")) {
+        if (!target_count) { print("Uso: pacman -U ARQUIVO...\n"); return; }
+        for (size_t i = 0; i < target_count; ++i)
+            if (!install_package_archive(targets[i])) break;
+    } else if (streq(operation, "-Sc") || streq(operation, "-Scc")) {
+        unsigned kept = 0;
+        int removed = pacman_clean_cache(streq(operation, "-Scc"), &kept);
+        if (removed < 0) { print("Erro ao limpar /var/cache/pacman/pkg.\n"); return; }
+        print("Arquivos removidos do cache: "); print_u32((uint32_t)removed);
+        if (kept) { print(" (mantidos "); print_u32(kept); print(" das versoes instaladas)"); }
+        put_char('\n');
+    } else if (streq(operation, "-Qu") || (operation[1] == 'S' && operation[0] == '-')) {
+        if (!network_stack_ready) { print("Rede indisponivel; use pacman -U com arquivos locais.\n"); return; }
+        if (streq(operation, "-Qu")) { pacman_upgrade_system(1); return; }
+        const char *flags = operation + 2;
+        int search = 0, info = 0, refresh = 0, upgrade = 0;
+        for (; *flags; ++flags) {
+            if (*flags == 's') search = 1;
+            else if (*flags == 'i') info = 1;
+            else if (*flags == 'y') refresh = 1;
+            else if (*flags == 'u') upgrade = 1;
+            else { print("Opcao invalida: "); print(operation); put_char('\n'); pacman_usage(); return; }
+        }
+        if (search) {
+            if (!target_count) { print("Uso: pacman -Ss TERMO...\n"); return; }
+            static pacman_package_t installed[PACMAN_PACKAGE_LIMIT];
+            int installed_count = pacman_arch_packages(installed, PACMAN_PACKAGE_LIMIT);
+            if (installed_count < 0) installed_count = 0;
+            if (installed_count > PACMAN_PACKAGE_LIMIT) installed_count = PACMAN_PACKAGE_LIMIT;
+            pacman_search_view_t view = { installed, installed_count, targets + 1, target_count - 1, 0 };
+            int total = archrepo_search(targets[0], pacman_search_result, &view);
+            if (total < 0) {
+                if (net_https_last_error() != NET_HTTPS_ERROR_NONE) print_https_failure();
+                print("Falha na busca (use letras, numeros e - _ . +).\n");
+            } else if (!view.shown) print("Nenhum pacote encontrado.\n");
+            return;
+        }
+        if (info) {
+            if (!target_count) { print("Uso: pacman -Si NOME...\n"); return; }
+            for (size_t i = 0; i < target_count; ++i) {
+                if (i) put_char('\n');
+                int result = archrepo_info(targets[i], print);
+                if (result < 0) {
+                    if (net_https_last_error() != NET_HTTPS_ERROR_NONE) print_https_failure();
+                    print("Falha ao consultar "); print(targets[i]); put_char('\n');
+                    return;
+                }
+                if (!result) { print("erro: pacote '"); print(targets[i]); print("' nao encontrado em core/extra\n"); }
+            }
+            return;
+        }
+        if (refresh)
+            print(":: As bases core/extra sao consultadas em archlinux.org a cada operacao; nada para sincronizar.\n");
+        if (upgrade) pacman_upgrade_system(0);
+        if (!target_count) {
+            if (!refresh && !upgrade) print("Uso: pacman -S PACOTE [PACOTE ...]\n");
+            return;
+        }
+        for (size_t i = 0; i < target_count; ++i) {
+            char *name = targets[i];
+            char version[96];
+            int state = pacman_installed_version(name, version, sizeof(version));
+            if (state == 1) {
+                print("aviso: "); print(name); put_char('-'); print(version);
+                print(" ja esta instalado -- ignorando (use pacman -Syu para atualizar)\n");
+                continue;
+            }
+            archpkg_set_progress_callback(report_arch_extract_progress);
+            int installed = archrepo_install(name, report_arch_download);
+            archpkg_set_progress_callback(0);
+            if (!installed) {
+                if (archrepo_last_error() != ARCHREPO_ERROR_CACHE &&
+                    net_https_last_error() != NET_HTTPS_ERROR_NONE) print_https_failure();
+                report_arch_install_error();
+                print("Falha ao baixar, resolver dependencias ou instalar: ");
+                print(name); put_char('\n');
+                break;
+            }
+            if (pacman_installed_version(name, version, sizeof(version)) == 1) {
+                print("Pacote instalado: "); print(name); put_char(' '); print(version); put_char('\n');
+            }
+        }
+    } else {
+        print("Opcao invalida: "); print(operation); put_char('\n');
+        pacman_usage();
+    }
 }
 
 static void execute_command(char *command)
@@ -4061,68 +4425,8 @@ static void execute_command(char *command)
         show_date_time();
     } else if (streq(command, "django-perf")) {
         django_perf_report();
-    } else if (streq(command, "pacman -Q") || streq(command, "pacman -Qq")) {
-        if (!disk_ready) print("Disco indisponivel.\n");
-        else {
-            int result = pacman_list_installed(print, streq(command, "pacman -Qq"), 0);
-            if (result < 0) print("Erro ao ler a base local do pacman.\n");
-            else if (!result) print("Nenhum pacote registrado.\n");
-        }
-    } else if (starts_with(command, "pacman -Qi ") || starts_with(command, "pacman -Q ")) {
-        const char *name = command + (starts_with(command, "pacman -Qi ") ? 11 : 10);
-        if (!disk_ready) print("Disco indisponivel.\n");
-        else if (!*name) print("Uso: pacman -Qi NOME\n");
-        else {
-            int result = pacman_list_installed(print, 0, name);
-            if (result < 0) print("Erro ao ler a base local do pacman.\n");
-            else if (!result) { print("Pacote nao instalado: "); print(name); put_char('\n'); }
-        }
-    } else if (starts_with(command, "pacman -S ") || starts_with(command, "pacman -s ")) {
-        if (!disk_ready) print("Disco indisponivel.\n");
-        else if (!network_stack_ready) print("Rede indisponivel; use pacman -U com arquivos locais.\n");
-        else {
-            char *cursor = command + 10;
-            char *name = next_argument(&cursor);
-            if (!name) print("Uso: pacman -S PACOTE [PACOTE ...]\n");
-            while (name) {
-                archpkg_set_progress_callback(report_arch_extract_progress);
-                int installed = archrepo_install(name, report_arch_download);
-                archpkg_set_progress_callback(0);
-                if (!installed) {
-                    if (archrepo_last_error() != ARCHREPO_ERROR_CACHE &&
-                        net_https_last_error() != NET_HTTPS_ERROR_NONE) print_https_failure();
-                    report_arch_install_error();
-                    print("Falha ao baixar, resolver dependencias ou instalar: ");
-                    print(name); put_char('\n');
-                    break;
-                }
-                name = next_argument(&cursor);
-            }
-        }
-    } else if (starts_with(command, "pacman -U ")) {
-        if (!disk_ready) print("Disco indisponivel.\n");
-        else {
-            char *cursor = command + 10;
-            char *archive = next_argument(&cursor);
-            if (!archive) print("Uso: pacman -U ARQUIVO [ARQUIVO ...]\n");
-            while (archive) {
-                if (!install_package_archive(archive)) break;
-                archive = next_argument(&cursor);
-            }
-        }
-    } else if (starts_with(command, "pacman -R ")) {
-        const char *name = command + 10;
-        if (!disk_ready) print("Disco indisponivel.\n");
-        else if (!*name) print("Uso: pacman -R NOME\n");
-        else {
-            int result = pacman_remove(name);
-            if (result == 1) print("Pacote removido.\n");
-            else if (result == 0) { print("Pacote nao instalado: "); print(name); put_char('\n'); }
-            else if (result == -4) print("Remocao de pacotes Arch ainda nao e suportada.\n");
-            else print("Falha ao remover o pacote.\n");
-        }
     } else if (streq(command, "pacman") || starts_with(command, "pacman ")) {
-        print("Uso: pacman -Q | -Qq | -Qi NOME | -S PACOTE | -U ARQUIVO | -R NOME\n");
+        pacman_command(command + 6);
     } else if (streq(command, "tasks")) {
         print("Tarefas ativas: "); print_u32(task_count()); put_char('\n');
         if (background_python_state == 1) print("Python em segundo plano: ativo.\n");
@@ -4574,7 +4878,7 @@ static void execute_command(char *command)
     } else if (streq(command, "reboot")) {
         print("Reiniciando...\n");
         reboot();
-    } else {
+    } else if (!run_from_path(command)) {
         print("Comando desconhecido: ");
         print(command);
         print("\nDigite 'help' para ver os comandos.\n");
@@ -4872,6 +5176,7 @@ void maios_linux_console_reset(void)
     }
     ansi_state = 0;
     ansi_string_escape = 0;
+    linux_wrap_pending = 0;
     linux_application_cursor_keys = 0;
     linux_utf8_need = 0;
     ansi_reset_attributes();

@@ -69,6 +69,43 @@ static int manifest_add(char kind, const char *path)
     return 1;
 }
 
+/* Reduces a .PKGINFO dependency ("glibc>=2.40", "libfoo.so=1-64", "sh") to the
+ * package name pacman can look up, or returns 0 for sonames. */
+static int dependency_package_name(const char *dependency, char *name, size_t capacity)
+{
+    size_t n = 0;
+    while (dependency[n] && dependency[n] != '>' && dependency[n] != '<' &&
+           dependency[n] != '=' && dependency[n] != ':' && dependency[n] != ' ') ++n;
+    if (!n || n >= capacity) return 0;
+    for (size_t i = 0; i < n; ++i) name[i] = dependency[i];
+    name[n] = 0;
+    for (size_t i = 0; i + 2 < n; ++i)
+        if (name[i] == '.' && name[i + 1] == 's' && name[i + 2] == 'o') return 0;
+    if (n == 2 && name[0] == 's' && name[1] == 'h') {
+        name[0] = 'b'; name[1] = 'a'; name[2] = 's'; name[3] = 'h'; name[4] = 0;
+    }
+    return valid_package_name(name);
+}
+
+/* Writes NAME.deps next to NAME.files: one required package name per line. The
+ * cwd must be /var/lib/pacman and manifest_name "NAME.files" (name_length = len(NAME)). */
+static int store_package_dependencies(char *manifest_name, size_t name_length)
+{
+    static const char suffix[] = ".deps";
+    for (size_t i = 0; i < sizeof(suffix); ++i) manifest_name[name_length + i] = suffix[i];
+    char text[sizeof(installed_dependencies) + 32];
+    size_t used = 0;
+    for (size_t d = 0; d < installed_dependency_count; ++d) {
+        char name[64];
+        if (!dependency_package_name(installed_dependencies[d], name, sizeof(name))) continue;
+        size_t n = 0; while (name[n]) ++n;
+        if (used + n + 1 > sizeof(text)) return 0;
+        for (size_t i = 0; i < n; ++i) text[used++] = name[i];
+        text[used++] = '\n';
+    }
+    return ext4_write(manifest_name, (const uint8_t *)text, used);
+}
+
 static int store_package_manifest(const char *previous_directory)
 {
     if (!valid_package_name(installed_package_name)) return 0;
@@ -91,6 +128,7 @@ static int store_package_manifest(const char *previous_directory)
         offset += count;
     }
     if (!ext4_write_finish(ok ? package_manifest_size : offset)) ok = 0;
+    if (ok) ok = store_package_dependencies(manifest_name, n);
     (void)ext4_chdir(previous_directory);
     return ok;
 }
@@ -267,6 +305,55 @@ static int split_path(const char *path, char *parent, char *leaf)
     return leaf[0] != 0;
 }
 
+/* In the current directory P, moves the files and symlinks of directory LEAF
+ * into the directory TARGET points to (relative to P), then removes LEAF so a
+ * link can take its place. Entries already present in TARGET win. */
+static int merge_directory_into_link(const char *leaf, const char *target)
+{
+    static ext4_entry_t entries[256];
+    char parent[PATH_CAP], target_path[PATH_CAP], source[PATH_CAP], destination[PATH_CAP];
+    if (!ext4_pwd(parent, sizeof(parent))) return 0;
+    size_t parent_length = 0;
+    while (parent[parent_length]) ++parent_length;
+    size_t used = 0;
+    if (target[0] != '/') {
+        for (size_t i = 0; i < parent_length && used + 1 < sizeof(target_path); ++i) target_path[used++] = parent[i];
+        if (used && target_path[used - 1] != '/') target_path[used++] = '/';
+    }
+    for (size_t i = 0; target[i] && used + 1 < sizeof(target_path); ++i) target_path[used++] = target[i];
+    target_path[used] = 0;
+    if (!ensure_directory(target_path) || !ext4_chdir(parent) || !ext4_chdir(leaf)) return 0;
+    int count = ext4_list(entries, sizeof(entries) / sizeof(entries[0]));
+    if (count < 0 || (size_t)count > sizeof(entries) / sizeof(entries[0])) return 0;
+    for (int e = 0; e < count; ++e) {
+        const char *name = entries[e].name;
+        int kind = ext4_entry_type(name);
+        if (entries[e].directory || kind == 2) return 0; /* Nested trees are not merged. */
+        size_t s = 0, d = 0;
+        for (size_t i = 0; parent[i] && s + 1 < sizeof(source); ++i) source[s++] = parent[i];
+        if (s && source[s - 1] != '/') source[s++] = '/';
+        for (size_t i = 0; leaf[i] && s + 1 < sizeof(source); ++i) source[s++] = leaf[i];
+        source[s++] = '/';
+        for (size_t i = 0; name[i] && s + 1 < sizeof(source); ++i) source[s++] = name[i];
+        source[s] = 0;
+        for (size_t i = 0; target_path[i] && d + 1 < sizeof(destination); ++i) destination[d++] = target_path[i];
+        if (d && destination[d - 1] != '/') destination[d++] = '/';
+        for (size_t i = 0; name[i] && d + 1 < sizeof(destination); ++i) destination[d++] = name[i];
+        destination[d] = 0;
+        if (!ext4_chdir(target_path)) return 0;
+        int present = ext4_entry_type(name) != 0;
+        if (!present) {
+            if (kind == 3) {
+                char link_target[256];
+                if (!ext4_readlink(source, link_target, sizeof(link_target)) ||
+                    !ext4_symlink(link_target, name)) return 0;
+            } else if (!ext4_link(source, destination)) return 0;
+        }
+        if (!ext4_chdir(parent) || !ext4_chdir(leaf) || !ext4_unlink(name)) return 0;
+    }
+    return ext4_chdir(parent) && ext4_rmdir(leaf) && ext4_chdir(parent);
+}
+
 static uint32_t tar_checksum(const uint8_t *header)
 {
     uint32_t sum = 0;
@@ -434,6 +521,20 @@ int archpkg_install_tar(const char *archive_path)
                 last_error = ARCHPKG_ERROR_TAR_FILESYSTEM; result = 0; break;
             }
             int existing_type = ext4_entry_type(leaf);
+            if (type == '2' && existing_type == 2) {
+                /* The archive turns a real directory into a link (Arch's usrmerge:
+                 * /bin -> usr/bin, /lib64 -> usr/lib). Move what it holds first. */
+                char target[256]; size_t n = 0;
+                if (pax_link[0]) {
+                    while (pax_link[n] && n < sizeof(target) - 1) { target[n] = pax_link[n]; ++n; }
+                } else while (n < 100 && header[157 + n]) { target[n] = (char)header[157 + n]; ++n; }
+                target[n] = 0;
+                if (!n || !merge_directory_into_link(leaf, target)) {
+                    last_filesystem_error = ARCHPKG_FS_ERROR_REPLACE;
+                    last_error = ARCHPKG_ERROR_TAR_FILESYSTEM; result = 0; break;
+                }
+                existing_type = 0;
+            }
             if (existing_type && existing_type != 2 && !ext4_unlink(leaf)) {
                 last_filesystem_error = ARCHPKG_FS_ERROR_REPLACE;
                 last_error = ARCHPKG_ERROR_TAR_FILESYSTEM; result = 0; break;
@@ -643,13 +744,15 @@ int archpkg_install_zstd(const char *archive_path)
 static int remove_manifest_path(const char *path, char kind)
 {
     char parent[PATH_CAP], leaf[64];
-    if (!split_path(path, parent, leaf) || !ext4_chdir("/") ||
-        (parent[0] && !ext4_chdir(parent))) return 0;
+    if (!split_path(path, parent, leaf) || !ext4_chdir("/")) return 0;
+    /* A missing parent means the entry is already gone (e.g. removed by hand). */
+    if (parent[0] && !ext4_chdir(parent)) return 1;
     if (kind == 'd') {
         (void)ext4_rmdir(leaf); /* Keep directories shared with other packages. */
         return 1;
     }
-    return ext4_unlink(leaf);
+    if (ext4_unlink(leaf)) return 1;
+    return ext4_entry_exists(leaf) == 0;
 }
 
 int archpkg_remove_files(const char *package_name)
@@ -702,6 +805,9 @@ int archpkg_remove_files(const char *package_name)
     if (ok) {
         (void)ext4_chdir("/var/lib/pacman");
         if (!ext4_unlink(manifest_name)) ok = 0;
+        static const char deps_suffix[] = ".deps";
+        for (size_t i = 0; i < sizeof(deps_suffix); ++i) manifest_name[name_length + i] = deps_suffix[i];
+        (void)ext4_unlink(manifest_name); /* Absent for packages installed before .deps existed. */
     }
     (void)ext4_chdir(original);
     return ok;

@@ -1447,7 +1447,10 @@ static int64_t linux_fs_getcwd_unlocked(uint64_t user_buffer, uint64_t size)
     while (path[length]) ++length;
     ++length;
     if (size < length) return -LINUX_ERANGE;
-    return memory_copy_to_user(user_buffer, path, length) ? (int64_t)user_buffer : -LINUX_EFAULT;
+    /* Linux returns the length including the NUL. glibc keeps the result in an
+     * int, so returning the buffer address made stack buffers (0x7fff...)
+     * look like an error ("The working directory has disappeared" in nano). */
+    return memory_copy_to_user(user_buffer, path, length) ? (int64_t)length : -LINUX_EFAULT;
 }
 
 /* ---- Entradas públicas: cada uma segura o fs lock (fslock.h) ---------- */

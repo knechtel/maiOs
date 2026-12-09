@@ -63,27 +63,49 @@ O driver mapeia blocos diretos e indiretos simples, duplos e triplos.
 O comando `help` pagina a lista; pressione qualquer tecla para avançar ou `q`
 para sair.
 
-O gerenciador de pacotes está sendo desenvolvido em etapas. A base local fica
-em `/var/lib/pacman/local.db`; `pacman -Q` lista os registros, `pacman -Qq`
-mostra somente os nomes, `pacman -Qi NOME` consulta um registro, `pacman -S
-NOME` busca um pacote dos repositórios oficiais do Arch e suas dependências,
-`pacman -U ARQUIVO...` instala pacotes locais em sequência e `pacman -R NOME`
-remove um pacote registrado.
-Pacotes maiOS atuais contêm um único arquivo, instalado em `/apps`; podem ser
+O gerenciador de pacotes `pacman` usa a base local
+`/var/lib/pacman/local.db` e, para cada pacote Arch, um manifesto
+`NOME.files` e a lista de dependências `NOME.deps`. Operações:
+
+| Comando | Ação |
+|---|---|
+| `pacman -Q [NOME...]` / `-Qq` | lista pacotes instalados (só nomes com `-Qq`) |
+| `pacman -Qi NOME...` | versão, origem, dependências, quem depende dele e número de arquivos |
+| `pacman -Ql NOME...` | arquivos instalados pelo pacote |
+| `pacman -Qo CAMINHO...` | pacote dono de um arquivo (aceita caminhos relativos) |
+| `pacman -Qu` | pacotes com versão mais nova em core/extra |
+| `pacman -S NOME...` | instala do Arch com dependências; ignora o que já está instalado |
+| `pacman -Ss TERMO [FILTRO...]` | busca em core/extra; termos extras filtram nome/descrição |
+| `pacman -Si NOME...` | ficha do repositório (versão, dependências, tamanhos...) |
+| `pacman -Syu` / `-Su` | atualiza todos os pacotes Arch instalados |
+| `pacman -Sc` / `-Scc` | limpa `/var/cache/pacman/pkg` (mantendo ou não as versões instaladas) |
+| `pacman -U ARQUIVO...` | instala `.mpk`, `.pkg.tar` ou `.pkg.tar.zst` locais |
+| `pacman -R NOME...` | remove; recusa se outro pacote depende dele |
+| `pacman -Rdd NOME...` | remove sem verificar dependências |
+
+As versões são comparadas com o mesmo algoritmo do libalpm (`epoch:versão-release`).
+Não há base de sincronização local: `-S`, `-Ss`, `-Si` e `-Syu` consultam a
+interface JSON de archlinux.org a cada operação, então `-Sy` não tem o que
+baixar. Os arquivos vêm de `geo.mirror.pkgbuild.com` (ou `mirrors.kernel.org`)
+e o tamanho baixado é conferido com o anunciado pelo repositório. Na
+atualização, a nova versão e dependências novas são baixadas antes de remover os
+arquivos da versão anterior. Quando um pacote transforma um diretório real em
+link (o `filesystem` do Arch faz `/bin -> usr/bin` e `/lib64 -> usr/lib`), o
+conteúdo do diretório é movido para o destino antes de criar o link.
+Assinaturas PGP, permissões Unix, scripts `.INSTALL`, dependências opcionais,
+`provides`/`conflicts` e o motivo de instalação (explícito ou dependência, usado
+por `-Rs`/`-Qdt`) ainda não são tratados.
+
+Pacotes maiOS (`.mpk`) contêm um único arquivo, instalado em `/apps`; podem ser
 criados no host com `python3 tools/make_maios_package.py NOME VERSAO ARQUIVO
 SAIDA.mpk`. O formato é uma linha `MAIOSPKG1 nome versão arquivo` terminada
 por newline, seguida pelos bytes do arquivo. Por exemplo, para instalar um
 script Python, coloque o `.mpk` no diretório atual do maiOS, rode `pacman -U
-SAIDA.mpk`, depois `cd /apps` e `python arquivo.py`. `pacman -U` também extrai
-`.pkg.tar` sem compressão e `.pkg.tar.zst` usando o decoder Zstandard embutido,
-para os caminhos do ext4, e registra `pkgname`/`pkgver` de `.PKGINFO` na base
-local. O manifesto permite remover arquivos do pacote com `pacman -R`; diretórios
-compartilhados ou ainda não vazios são mantidos. `pacman -S` consulta a interface
-de pacotes do Arch, baixa arquivos `.pkg.tar.zst` para
-`/var/cache/pacman/pkg` e tenta instalar dependências obrigatórias antes do
-pacote pedido. A resolução cobre os repositórios `core` e `extra`; atualizações,
-assinaturas, permissões Unix, scripts `.INSTALL` e dependências opcionais ainda
-não são tratados.
+SAIDA.mpk`, depois `cd /apps` e `python arquivo.py`.
+
+Programas instalados pelo `pacman` rodam pelo nome: um comando que o shell não
+conhece é procurado em `/usr/local/bin`, `/usr/bin` e `/bin` (por exemplo,
+`pacman -S nano` e depois `nano arquivo.txt`).
 
 Para obter Vim dos repositórios Arch, conecte a rede no maiOS e rode
 `pacman -S vim`. Abra o editor com `vi [ARQUIVO]`; o comando inicia

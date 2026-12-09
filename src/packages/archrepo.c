@@ -6,7 +6,7 @@
 #include "net.h"
 #include "pacman.h"
 
-#define JSON_CAPACITY 16384u
+#define JSON_CAPACITY 65536u
 #define PACKAGE_CAPACITY (64u * 1024u * 1024u)
 #define PACKAGE_LIMIT 48u
 #define DEPENDENCY_LIMIT 32u
@@ -23,6 +23,16 @@ typedef struct {
     int failed;
 } package_writer_t;
 
+typedef struct {
+    char filename[128];
+    char repository[16];
+    char version[112];
+    uint32_t compressed_size;
+    char dependencies[DEPENDENCY_LIMIT][64];
+    size_t dependency_count;
+} package_metadata_t;
+
+static json_response_t response;
 static char requested_packages[PACKAGE_LIMIT][64];
 static size_t requested_count;
 static archrepo_log_fn report;
@@ -173,57 +183,111 @@ static int copy_dependency_name(const char *value, char *name, size_t capacity)
     return safe_component(name);
 }
 
-static int fetch_metadata(const char *name, char *filename, size_t filename_capacity,
-                          char *repository, size_t repository_capacity,
-                          char dependencies[DEPENDENCY_LIMIT][64], size_t *dependency_count)
+static int json_u32(const char *value, uint32_t *out)
 {
-    static const char *const repositories[] = {"extra", "core"};
+    if (!value || *value < '0' || *value > '9') return 0;
+    uint32_t result = 0;
+    while (*value >= '0' && *value <= '9') {
+        uint32_t digit = (uint32_t)(*value++ - '0');
+        if (result > (UINT32_MAX - digit) / 10u) return 0;
+        result = result * 10u + digit;
+    }
+    *out = result;
+    return 1;
+}
+
+static size_t append(char *output, size_t used, size_t capacity, const char *text)
+{
+    while (*text && used + 1 < capacity) output[used++] = *text++;
+    output[used < capacity ? used : capacity - 1] = 0;
+    return *text ? capacity : used;
+}
+
+/* "[epoch:]pkgver-pkgrel" from the package JSON, as .PKGINFO writes it. */
+static int json_full_version(const char *json, char *version, size_t capacity)
+{
+    char pkgver[96], pkgrel[16], epoch_text[12];
+    uint32_t epoch = 0;
+    if (!json_string(json_key(json, "pkgver"), pkgver, sizeof(pkgver)) ||
+        !json_string(json_key(json, "pkgrel"), pkgrel, sizeof(pkgrel))) return 0;
+    const char *epoch_field = json_key(json, "epoch");
+    if (epoch_field && !json_u32(epoch_field, &epoch)) epoch = 0;
+    size_t used = 0;
+    version[0] = 0;
+    if (epoch) {
+        size_t n = 0;
+        char digits[12];
+        do { digits[n++] = (char)('0' + epoch % 10u); epoch /= 10u; } while (epoch);
+        for (size_t i = 0; i < n; ++i) epoch_text[i] = digits[n - 1 - i];
+        epoch_text[n] = 0;
+        used = append(version, used, capacity, epoch_text);
+        used = append(version, used, capacity, ":");
+    }
+    used = append(version, used, capacity, pkgver);
+    used = append(version, used, capacity, "-");
+    used = append(version, used, capacity, pkgrel);
+    return used < capacity;
+}
+
+/* Fetches /packages/REPO/ARCH/NAME/json/ into response; returns the repository or 0. */
+static const char *fetch_package_json(const char *name)
+{
+    static const char *const repositories[] = {"core", "extra"};
     static const char *const architectures[] = {"x86_64", "any"};
     char path[256];
-    json_response_t response;
-    uint16_t status = 0;
-    uint32_t length = 0;
-    *dependency_count = 0;
     for (size_t r = 0; r < sizeof(repositories) / sizeof(repositories[0]); ++r) {
         for (size_t a = 0; a < sizeof(architectures) / sizeof(architectures[0]); ++a) {
             size_t n = 0;
             const char *parts[] = {"/packages/", repositories[r], "/", architectures[a], "/", name, "/json/"};
             for (size_t p = 0; p < sizeof(parts) / sizeof(parts[0]); ++p)
-                for (size_t i = 0; parts[p][i] && n + 1 < sizeof(path); ++i) path[n++] = parts[p][i];
-            if (n + 1 >= sizeof(path)) return 0;
-            path[n] = 0;
-            response.length = 0; response.data[0] = 0; status = 0; length = 0;
-            if (!net_https_request("archlinux.org", path, "GET", 0, 0, 0,
-                                   json_sink, &response, &length, &status) || status != 200) continue;
-            const char *field = json_key(response.data, "filename");
-            if (!json_string(field, filename, filename_capacity) || !safe_archive_filename(filename)) continue;
-            size_t fl = 0; while (filename[fl]) ++fl;
-            if (fl < 12 || !same_text(filename + fl - 12, ".pkg.tar.zst")) continue;
-            size_t rl = 0; while (repositories[r][rl]) ++rl;
-            if (rl + 1 > repository_capacity) return 0;
-            for (size_t i = 0; i <= rl; ++i) repository[i] = repositories[r][i];
-            const char *array = json_key(response.data, "depends");
-            if (array && *array == '[') {
-                ++array;
-                while (*array && *array != ']' && *dependency_count < DEPENDENCY_LIMIT) {
-                    while (*array == ' ' || *array == '\t' || *array == '\r' || *array == '\n' || *array == ',') ++array;
-                    if (*array == ']') break;
-                    char item[128], dependency[64];
-                    if (!json_string(array, item, sizeof(item))) break;
-                    if (copy_dependency_name(item, dependency, sizeof(dependency))) {
-                        size_t i = 0; while (dependency[i]) { dependencies[*dependency_count][i] = dependency[i]; ++i; }
-                        dependencies[*dependency_count][i] = 0;
-                        ++*dependency_count;
-                    }
-                    while (*array && *array != '"') ++array;
-                    if (*array) ++array;
-                    while (*array && *array != ',' && *array != ']') ++array;
-                }
-            }
-            return 1;
+                n = append(path, n, sizeof(path), parts[p]);
+            if (n >= sizeof(path)) return 0;
+            uint16_t status = 0;
+            uint32_t length = 0;
+            response.length = 0; response.data[0] = 0;
+            if (net_https_request("archlinux.org", path, "GET", 0, 0, 0,
+                                  json_sink, &response, &length, &status) && status == 200)
+                return repositories[r];
         }
     }
     return 0;
+}
+
+static int fetch_metadata(const char *name, package_metadata_t *metadata)
+{
+    metadata->dependency_count = 0;
+    metadata->compressed_size = 0;
+    const char *repository = fetch_package_json(name);
+    if (!repository) return 0;
+    if (!json_string(json_key(response.data, "filename"), metadata->filename,
+                     sizeof(metadata->filename)) || !safe_archive_filename(metadata->filename)) return 0;
+    size_t fl = 0; while (metadata->filename[fl]) ++fl;
+    if (fl < 12 || !same_text(metadata->filename + fl - 12, ".pkg.tar.zst")) return 0;
+    size_t rl = 0; while (repository[rl]) ++rl;
+    if (rl + 1 > sizeof(metadata->repository)) return 0;
+    for (size_t i = 0; i <= rl; ++i) metadata->repository[i] = repository[i];
+    if (!json_full_version(response.data, metadata->version, sizeof(metadata->version))) return 0;
+    (void)json_u32(json_key(response.data, "compressed_size"), &metadata->compressed_size);
+    const char *array = json_key(response.data, "depends");
+    if (array && *array == '[') {
+        ++array;
+        while (*array && *array != ']' && metadata->dependency_count < DEPENDENCY_LIMIT) {
+            while (*array == ' ' || *array == '\t' || *array == '\r' || *array == '\n' || *array == ',') ++array;
+            if (*array == ']') break;
+            char item[128], dependency[64];
+            if (!json_string(array, item, sizeof(item))) break;
+            if (copy_dependency_name(item, dependency, sizeof(dependency))) {
+                size_t i = 0;
+                while (dependency[i]) { metadata->dependencies[metadata->dependency_count][i] = dependency[i]; ++i; }
+                metadata->dependencies[metadata->dependency_count][i] = 0;
+                ++metadata->dependency_count;
+            }
+            while (*array && *array != '"') ++array;
+            if (*array) ++array;
+            while (*array && *array != ',' && *array != ']') ++array;
+        }
+    }
+    return 1;
 }
 
 static int ensure_cache_directory(void)
@@ -236,71 +300,44 @@ static int ensure_cache_directory(void)
     return 1;
 }
 
-static int install_one(const char *name, unsigned depth)
+/* Downloads the archive into /var/cache/pacman/pkg, checking the size the
+ * repository announced. */
+static int download_package(const package_metadata_t *metadata)
 {
-    if (!safe_component(name) || depth >= 16) { set_error(ARCHREPO_ERROR_PACKAGE_NAME); return 0; }
-    int installed = pacman_package_installed(name);
-    if (installed > 0) return 1;
-    if (installed < 0) { set_error(ARCHREPO_ERROR_PACKAGE_DATABASE); return 0; }
-    for (size_t i = 0; i < requested_count; ++i)
-        if (same_text(requested_packages[i], name)) return 1;
-    if (requested_count == PACKAGE_LIMIT) { set_error(ARCHREPO_ERROR_DEPENDENCY); return 0; }
-    size_t name_length = 0; while (name[name_length]) ++name_length;
-    for (size_t i = 0; i <= name_length; ++i) requested_packages[requested_count][i] = name[i];
-    ++requested_count;
-    if (report) report(name);
-
-    char filename[128], repository[16], dependencies[DEPENDENCY_LIMIT][64];
-    size_t dependency_count = 0;
-    if (!fetch_metadata(name, filename, sizeof(filename), repository, sizeof(repository),
-                        dependencies, &dependency_count)) { set_error(ARCHREPO_ERROR_METADATA); return 0; }
-    for (size_t i = 0; i < dependency_count; ++i)
-        if (!install_one(dependencies[i], depth + 1)) { set_error(ARCHREPO_ERROR_DEPENDENCY); return 0; }
-
-    char previous[256], archive_path[256], request_path[256];
+    char previous[256], request_path[256];
     if (!ext4_pwd(previous, sizeof(previous))) { set_error(ARCHREPO_ERROR_CACHE); return 0; }
     if (!ensure_cache_directory()) { (void)ext4_chdir(previous); set_error(ARCHREPO_ERROR_CACHE); return 0; }
-    size_t n = 0;
-    while (filename[n] && n + 1 < sizeof(archive_path)) { archive_path[n] = filename[n]; ++n; }
-    if (filename[n]) { (void)ext4_chdir(previous); set_error(ARCHREPO_ERROR_CACHE); return 0; }
-    archive_path[n] = 0;
+    const char *filename = metadata->filename;
+    uint32_t cached_size = 0;
+    if (metadata->compressed_size && ext4_read_start(filename, &cached_size)) {
+        ext4_read_end();
+        if (cached_size == metadata->compressed_size) { (void)ext4_chdir(previous); return 1; }
+    }
     static const char *const mirror_hosts[] = {"geo.mirror.pkgbuild.com", "mirrors.kernel.org"};
+    static const char *const mirror_prefixes[] = {"/", "/archlinux/"};
     int package_ready = 0;
-    for (size_t mirror = 0; mirror < sizeof(mirror_hosts) / sizeof(mirror_hosts[0]); ++mirror) {
-        n = 0;
-        const char *path_parts[4];
-        size_t part_count = 0;
-        if (mirror == 0) {
-            path_parts[part_count++] = "/";
-            path_parts[part_count++] = repository;
-            path_parts[part_count++] = "/os/x86_64/";
-        } else {
-            path_parts[part_count++] = "/archlinux/";
-            path_parts[part_count++] = repository;
-            path_parts[part_count++] = "/os/x86_64/";
+    for (size_t mirror = 0; mirror < sizeof(mirror_hosts) / sizeof(mirror_hosts[0]) && !package_ready; ++mirror) {
+        size_t n = append(request_path, 0, sizeof(request_path), mirror_prefixes[mirror]);
+        n = append(request_path, n, sizeof(request_path), metadata->repository);
+        n = append(request_path, n, sizeof(request_path), "/os/x86_64/");
+        n = append(request_path, n, sizeof(request_path), filename);
+        if (n >= sizeof(request_path)) {
+            (void)ext4_chdir(previous); set_error(ARCHREPO_ERROR_DOWNLOAD); return 0;
         }
-        path_parts[part_count++] = filename;
-        for (size_t p = 0; p < part_count; ++p)
-            for (size_t i = 0; path_parts[p][i] && n + 1 < sizeof(request_path); ++i)
-                request_path[n++] = path_parts[p][i];
-        if (n + 1 >= sizeof(request_path)) {
-            (void)ext4_chdir(previous);
-            set_error(ARCHREPO_ERROR_DOWNLOAD); return 0;
-        }
-        request_path[n] = 0;
         for (uint8_t attempt = 0; attempt < 2 && !package_ready; ++attempt) {
             package_writer_t writer = {0};
-            if (!ext4_write_begin(archive_path)) {
+            if (!ext4_write_begin(filename)) {
                 (void)ext4_chdir(previous); set_error(ARCHREPO_ERROR_CACHE); return 0;
             }
             uint16_t status = 0; uint32_t received = 0;
             int downloaded = net_https_request(mirror_hosts[mirror], request_path, "GET", 0, 0, 0,
-                                                package_sink, &writer, &received, &status);
+                                               package_sink, &writer, &received, &status);
             int saved = package_finish(&writer);
             package_ready = downloaded && status == 200 && saved &&
-                            writer.total != 0 && received == writer.total;
+                            writer.total != 0 && received == writer.total &&
+                            (!metadata->compressed_size || writer.total == metadata->compressed_size);
             if (!package_ready) {
-                int removed = ext4_unlink(archive_path);
+                int removed = ext4_unlink(filename);
                 if (!saved || !removed) {
                     (void)ext4_chdir(previous);
                     set_error(ARCHREPO_ERROR_CACHE);
@@ -308,28 +345,54 @@ static int install_one(const char *name, unsigned depth)
                 }
             }
         }
-        if (package_ready) break;
     }
     (void)ext4_chdir(previous);
-    if (!package_ready) {
-        set_error(ARCHREPO_ERROR_DOWNLOAD);
-        return 0;
-    }
+    if (!package_ready) set_error(ARCHREPO_ERROR_DOWNLOAD);
+    return package_ready;
+}
 
-    n = 0;
-    const char *prefix = "/var/cache/pacman/pkg/";
-    while (prefix[n]) { archive_path[n] = prefix[n]; ++n; }
-    for (size_t i = 0; filename[i] && n + 1 < sizeof(archive_path); ++i) archive_path[n++] = filename[i];
-    if (n + 1 >= sizeof(archive_path)) { set_error(ARCHREPO_ERROR_CACHE); return 0; }
-    archive_path[n] = 0;
+static int extract_and_register(const package_metadata_t *metadata, const char *name)
+{
+    char archive_path[256];
+    size_t n = append(archive_path, 0, sizeof(archive_path), "/var/cache/pacman/pkg/");
+    n = append(archive_path, n, sizeof(archive_path), metadata->filename);
+    if (n >= sizeof(archive_path)) { set_error(ARCHREPO_ERROR_CACHE); return 0; }
     if (!archpkg_install_zstd(archive_path)) { set_error(ARCHREPO_ERROR_EXTRACT); return 0; }
     char installed_name[64], version[96];
     if (!archpkg_package_info(installed_name, sizeof(installed_name), version, sizeof(version)) ||
         !same_text(installed_name, name)) { set_error(ARCHREPO_ERROR_PACKAGE_INFO); return 0; }
-    if (pacman_register_arch(installed_name, version) == 1 || pacman_package_installed(installed_name) > 0)
+    if (pacman_register_arch(installed_name, version) >= 0 && pacman_package_installed(installed_name) > 0)
         return 1;
     set_error(ARCHREPO_ERROR_REGISTER);
     return 0;
+}
+
+static int remember_request(const char *name)
+{
+    for (size_t i = 0; i < requested_count; ++i)
+        if (same_text(requested_packages[i], name)) return 0;
+    if (requested_count == PACKAGE_LIMIT) { set_error(ARCHREPO_ERROR_DEPENDENCY); return -1; }
+    size_t name_length = 0; while (name[name_length]) ++name_length;
+    for (size_t i = 0; i <= name_length; ++i) requested_packages[requested_count][i] = name[i];
+    ++requested_count;
+    return 1;
+}
+
+static int install_one(const char *name, unsigned depth)
+{
+    if (!safe_component(name) || depth >= 16) { set_error(ARCHREPO_ERROR_PACKAGE_NAME); return 0; }
+    int installed = pacman_package_installed(name);
+    if (installed > 0) return 1;
+    if (installed < 0) { set_error(ARCHREPO_ERROR_PACKAGE_DATABASE); return 0; }
+    int fresh = remember_request(name);
+    if (fresh <= 0) return fresh == 0;
+    if (report) report(name);
+
+    package_metadata_t metadata;
+    if (!fetch_metadata(name, &metadata)) { set_error(ARCHREPO_ERROR_METADATA); return 0; }
+    for (size_t i = 0; i < metadata.dependency_count; ++i)
+        if (!install_one(metadata.dependencies[i], depth + 1)) { set_error(ARCHREPO_ERROR_DEPENDENCY); return 0; }
+    return download_package(&metadata) && extract_and_register(&metadata, name);
 }
 
 int archrepo_install(const char *package_name, archrepo_log_fn log)
@@ -341,4 +404,325 @@ int archrepo_install(const char *package_name, archrepo_log_fn log)
     if (!result && last_error == ARCHREPO_ERROR_NONE) last_error = ARCHREPO_ERROR_DEPENDENCY;
     report = 0;
     return result;
+}
+
+/* ---- System upgrade (pacman -Syu / -Qu) --------------------------------- */
+
+int archrepo_check_updates(archrepo_update_t *updates, size_t capacity, archrepo_log_fn log)
+{
+    static pacman_package_t installed[PACMAN_PACKAGE_LIMIT];
+    last_error = ARCHREPO_ERROR_NONE;
+    int count = pacman_arch_packages(installed, PACMAN_PACKAGE_LIMIT);
+    if (count < 0) { set_error(ARCHREPO_ERROR_PACKAGE_DATABASE); return -1; }
+    if (count > PACMAN_PACKAGE_LIMIT) count = PACMAN_PACKAGE_LIMIT;
+    size_t found = 0;
+    for (int i = 0; i < count; ++i) {
+        if (log) log(installed[i].name);
+        package_metadata_t metadata;
+        if (!fetch_metadata(installed[i].name, &metadata)) {
+            /* Not in core/extra any more (or built locally): nothing to compare with. */
+            if (net_https_last_error() != 0) { set_error(ARCHREPO_ERROR_METADATA); return -1; }
+            continue;
+        }
+        if (pacman_vercmp(metadata.version, installed[i].version) <= 0) continue;
+        if (found < capacity) {
+            archrepo_update_t *update = &updates[found];
+            size_t n = 0;
+            while (installed[i].name[n]) { update->name[n] = installed[i].name[n]; ++n; }
+            update->name[n] = 0;
+            n = 0;
+            while (installed[i].version[n]) { update->local_version[n] = installed[i].version[n]; ++n; }
+            update->local_version[n] = 0;
+            n = 0;
+            while (metadata.version[n] && n + 1 < sizeof(update->remote_version)) {
+                update->remote_version[n] = metadata.version[n]; ++n;
+            }
+            update->remote_version[n] = 0;
+            update->download_size = metadata.compressed_size;
+        }
+        ++found;
+    }
+    return (int)found;
+}
+
+int archrepo_upgrade(const char *name, archrepo_log_fn log)
+{
+    requested_count = 0;
+    last_error = ARCHREPO_ERROR_NONE;
+    report = log;
+    int ok = 0;
+    package_metadata_t metadata;
+    (void)remember_request(name);
+    if (!safe_component(name)) set_error(ARCHREPO_ERROR_PACKAGE_NAME);
+    else if (!fetch_metadata(name, &metadata)) set_error(ARCHREPO_ERROR_METADATA);
+    else {
+        ok = 1;
+        /* New dependencies first, then fetch before touching the installed files. */
+        for (size_t i = 0; ok && i < metadata.dependency_count; ++i)
+            if (!install_one(metadata.dependencies[i], 1)) { set_error(ARCHREPO_ERROR_DEPENDENCY); ok = 0; }
+        if (ok && log) log(name);
+        if (ok) ok = download_package(&metadata);
+        if (ok && !archpkg_remove_files(name)) { set_error(ARCHREPO_ERROR_REMOVE_OLD); ok = 0; }
+        if (ok && pacman_unregister(name) < 0) { set_error(ARCHREPO_ERROR_REGISTER); ok = 0; }
+        if (ok) ok = extract_and_register(&metadata, name);
+    }
+    if (!ok && last_error == ARCHREPO_ERROR_NONE) last_error = ARCHREPO_ERROR_DEPENDENCY;
+    report = 0;
+    return ok;
+}
+
+/* ---- Remote queries (pacman -Si / -Ss) ---------------------------------- */
+
+static void write_u32(archrepo_log_fn write, uint32_t value)
+{
+    char digits[12], text[12];
+    size_t n = 0;
+    do { digits[n++] = (char)('0' + value % 10u); value /= 10u; } while (value);
+    for (size_t i = 0; i < n; ++i) text[i] = digits[n - 1 - i];
+    text[n] = 0;
+    write(text);
+}
+
+static void write_size(archrepo_log_fn write, uint32_t bytes)
+{
+    if (bytes >= 1024u * 1024u) {
+        uint32_t tenths = (uint32_t)(((uint64_t)bytes * 10u) / (1024u * 1024u));
+        write_u32(write, tenths / 10u); write(","); write_u32(write, tenths % 10u); write(" MiB");
+    } else {
+        uint32_t tenths = (bytes * 10u) / 1024u;
+        write_u32(write, tenths / 10u); write(","); write_u32(write, tenths % 10u); write(" KiB");
+    }
+}
+
+static void write_field(archrepo_log_fn write, const char *label, const char *key)
+{
+    char value[1024];
+    write(label);
+    if (json_string(json_key(response.data, key), value, sizeof(value)) && value[0]) write(value);
+    else write("Nada");
+    write("\n");
+}
+
+static void write_array(archrepo_log_fn write, const char *label, const char *key, int one_per_line)
+{
+    const char *array = json_key(response.data, key);
+    unsigned count = 0;
+    write(label);
+    if (array && *array == '[') {
+        ++array;
+        while (*array && *array != ']') {
+            while (*array == ' ' || *array == '\t' || *array == '\r' || *array == '\n' || *array == ',') ++array;
+            if (*array != '"') break;
+            char item[256];
+            if (!json_string(array, item, sizeof(item))) break;
+            if (count++) write(one_per_line ? "\n                  " : "  ");
+            write(item);
+            ++array;
+            while (*array && *array != '"') {
+                if (*array == '\\' && array[1]) ++array;
+                ++array;
+            }
+            if (*array) ++array;
+        }
+    }
+    if (!count) write("Nada");
+    write("\n");
+}
+
+int archrepo_info(const char *name, archrepo_log_fn write)
+{
+    last_error = ARCHREPO_ERROR_NONE;
+    if (!safe_component(name)) { set_error(ARCHREPO_ERROR_PACKAGE_NAME); return -1; }
+    const char *repository = fetch_package_json(name);
+    if (!repository) return net_https_last_error() != 0 ? -1 : 0;
+    char version[112];
+    uint32_t value = 0;
+    write("Repositorio     : "); write(repository); write("\n");
+    write_field(write, "Nome            : ", "pkgname");
+    write("Versao          : ");
+    write(json_full_version(response.data, version, sizeof(version)) ? version : "?");
+    write("\n");
+    write_field(write, "Descricao       : ", "pkgdesc");
+    write_field(write, "Arquitetura     : ", "arch");
+    write_field(write, "URL             : ", "url");
+    write_array(write, "Licencas        : ", "licenses", 0);
+    write_array(write, "Grupos          : ", "groups", 0);
+    write_array(write, "Fornece         : ", "provides", 0);
+    write_array(write, "Depende de      : ", "depends", 0);
+    write_array(write, "Deps opcionais  : ", "optdepends", 1);
+    write_array(write, "Conflita com    : ", "conflicts", 0);
+    write_array(write, "Substitui       : ", "replaces", 0);
+    write("Tamanho download: ");
+    if (json_u32(json_key(response.data, "compressed_size"), &value)) write_size(write, value);
+    else write("?");
+    write("\n");
+    write("Tamanho instalado: ");
+    if (json_u32(json_key(response.data, "installed_size"), &value)) write_size(write, value);
+    else write("?");
+    write("\n");
+    write_field(write, "Empacotador     : ", "packager");
+    write_field(write, "Compilado em    : ", "build_date");
+    return 1;
+}
+
+/* The search answer can hold hundreds of packages, far more than the JSON
+ * buffer: scan it as a stream and keep only the fields the listing shows. */
+#define SEARCH_LIMIT 250u
+
+typedef struct {
+    char name[64];
+    char repository[16];
+    char version[112];
+    char description[200];
+} search_result_t;
+
+typedef struct {
+    char key[32];
+    char text[256];
+    char pkgver[96], pkgrel[16];
+    uint32_t epoch;
+    size_t used;
+    uint8_t in_string, escape, unicode_digits, expect_value, in_number;
+    search_result_t current;
+    int has_current;
+} search_stream_t;
+
+static search_result_t search_results[SEARCH_LIMIT];
+static size_t search_count, search_total;
+static search_stream_t search_state;
+
+static void copy_text(char *to, size_t capacity, const char *from)
+{
+    size_t n = 0;
+    while (from[n] && n + 1 < capacity) { to[n] = from[n]; ++n; }
+    to[n] = 0;
+}
+
+static void search_flush(search_stream_t *state)
+{
+    if (!state->has_current) return;
+    size_t used = 0;
+    char *version = state->current.version;
+    version[0] = 0;
+    if (state->epoch) {
+        char digits[12], text[12];
+        size_t n = 0;
+        uint32_t epoch = state->epoch;
+        do { digits[n++] = (char)('0' + epoch % 10u); epoch /= 10u; } while (epoch);
+        for (size_t i = 0; i < n; ++i) text[i] = digits[n - 1 - i];
+        text[n] = 0;
+        used = append(version, used, sizeof(state->current.version), text);
+        used = append(version, used, sizeof(state->current.version), ":");
+    }
+    used = append(version, used, sizeof(state->current.version), state->pkgver);
+    used = append(version, used, sizeof(state->current.version), "-");
+    (void)append(version, used, sizeof(state->current.version), state->pkgrel);
+    ++search_total;
+    if (search_count < SEARCH_LIMIT) search_results[search_count++] = state->current;
+    state->has_current = 0;
+    state->current.repository[0] = state->current.description[0] = 0;
+    state->pkgver[0] = state->pkgrel[0] = 0;
+    state->epoch = 0;
+}
+
+static void search_value(search_stream_t *state, const char *value)
+{
+    if (same_text(state->key, "pkgname")) {
+        search_flush(state);
+        copy_text(state->current.name, sizeof(state->current.name), value);
+        state->has_current = 1;
+    } else if (!state->has_current) {
+        return;
+    } else if (same_text(state->key, "repo")) {
+        copy_text(state->current.repository, sizeof(state->current.repository), value);
+    } else if (same_text(state->key, "pkgver")) {
+        copy_text(state->pkgver, sizeof(state->pkgver), value);
+    } else if (same_text(state->key, "pkgrel")) {
+        copy_text(state->pkgrel, sizeof(state->pkgrel), value);
+    } else if (same_text(state->key, "epoch")) {
+        uint32_t epoch = 0;
+        if (json_u32(value, &epoch)) state->epoch = epoch;
+    } else if (same_text(state->key, "pkgdesc")) {
+        copy_text(state->current.description, sizeof(state->current.description), value);
+    }
+}
+
+static void search_char(search_stream_t *state, char c)
+{
+    if (state->in_string) {
+        if (state->unicode_digits) { --state->unicode_digits; return; }
+        if (state->escape) {
+            state->escape = 0;
+            if (c == 'u') { state->unicode_digits = 4; c = '?'; }
+            else if (c == 'n' || c == 't' || c == 'r') c = ' ';
+        } else if (c == '\\') { state->escape = 1; return; }
+        else if (c == '"') {
+            state->in_string = 0;
+            state->text[state->used] = 0;
+            if (state->expect_value) { search_value(state, state->text); state->expect_value = 0; }
+            else copy_text(state->key, sizeof(state->key), state->text);
+            return;
+        }
+        if (state->used + 1 < sizeof(state->text)) state->text[state->used++] = c;
+        return;
+    }
+    if (state->in_number) {
+        if (c >= '0' && c <= '9') {
+            if (state->used + 1 < sizeof(state->text)) state->text[state->used++] = c;
+            return;
+        }
+        state->in_number = 0;
+        state->text[state->used] = 0;
+        search_value(state, state->text);
+        state->expect_value = 0;
+    }
+    if (c == '"') { state->in_string = 1; state->used = 0; }
+    else if (c == ':') state->expect_value = 1;
+    else if (state->expect_value && c >= '0' && c <= '9') {
+        state->in_number = 1; state->used = 0; state->text[state->used++] = c;
+    } else if (c != ' ' && c != '\t' && c != '\r' && c != '\n') state->expect_value = 0;
+}
+
+static int search_sink(const uint8_t *data, uint16_t length, void *context)
+{
+    search_stream_t *state = context;
+    for (uint16_t i = 0; i < length; ++i) search_char(state, (char)data[i]);
+    return 1;
+}
+
+static int search_term_char(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+           c == '-' || c == '_' || c == '.' || c == '+';
+}
+
+int archrepo_search(const char *term, archrepo_result_fn result, void *context)
+{
+    last_error = ARCHREPO_ERROR_NONE;
+    char path[256];
+    size_t n = append(path, 0, sizeof(path), "/packages/search/json/?q=");
+    for (const char *p = term; *p; ++p) {
+        if (!search_term_char(*p) || n + 4 >= sizeof(path)) { set_error(ARCHREPO_ERROR_PACKAGE_NAME); return -1; }
+        if (*p == '+') { path[n++] = '%'; path[n++] = '2'; path[n++] = 'B'; }
+        else path[n++] = *p;
+        path[n] = 0;
+    }
+    if (!term[0]) { set_error(ARCHREPO_ERROR_PACKAGE_NAME); return -1; }
+    n = append(path, n, sizeof(path), "&repo=Core&repo=Extra&arch=x86_64&arch=any");
+    if (n >= sizeof(path)) { set_error(ARCHREPO_ERROR_PACKAGE_NAME); return -1; }
+    search_state = (search_stream_t){0};
+    search_count = search_total = 0;
+    uint16_t status = 0;
+    uint32_t length = 0;
+    if (!net_https_request("archlinux.org", path, "GET", 0, 0, 0,
+                           search_sink, &search_state, &length, &status) || status != 200) {
+        set_error(ARCHREPO_ERROR_METADATA);
+        return -1;
+    }
+    if (search_state.in_number) search_char(&search_state, ' ');
+    search_flush(&search_state);
+    for (size_t i = 0; i < search_count; ++i)
+        result(search_results[i].repository, search_results[i].name,
+               search_results[i].version, search_results[i].description, context);
+    return (int)search_total;
 }
