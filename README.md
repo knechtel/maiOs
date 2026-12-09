@@ -497,3 +497,5 @@ anexa a imagem ext4 do maiOS.
 </p>
 
 ![maiOS - Login Screen](https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEgPx2Pi06t9SEhpPXhcH3g4Lg-0TRsGXGSu4WQZy8wnLmcFFy_jmmGCyHwl-xw24uDWmH49nbq3nBZROKHowW-v4hakZlJD-TO1hLpM-e94InGDbZxJUQLiM-KyuZBF3y8X2DD6OlUylQy2D1RwAu1DScD3jKOzwe6QrHQRlfSqq8EmrJkcVXOeHPcfXMgb/s1672/a_clean_ubuntu_style_login_screen_for_maios_a_pur.png)
+
+![maiOs Screenshot](https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEgTsg2vuQcrlStiIY5_Tqh2T8DM3M4yojyXUZ44qFUIirYsi551iLQWFJinNlyAYR3P5njbA8WGyhs3Xw_RDNdcftYUzHhyphenhyphenzW-N_J30U1BqJMSYhvNC9ocf5ToM6LJq0fKhBUusqVGWPwNMvV9nqDgZLMxxkbjkN3s_L6Dw60YAhjD9U0_7qSQFm4Rwo4yd/s1920/screenshot-2026-12-09_18-04-06.png)
