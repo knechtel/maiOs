@@ -1,6 +1,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "memory.h"
+#include "klock.h"
+#include "percpu.h"
+#include "tlb.h"
 #include "scheduler.h"
 
 #define PAGE_SIZE 4096ull
@@ -34,7 +37,14 @@ static uint64_t first_free_page;
 extern uint64_t pml4_table[];
 extern uint64_t pdpt_table[];
 extern uint8_t _kernel_end[];
-static uint64_t *active_pml4;
+/* Raiz das tabelas de página ativa NESTA CPU: vem do CR3, que é por CPU. */
+static inline uint64_t *active_pml4_root(void)
+{
+    uint64_t cr3;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+    return (uint64_t *)(uintptr_t)(cr3 & PAGE_ADDRESS);
+}
+#define active_pml4 (active_pml4_root())
 
 static uint64_t align_page(uint64_t address)
 {
@@ -95,7 +105,6 @@ int memory_init(const memory_range_t *input, unsigned int count)
         pml4_table[i] = 0;
     }
     for (unsigned int i = 256; i < 512; ++i) pdpt_table[i] = 0;
-    active_pml4 = pml4_table;
     uint64_t cr3;
     __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
     __asm__ volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
@@ -145,9 +154,10 @@ uint64_t memory_checkpoint(void)
 void memory_reset_user(uint64_t checkpoint)
 {
     if (!checkpoint || checkpoint > next_free_page) return;
-    for (unsigned int i = 1; i < 256; ++i) active_pml4[i] = 0;
+    uint64_t *root = active_pml4;
+    for (unsigned int i = 1; i < 256; ++i) root[i] = 0;
     free_page_count = 0;
-    uint64_t *active_pdpt = (uint64_t *)(uintptr_t)(active_pml4[0] & PAGE_ADDRESS);
+    uint64_t *active_pdpt = (uint64_t *)(uintptr_t)(root[0] & PAGE_ADDRESS);
     for (unsigned int i = 256; i < 512; ++i) active_pdpt[i] = 0;
     next_free_page = checkpoint;
     current_range = range_at(checkpoint);
@@ -155,6 +165,7 @@ void memory_reset_user(uint64_t checkpoint)
     uint64_t cr3;
     __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
     __asm__ volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
+    tlb_shootdown(cr3 & PAGE_ADDRESS, TLB_FLUSH);
 }
 
 uint64_t memory_current_address_space(void)
@@ -172,8 +183,32 @@ uint64_t memory_kernel_address_space(void)
 void memory_switch_address_space(uint64_t address_space)
 {
     if (!address_space || (address_space & (PAGE_SIZE - 1))) return;
-    active_pml4 = (uint64_t *)(uintptr_t)address_space;
+    uint64_t flags;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
     __asm__ volatile("mov %0, %%cr3" : : "r"(address_space) : "memory");
+    this_cpu()->active_space = address_space;
+    if (flags & 0x200) __asm__ volatile("sti" : : : "memory");
+}
+
+/* ---- Coerência de TLB entre CPUs ----------------------------------------
+ * flush_page() invalida a página no TLB local e anota que outras CPUs com o
+ * mesmo CR3 também precisam invalidar; tlb_sync() manda um único shootdown no
+ * fim da operação, em vez de um IPI por página. Toda função pública que altera
+ * PTEs de um espaço possivelmente ativo em outra CPU termina com tlb_sync(),
+ * ainda com o kernel lock: nenhuma página liberada é reaproveitada antes. */
+static int tlb_remote_pending;
+
+static void flush_page(uint64_t virtual_address)
+{
+    __asm__ volatile("invlpg (%0)" : : "r"((uintptr_t)virtual_address) : "memory");
+    tlb_remote_pending = 1;
+}
+
+static void tlb_sync(void)
+{
+    if (!tlb_remote_pending) return;
+    tlb_remote_pending = 0;
+    tlb_shootdown(memory_current_address_space(), TLB_FLUSH);
 }
 
 static void copy_physical_page(uint64_t destination, uint64_t source)
@@ -201,6 +236,12 @@ static void release_user_mapping(uint64_t entry)
 void memory_clear_user_space(uint64_t address_space)
 {
     if (!address_space) return;
+    /* Outras CPUs ainda com este CR3 (ex.: threads mortas que não saíram da
+     * CPU) passam para o espaço do kernel antes de as páginas serem soltas;
+     * se tocarem memória de usuário, caem na falha de página e saem. O
+     * espaço do kernel nunca é expulso: as tarefas de kernel o usam. */
+    tlb_shootdown(address_space,
+                  address_space == memory_kernel_address_space() ? TLB_FLUSH : TLB_EVICT);
     uint64_t *root = (uint64_t *)(uintptr_t)address_space;
     for (unsigned int i = 0; i < 256; ++i) {
         if (!(root[i] & PAGE_PRESENT)) continue;
@@ -333,6 +374,9 @@ int memory_clone_address_space(uint64_t *address_space)
         }
     }
     __asm__ volatile("mov %0, %%cr3" : : "r"(source_root) : "memory");
+    /* As páginas do pai viraram COW somente leitura: threads dele em outras
+     * CPUs não podem continuar escrevendo por entradas velhas do TLB. */
+    tlb_shootdown(source_root, TLB_FLUSH);
     *address_space = root_page;
     return 1;
 
@@ -352,14 +396,14 @@ static uint64_t *user_pte(uint64_t virtual_address, int create)
     unsigned int pt_index = (unsigned int)((virtual_address >> 12) & 0x1ffu);
     if (pml4_index >= 256) return 0;
 
-    if (!active_pml4) active_pml4 = pml4_table;
-    uint64_t pml4_entry = active_pml4[pml4_index];
+    uint64_t *root = active_pml4;
+    uint64_t pml4_entry = root[pml4_index];
     if (!(pml4_entry & PAGE_PRESENT)) {
         if (!create) return 0;
         uint64_t page = memory_alloc_page();
         if (!page) return 0;
-        active_pml4[pml4_index] = page | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
-        pml4_entry = active_pml4[pml4_index];
+        root[pml4_index] = page | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
+        pml4_entry = root[pml4_index];
     }
     uint64_t *pdpt = (uint64_t *)(uintptr_t)(pml4_entry & PAGE_ADDRESS);
 
@@ -395,7 +439,7 @@ static int materialize_lazy(uint64_t *entry, uint64_t virtual_address, int write
     if (!physical) return 0;
     *entry = physical | PAGE_PRESENT | PAGE_USER | PAGE_RESERVED |
              ((mapping & PAGE_LAZY_WRITABLE) ? PAGE_WRITABLE : 0);
-    __asm__ volatile("invlpg (%0)" : : "r"((uintptr_t)virtual_address) : "memory");
+    flush_page(virtual_address);
     return 1;
 }
 
@@ -423,22 +467,47 @@ static int make_private(uint64_t *entry, uint64_t virtual_address)
     uint64_t flags = mapping & ~(PAGE_ADDRESS | PAGE_COW | PAGE_COW_WRITABLE);
     if (mapping & PAGE_COW_WRITABLE) flags |= PAGE_WRITABLE;
     *entry = physical | flags;
-    __asm__ volatile("invlpg (%0)" : : "r"((uintptr_t)virtual_address) : "memory");
+    flush_page(virtual_address);
     scheduler_critical_leave();
     return 1;
 }
 
+static int handle_user_write_fault_locked(uint64_t address, uint64_t error);
+
+/* Entrada pelo stub de falha de página (IF=0): tabelas de página e contagem
+ * de referências dos frames são estado global, protegido pelo kernel lock. */
 int memory_handle_user_write_fault(uint64_t address, uint64_t error)
+{
+    kernel_lock_acquire();
+    task_exit_if_killed();
+    int handled = handle_user_write_fault_locked(address, error);
+    tlb_sync();
+    kernel_lock_release();
+    return handled;
+}
+
+static int handle_user_write_fault_locked(uint64_t address, uint64_t error)
 {
     uint64_t page = address & ~(PAGE_SIZE - 1);
     uint64_t *entry = user_pte(page, 0);
     if (!entry) return 0;
+    /* Falha espúria: outra thread do mesmo processo, em outra CPU, já
+     * resolveu esta página (COW ou página preguiçosa) enquanto esta CPU
+     * esperava o kernel lock com a entrada velha no TLB. Basta invalidar a
+     * entrada local e repetir o acesso. */
+    uint64_t mapping = *entry;
+    int write = (error & 2u) != 0;
+    if ((mapping & (PAGE_PRESENT | PAGE_USER)) == (PAGE_PRESENT | PAGE_USER) &&
+        (!write || (mapping & PAGE_WRITABLE))) {
+        __asm__ volatile("invlpg (%0)" : : "r"((uintptr_t)page) : "memory");
+        return 1;
+    }
     if (!(error & 1u)) return materialize_lazy(entry, page, (error & 2u) != 0);
     const uint64_t required = PAGE_PRESENT | PAGE_USER | PAGE_COW | PAGE_COW_WRITABLE;
     return (*entry & required) == required && make_private(entry, page);
 }
 
-int memory_map_user_page(uint64_t virtual_address, uint64_t physical_address,
+static int memory_map_user_page_unsynced(uint64_t virtual_address, uint64_t physical_address,
                          int writable)
 {
     if ((virtual_address & (PAGE_SIZE - 1)) ||
@@ -450,17 +519,17 @@ int memory_map_user_page(uint64_t virtual_address, uint64_t physical_address,
         if (writable) {
             if (!make_private(entry, virtual_address)) return 0;
             *entry |= PAGE_WRITABLE;
-            __asm__ volatile("invlpg (%0)" : : "r"((uintptr_t)virtual_address) : "memory");
+            flush_page(virtual_address);
         }
         return 1;
     }
     *entry = physical_address | PAGE_PRESENT | PAGE_USER |
              (writable ? PAGE_WRITABLE : 0);
-    __asm__ volatile("invlpg (%0)" : : "r"((uintptr_t)virtual_address) : "memory");
+    flush_page(virtual_address);
     return 1;
 }
 
-int memory_map_user_page_shared(uint64_t virtual_address, uint64_t physical_address,
+static int memory_map_user_page_shared_unsynced(uint64_t virtual_address, uint64_t physical_address,
                                 int writable)
 {
     if (physical_address >= physical_memory_limit || (physical_address & (PAGE_SIZE - 1)))
@@ -474,7 +543,7 @@ int memory_map_user_page_shared(uint64_t virtual_address, uint64_t physical_addr
     if (!entry) return 0;
     ++*mappings;
     *entry |= PAGE_SHARED;
-    __asm__ volatile("invlpg (%0)" : : "r"((uintptr_t)virtual_address) : "memory");
+    flush_page(virtual_address);
     return 1;
 }
 
@@ -496,7 +565,7 @@ void memory_page_unref(uint64_t physical_address)
     if (*references && --*references == 0) memory_free_page(physical_address);
 }
 
-int memory_map_user_page_cow(uint64_t virtual_address, uint64_t physical_address,
+static int memory_map_user_page_cow_unsynced(uint64_t virtual_address, uint64_t physical_address,
                              int writable)
 {
     if ((virtual_address & (PAGE_SIZE - 1)) || (physical_address & (PAGE_SIZE - 1)) ||
@@ -506,7 +575,7 @@ int memory_map_user_page_cow(uint64_t virtual_address, uint64_t physical_address
     if (!memory_page_ref(physical_address)) return 0;
     *entry = physical_address | PAGE_PRESENT | PAGE_USER | PAGE_COW |
              (writable ? PAGE_COW_WRITABLE : 0);
-    __asm__ volatile("invlpg (%0)" : : "r"((uintptr_t)virtual_address) : "memory");
+    flush_page(virtual_address);
     return 1;
 }
 
@@ -565,7 +634,7 @@ static int user_range_valid(uint64_t address, size_t length)
            !(length & (PAGE_SIZE - 1));
 }
 
-int memory_reserve_user(uint64_t address, size_t length)
+static int memory_reserve_user_unsynced(uint64_t address, size_t length)
 {
     if (!user_range_valid(address, length)) return 0;
     uint64_t end = address + length;
@@ -576,12 +645,12 @@ int memory_reserve_user(uint64_t address, size_t length)
             return 0;
         }
         *entry = PAGE_USER | PAGE_RESERVED;
-        __asm__ volatile("invlpg (%0)" : : "r"((uintptr_t)current) : "memory");
+        flush_page(current);
     }
     return 1;
 }
 
-int memory_unmap_user(uint64_t address, size_t length)
+static int memory_unmap_user_unsynced(uint64_t address, size_t length)
 {
     if (!user_range_valid(address, length)) return 0;
     for (uint64_t current = address; current < address + length; current += PAGE_SIZE) {
@@ -590,12 +659,12 @@ int memory_unmap_user(uint64_t address, size_t length)
             release_user_mapping(*entry);
             *entry = 0;
         }
-        __asm__ volatile("invlpg (%0)" : : "r"((uintptr_t)current) : "memory");
+        flush_page(current);
     }
     return 1;
 }
 
-int memory_protect_user(uint64_t address, size_t length, int protection)
+static int memory_protect_user_unsynced(uint64_t address, size_t length, int protection)
 {
     if (!user_range_valid(address, length)) return 0;
     uint64_t end = address + length;
@@ -608,7 +677,7 @@ int memory_protect_user(uint64_t address, size_t length, int protection)
             /* Never touched: just record what a first access may do. */
             *entry &= ~(PAGE_LAZY | PAGE_LAZY_WRITABLE | PAGE_PRESENT);
             if (protection) *entry |= PAGE_LAZY | ((protection & 2) ? PAGE_LAZY_WRITABLE : 0);
-            __asm__ volatile("invlpg (%0)" : : "r"((uintptr_t)current) : "memory");
+            flush_page(current);
             continue;
         }
         if (*entry & PAGE_RESERVED) {
@@ -619,7 +688,7 @@ int memory_protect_user(uint64_t address, size_t length, int protection)
         uint64_t writable_flag = (*entry & PAGE_COW) ? PAGE_COW_WRITABLE : PAGE_WRITABLE;
         if (protection & 2) *entry |= writable_flag;
         else *entry &= ~writable_flag;
-        __asm__ volatile("invlpg (%0)" : : "r"((uintptr_t)current) : "memory");
+        flush_page(current);
     }
     return 1;
 }
@@ -661,3 +730,54 @@ int memory_copy_to_user(uint64_t destination, const void *source, size_t length)
 {
     return user_copy((void *)source, destination, length, 1);
 }
+
+int memory_map_user_page(uint64_t virtual_address, uint64_t physical_address,
+                         int writable)
+{
+    int result = memory_map_user_page_unsynced(virtual_address, physical_address, writable);
+    tlb_sync();
+    return result;
+}
+
+
+int memory_map_user_page_shared(uint64_t virtual_address, uint64_t physical_address,
+                                int writable)
+{
+    int result = memory_map_user_page_shared_unsynced(virtual_address, physical_address, writable);
+    tlb_sync();
+    return result;
+}
+
+
+int memory_map_user_page_cow(uint64_t virtual_address, uint64_t physical_address,
+                             int writable)
+{
+    int result = memory_map_user_page_cow_unsynced(virtual_address, physical_address, writable);
+    tlb_sync();
+    return result;
+}
+
+
+int memory_reserve_user(uint64_t address, size_t length)
+{
+    int result = memory_reserve_user_unsynced(address, length);
+    tlb_sync();
+    return result;
+}
+
+
+int memory_unmap_user(uint64_t address, size_t length)
+{
+    int result = memory_unmap_user_unsynced(address, length);
+    tlb_sync();
+    return result;
+}
+
+
+int memory_protect_user(uint64_t address, size_t length, int protection)
+{
+    int result = memory_protect_user_unsynced(address, length, protection);
+    tlb_sync();
+    return result;
+}
+

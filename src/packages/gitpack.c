@@ -657,7 +657,8 @@ int git_install_pack(const char *pack_filename,const char *commit_text,const cha
     uint8_t commit_oid[20],tree_oid[20],header[12],trailer[20],calculated[20];
     if(!hex_to_oid(commit_text,commit_oid))return 0;
     uint32_t file_size=0;
-    if(!ext4_read_start(pack_filename,&file_size)||file_size<32)return 0;
+    int started=ext4_read_start(pack_filename,&file_size);
+    if(!started||file_size<32){if(started)ext4_read_end();return 0;}
     pack_reader_t reader={0};reader.file_size=file_size;reader.hash_end=file_size-20;br_sha1_init(&reader.hash);
     if(!pack_bytes(&reader,header,sizeof(header))||header[0]!='P'||header[1]!='A'||header[2]!='C'||header[3]!='K'){
         ext4_read_end();return 0;

@@ -1,3 +1,4 @@
+#include "klock.h"
 #include "desktop_theme.h"
 #include <stdint.h>
 #include <stddef.h>
@@ -18,6 +19,9 @@
 #include "terminal_auth.h"
 #include "login_screen.h"
 #include "platform_power.h"
+#include "apic.h"
+#include "smp.h"
+#include "percpu.h"
 
 extern const uint8_t _binary_ssh_server_start[];
 extern const uint8_t _binary_ssh_server_end[];
@@ -167,6 +171,7 @@ static int streq(const char *left, const char *right);
 static int starts_with(const char *text, const char *prefix);
 static void print(const char *text);
 static void put_char(char c);
+static void print_cpu_summary(void);
 static char read_key(void);
 static char read_key_mode(int wait);
 static void prompt(void);
@@ -1688,7 +1693,7 @@ int64_t maios_display_syscall(uint64_t number, uint64_t argument, uint64_t timeo
         if (event.type)
             return memory_copy_to_user(argument, &event, sizeof(event)) ? 1 : -14;
         if (timeout && scheduler_ticks() < deadline)
-            __asm__ volatile("sti; hlt; cli" : : : "memory");
+            kernel_lock_wait_interrupt();
     } while (scheduler_ticks() < deadline);
     return 0;
 }
@@ -2487,7 +2492,7 @@ static void win_desktop(void){
   int click=gui_mouse_poll();
   /* Once Firefox or NetSurf owns the display, the desktop must not repaint
    * over its framebuffer or consume clicks intended for the Wayland client. */
-  if(gui_netsurf_active){gui_firefox_splash();browser_was_open=1;__asm__ volatile("hlt");continue;}
+  if(gui_netsurf_active){gui_firefox_splash();browser_was_open=1;kernel_lock_wait_interrupt();continue;}
   if(browser_was_open){browser_was_open=0;gui_cursor_restore();gui_draw(menu,window);}
   if(gui_dragging_window&&!(gui_mouse_buttons&1))gui_dragging_window=0;
   if(gui_dragging_window&&(gui_mouse_buttons&1)){
@@ -2644,7 +2649,7 @@ static void win_desktop(void){
    if(!gui_terminal_active&&!gui_netsurf_active){gui_cursor_restore();gui_draw(menu,window);}
   }
   if(serial_console_ready&&(inb(0x3FD)&1)){if(inb(0x3F8)==27)break;}
-  __asm__ volatile("hlt");
+  kernel_lock_wait_interrupt();
  }
  gui_terminal_active=0;for(int i=0;i<GUI_WINDOWS;++i)gui_minimized[i]=0;gui_stack_count=0;
  gui_terminal_started=0;gui_command_length=0;gui_terminal_current=-1;
@@ -4148,6 +4153,7 @@ static void execute_command(char *command)
         put_char('\n');
     } else if (streq(command, "about")) {
         print("maiOs - kernel experimental x86_64\nExecutando em long mode.\n");
+        print_cpu_summary();
     } else if (streq(command,"python")) {
         if (background_python_state == 1) print("CPython esta ocupado pelo script em segundo plano.\n");
         else if (maios_cpython_initialize() < 0) print("Nao foi possivel iniciar o CPython.\n");
@@ -5015,7 +5021,7 @@ static int login_submit(int *setup, const char *user, const char *password,
 static void login_retry_delay(void)
 {
     uint64_t retry_at = scheduler_ticks() + 100;
-    while (scheduler_ticks() < retry_at) __asm__ volatile("hlt");
+    while (scheduler_ticks() < retry_at) kernel_lock_wait_interrupt();
 }
 
 static void text_login(int *setup)
@@ -5258,7 +5264,7 @@ static void graphical_login(int *setup)
             x = gui_mouse_x;
             y = gui_mouse_y;
         }
-        if (!key && !click) __asm__ volatile("hlt");
+        if (!key && !click) kernel_lock_wait_interrupt();
     }
     gui_cursor_restore();
     terminal_auth_clear(password, sizeof(password));
@@ -5373,8 +5379,80 @@ static unsigned int boot_memory_ranges(uint32_t magic, uint32_t info_address,
     return 1;
 }
 
+/* Timer do escalonador e CPUs acordadas pelo smp_init(). */
+static uint64_t boot_tsc;
+
+static void print_cpu_summary(void)
+{
+    print("Escalonador de tarefas ativo (");
+    if (timer_source() == TIMER_SOURCE_LAPIC) {
+        print("LAPIC timer ");
+        print_u32(SCHEDULER_HZ);
+        print(" Hz, ");
+        print_u32((uint32_t)(lapic_timer_frequency() / 1000u));
+        print(" kHz");
+    } else {
+        print("PIT ");
+        print_u32(SCHEDULER_HZ);
+        print(" Hz");
+    }
+    print(").\nCPUs: ");
+    print_u32(smp_online_count());
+    print(" de ");
+    print_u32(smp_cpu_count());
+    print(" online (APIC IDs:");
+    for (unsigned int i = 0; i < smp_cpu_count(); ++i) {
+        put_char(' ');
+        print_u32(smp_cpu_apic_id(i));
+        if (!smp_cpu_online(i)) put_char('!');
+    }
+    print("); escalonador em todas as CPUs online.\n");
+    uint64_t elapsed = __builtin_ia32_rdtsc() - boot_tsc;
+    for (unsigned int i = 0; i < smp_cpu_count(); ++i) {
+        const cpu_local_t *cpu = cpu_local(i);
+        uint64_t total = cpu->busy_ticks + cpu->idle_ticks;
+        print("  CPU ");
+        print_u32(i);
+        print(": ");
+        print_u32(total ? (uint32_t)(cpu->busy_ticks * 100u / total) : 0);
+        print("% ocupada, ");
+        print_u32((uint32_t)cpu->context_switches);
+        print(" trocas de tarefa, ");
+        print_u32((uint32_t)cpu->ipis_received);
+        print(" IPIs, ");
+        print_u32(elapsed ? (uint32_t)(cpu->lock_wait_cycles * 100u / elapsed) : 0);
+        print("% esperando o kernel lock\n");
+    }
+    uint64_t requests, bytes, cycles;
+    virtio_blk_stats(&requests, &bytes, &cycles);
+    print("  Disco: ");
+    print_u32((uint32_t)requests);
+    print(" pedidos, ");
+    print_u32((uint32_t)(bytes >> 20));
+    print(" MiB, ");
+    print_u32(elapsed ? (uint32_t)(cycles * 100u / elapsed) : 0);
+    print(virtio_blk_irq_enabled() ? "% do tempo com pedido no dispositivo (MSI-X)\n"
+                                   : "% do tempo com pedido no dispositivo (polling)\n");
+    uint64_t block_writes, flushes, room_flushes, write_requests;
+    ext4_cache_stats(&block_writes, &flushes, &room_flushes, &write_requests);
+    print("  Cache ext4: ");
+    print_u32((uint32_t)block_writes);
+    print(" blocos escritos, ");
+    print_u32((uint32_t)write_requests);
+    print(" pedidos de escrita em ");
+    print_u32((uint32_t)flushes);
+    print(" gravacoes (");
+    print_u32((uint32_t)room_flushes);
+    print(" por falta de lugar)\n");
+}
+
 void kernel_main(uint32_t boot_magic_value, uint32_t boot_info_address)
 {
+    /* TSS da CPU 0 antes de tudo: é por ele que o kernel lock identifica a
+     * CPU, e o lock já é usado no boot (virtio, DHCP). */
+    extern uint8_t kernel_stack_top[];
+    percpu_install(0, (uint64_t)(uintptr_t)kernel_stack_top);
+    boot_tsc = __builtin_ia32_rdtsc();
     /* Keep console output on COM1 so it survives a VGA screen reset. */
     outb(0x3F9, 0x00);
     outb(0x3FB, 0x80);
@@ -5443,8 +5521,9 @@ void kernel_main(uint32_t boot_magic_value, uint32_t boot_info_address)
         print("Placa E1000 nao encontrada ou falha na inicializacao.\n");
     }
     scheduler_init();
+    smp_init(boot_magic_value, boot_info_address);
     initialize_realtime();
-    print("Escalonador de tarefas ativo (timer 100 Hz).\n");
+    print_cpu_summary();
     print("Preparando autenticacao...\n");
     if (gui_fb) {
         gui_fill_physical(0, 0, (int)gui_width, (int)gui_height, 0x00152136);

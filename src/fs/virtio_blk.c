@@ -1,5 +1,10 @@
 #include "virtio_blk.h"
 #include "scheduler.h"
+#include "apic.h"
+#include "fslock.h"
+#include "klock.h"
+#include "tlb.h"
+#include "percpu.h"
 
 #define PCI_ADDRESS 0x0CF8
 #define PCI_DATA 0x0CFC
@@ -11,6 +16,13 @@
 #define VIRTQ_MAX_SIZE 256
 #define DESC_NEXT 1
 #define DESC_WRITE 2
+#define VIRTIO_MSI_CONFIG_VECTOR 20 /* existem só com MSI-X ligado */
+#define VIRTIO_MSI_QUEUE_VECTOR 22
+#define VIRTIO_NO_VECTOR 0xFFFFu
+#define PCI_CAP_MSIX 0x11u
+#define MSI_ADDRESS_BASE 0xFEE00000u
+#define MSIX_TABLE_LIMIT 0x400000000ull /* fora do mapa de identidade (16 GiB) */
+#define COMPLETION_KEY 0x5649524f00000001ull /* "VIRO" */
 #define IO_TIMEOUT_TICKS 800u /* 8 seconds with the 100 Hz PIT. */
 #define BOOT_POLL_LIMIT 100000000u
 #define RUNTIME_POLL_LIMIT 1000000000u
@@ -40,6 +52,13 @@ static volatile uint8_t request_status;
 static uint16_t io_base;
 static uint8_t ready;
 static int last_error;
+static uint64_t stat_requests, stat_bytes, stat_cycles;
+/* Com MSI-X, cada pedido concluído gera uma interrupção que incrementa
+ * `completions` e acorda quem espera. */
+static uint8_t irq_enabled, irq_attempted;
+static uint8_t pci_bus, pci_device, pci_function;
+static volatile uint32_t completions;
+static volatile uint32_t irq_waiting;
 
 static inline void outb(uint16_t port, uint8_t value)
 { __asm__ volatile("outb %0,%1" : : "a"(value), "Nd"(port)); }
@@ -93,6 +112,74 @@ static int find_device(uint8_t *bus_out, uint8_t *device_out, uint8_t *function_
     return 0;
 }
 
+/* Liga o MSI-X do dispositivo com a entrada 0 apontando para o LAPIC desta
+ * CPU (o BSP, no boot) no vetor VIRTIO_BLK_VECTOR. Devolve 0 se não houver
+ * MSI-X utilizável; aí o driver segue só com polling. */
+static int msix_enable(uint8_t bus, uint8_t device, uint8_t function)
+{
+    if (!lapic_active()) return 0;
+    if (!((pci_read(bus, device, function, 0x04) >> 16) & 0x10u)) return 0;
+    uint8_t cap = (uint8_t)(pci_read(bus, device, function, 0x34) & 0xFCu);
+    for (unsigned int guard = 0; cap && guard < 48; ++guard) {
+        uint32_t header = pci_read(bus, device, function, cap);
+        if ((header & 0xFFu) == PCI_CAP_MSIX) break;
+        cap = (uint8_t)((header >> 8) & 0xFCu);
+    }
+    if (!cap) return 0;
+    uint32_t header = pci_read(bus, device, function, cap);
+    uint32_t table = pci_read(bus, device, function, (uint8_t)(cap + 4));
+    uint8_t bir = (uint8_t)(table & 7u);
+    if (bir > 5) return 0;
+    uint32_t bar = pci_read(bus, device, function, (uint8_t)(0x10 + 4 * bir));
+    if (bar & 1u) return 0;
+    uint64_t base = bar & ~0xFull;
+    if ((bar & 6u) == 4u && bir < 5)
+        base |= (uint64_t)pci_read(bus, device, function, (uint8_t)(0x14 + 4 * bir)) << 32;
+    base += table & ~7u;
+    if (!base || base >= MSIX_TABLE_LIMIT) return 0;
+    volatile uint32_t *entry = (volatile uint32_t *)(uintptr_t)base;
+    entry[0] = MSI_ADDRESS_BASE | ((lapic_id() & 0xFFu) << 12);
+    entry[1] = 0;
+    entry[2] = VIRTIO_BLK_VECTOR;
+    entry[3] = 0; /* desmascarada */
+    uint32_t control = ((header >> 16) | 0x8000u) & ~0x4000u; /* liga, sem máscara global */
+    pci_write(bus, device, function, cap, (header & 0xFFFFu) | (control << 16));
+    return 1;
+}
+
+void virtio_blk_irq_handler(void)
+{
+    __atomic_add_fetch(&completions, 1, __ATOMIC_RELEASE);
+    lapic_eoi();
+    if (!__atomic_load_n(&irq_waiting, __ATOMIC_ACQUIRE)) return;
+    /* Acordar mexe na tabela de tarefas (código C que pode usar SSE) e pega
+     * o kernel lock; a interrupção pode ter chegado no meio de código de
+     * usuário ou do kernel, então o estado de FPU é preservado. */
+    cpu_local_t *cpu = this_cpu();
+    __asm__ volatile("fxsave %0" : "=m"(cpu->fpu_scratch));
+    (void)task_wake_key(COMPLETION_KEY, MAIOS_TASK_LIMIT);
+    __asm__ volatile("fxrstor %0" : : "m"(cpu->fpu_scratch));
+}
+
+int virtio_blk_irq_enabled(void) { return irq_enabled; }
+
+/* O disco é montado antes de o LAPIC e a IDT do escalonador existirem; o
+ * MSI-X é ligado no primeiro pedido depois disso, entre dois pedidos (quem
+ * chama segura o fs lock, então nada está em voo).
+ * Com MSI-X ligado aparecem os registradores de vetor (e a configuração do
+ * dispositivo se desloca, mas este driver não a lê). Se o dispositivo
+ * recusar o vetor, ele volta a ler 0xFFFF e o driver fica no polling. */
+static void irq_setup(void)
+{
+    irq_attempted = 1;
+    if (!msix_enable(pci_bus, pci_device, pci_function)) return;
+    outw(io_base + VIRTIO_MSI_CONFIG_VECTOR, VIRTIO_NO_VECTOR);
+    outw(io_base + 14, 0);
+    outw(io_base + VIRTIO_MSI_QUEUE_VECTOR, 0);
+    irq_enabled = inw(io_base + VIRTIO_MSI_QUEUE_VECTOR) == 0;
+    if (!irq_enabled) outw(io_base + VIRTIO_MSI_QUEUE_VECTOR, VIRTIO_NO_VECTOR);
+}
+
 static uint32_t dma_address(const void *pointer)
 { return (uint32_t)(uintptr_t)pointer; }
 
@@ -120,22 +207,60 @@ static int transfer(uint32_t sector, uint8_t *data, uint32_t length, int write)
     __asm__ volatile("" : : : "memory");
     outw(io_base + 16, 0);
 
-    /* A fixed spin count can expire before the QEMU I/O thread is scheduled.
-       The PIT may be unavailable during boot or in interrupt-masked syscalls. */
-    uint64_t flags;
-    __asm__ volatile("pushfq; popq %0" : "=r"(flags));
+    /* A espera não segura o kernel lock: o pedido e o resto do estado do
+       disco são protegidos pelo fs lock (quem chama o segura), então as
+       outras CPUs seguem rodando enquanto o dispositivo trabalha.
+       Primeiro gira um pouco (leituras levam dezenas de microssegundos);
+       se demorar, dorme um tick por vez e deixa a CPU para outras tarefas.
+       Um número fixo de voltas pode acabar antes de a thread de I/O do QEMU
+       rodar, então o limite é por tempo quando o relógio já anda. */
     uint64_t started = scheduler_ticks();
-    int timed = started != 0 && (flags & 0x200u);
+    uint64_t tsc_started = __builtin_ia32_rdtsc();
+    ++stat_requests;
+    stat_bytes += length;
+    int timed = started != 0;
+    uint64_t spin_cycles = tsc_frequency() / 10000u; /* ~100 us */
     uint32_t poll_limit = timed ? RUNTIME_POLL_LIMIT : BOOT_POLL_LIMIT;
+    uint32_t held = kernel_lock_release_all();
+    uint64_t spin_start = __builtin_ia32_rdtsc();
+    int done = 0;
     for (uint32_t spins = 0; spins < poll_limit; ++spins) {
         __asm__ volatile("pause" : : : "memory");
-        if (*used_index != previous) {
-            if (request_status != 0) { last_error = 5; return 0; }
-            if (!write) for (uint32_t i = 0; i < length; ++i) data[i] = request_data[i];
-            return 1;
+        if (*used_index != previous) { done = 1; break; }
+        if ((spins & 63u) != 63u) continue;
+        tlb_poll();
+        if (timed && scheduler_ticks() - started >= IO_TIMEOUT_TICKS) break;
+        if (timed && spin_cycles && __builtin_ia32_rdtsc() - spin_start > spin_cycles &&
+            held && scheduler_can_block()) {
+            /* Dormir exige o kernel lock (o escalonador o passa adiante). Uma
+               seção crítica de quem chama (execve) é suspensa na espera. */
+            kernel_lock_reacquire(held);
+            uint64_t critical = scheduler_critical_suspend();
+            while (*used_index == previous &&
+                   scheduler_ticks() - started < IO_TIMEOUT_TICKS) {
+                if (!irq_enabled) { task_sleep_one_tick(); continue; }
+                /* Lê o contador antes de conferir o anel: uma interrupção
+                   entre as duas leituras faz o bloqueio voltar na hora. O
+                   prazo de 2 ticks cobre uma interrupção perdida. */
+                uint32_t seen = __atomic_load_n(&completions, __ATOMIC_ACQUIRE);
+                if (*used_index != previous) break;
+                __atomic_add_fetch(&irq_waiting, 1, __ATOMIC_ACQ_REL);
+                (void)task_block_on_if_u32_unchanged(COMPLETION_KEY, &completions, seen,
+                                                     scheduler_ticks() + 2);
+                __atomic_sub_fetch(&irq_waiting, 1, __ATOMIC_ACQ_REL);
+            }
+            scheduler_critical_resume(critical);
+            done = *used_index != previous;
+            held = kernel_lock_release_all();
+            break;
         }
-        if (timed && (spins & 1023u) == 1023u &&
-            scheduler_ticks() - started >= IO_TIMEOUT_TICKS) break;
+    }
+    kernel_lock_reacquire(held);
+    if (done) {
+        stat_cycles += __builtin_ia32_rdtsc() - tsc_started;
+        if (request_status != 0) { last_error = 5; return 0; }
+        if (!write) for (uint32_t i = 0; i < length; ++i) data[i] = request_data[i];
+        return 1;
     }
     /* The device may still own the request and its DMA buffer. Later callers
        must not rewrite them, even when retrying a different disk operation. */
@@ -154,7 +279,8 @@ int virtio_blk_init(void)
     if (bar == 0xFFFFFFFFu || !(bar & 1u) || !(bar & ~3u)) { last_error = 2; return 0; }
     io_base = (uint16_t)(bar & ~3u);
     uint32_t command = pci_read(bus, device, function, 0x04);
-    pci_write(bus, device, function, 0x04, (command & 0xFFFFu) | 0x0005u);
+    /* I/O (registradores legados), memória (tabela MSI-X) e bus master. */
+    pci_write(bus, device, function, 0x04, (command & 0xFFFFu) | 0x0007u);
 
     outb(io_base + 18, 0);
     outb(io_base + 18, VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER);
@@ -171,6 +297,8 @@ int virtio_blk_init(void)
     uint32_t used_offset = (avail_offset + 4u + (uint32_t)queue_size * sizeof(uint16_t) + 4095u) & ~4095u;
     used_index = (volatile uint16_t *)(queue_memory + used_offset + 2);
     outl(io_base + 8, dma_address(queue_memory) >> 12);
+    pci_bus = bus; pci_device = device; pci_function = function;
+    irq_enabled = irq_attempted = 0;
     if (inb(io_base + 18) & 0x80u) { last_error = 4; return 0; }
     outb(io_base + 18, VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_DRIVER_OK);
     ready = 1;
@@ -179,13 +307,14 @@ int virtio_blk_init(void)
 
 static int transfer_with_retry(uint32_t sector, uint8_t *data, uint32_t length, int write)
 {
-    scheduler_critical_enter();
+    fs_lock_enter();
+    if (!irq_attempted && ready && lapic_active() && scheduler_ticks()) irq_setup();
     int result = 0;
     for (uint8_t attempt = 0; ready && attempt < 3; ++attempt) {
         result = transfer(sector, data, length, write);
         if (result) break;
     }
-    scheduler_critical_leave();
+    fs_lock_leave();
     return result;
 }
 
@@ -206,8 +335,19 @@ int virtio_blk_read_blocks(uint32_t first_sector, uint32_t count, uint8_t *data)
     if (!count || count > VIRTIO_BLK_MAX_READ_BLOCKS) return 0;
     return transfer_with_retry(first_sector, data, count * 1024u, 0);
 }
+int virtio_blk_write_blocks(uint32_t first_sector, uint32_t count, const uint8_t *data)
+{
+    if (!count || count > VIRTIO_BLK_MAX_READ_BLOCKS) return 0;
+    return transfer_with_retry(first_sector, (uint8_t *)data, count * 1024u, 1);
+}
 int virtio_blk_write_block(uint32_t first_sector, const uint8_t data[1024])
 {
     return transfer_with_retry(first_sector, (uint8_t *)data, 1024, 1);
 }
 int virtio_blk_last_error(void) { return last_error; }
+void virtio_blk_stats(uint64_t *requests, uint64_t *bytes, uint64_t *cycles)
+{
+    *requests = stat_requests;
+    *bytes = stat_bytes;
+    *cycles = stat_cycles;
+}

@@ -1,4 +1,7 @@
 #include <stdint.h>
+#include "percpu.h"
+#include "klock.h"
+#include "fslock.h"
 #include "linux_compat.h"
 #include "maios_display.h"
 #include "memory.h"
@@ -18,7 +21,6 @@ static void linux_trace_write(const char *text, size_t length);
 static void linux_trace_hex64(uint64_t value);
 extern void maios_debug_write(const char *text, size_t length);
 
-#define TSS_SELECTOR 0x38u
 #define LINUX_ENOSYS 38
 #define LINUX_EBADF 9
 #define LINUX_EXIT_SENTINEL ((int64_t)0x8000000000000000ull)
@@ -34,6 +36,9 @@ extern void maios_debug_write(const char *text, size_t length);
 #define ARCH_GET_FS 0x1003u
 #define ARCH_GET_GS 0x1004u
 
+/* Área de syscall de cada TAREFA (o nome é histórico): o GS base aponta para
+ * a da tarefa atual e o escalonador o troca junto com a tarefa, então ela não
+ * serve como dado por CPU. O estado por CPU fica em percpu.h. */
 typedef struct { uint64_t user_rsp, kernel_rsp, return_rsp, exit_code, kernel_rflags; } syscall_cpu_t;
 #define LINUX_THREAD_STACK_SIZE 65536u
 static syscall_cpu_t syscall_cpus[MAIOS_TASK_LIMIT];
@@ -437,7 +442,7 @@ static int64_t eventfd_io(int index, uint64_t address, uint64_t size, int write)
         eventfds[index].value += increment;
     } else {
         while (!value && !eventfds[index].nonblock && eventfds[index].used) {
-            __asm__ volatile("sti; hlt; cli" : : : "memory");
+            kernel_lock_wait_interrupt();
             value = eventfds[index].value;
         }
         if (!eventfds[index].used) return -LINUX_EBADF;
@@ -493,19 +498,6 @@ extern void maios_linux_console_size(unsigned short *rows, unsigned short *cols)
 extern int maios_background_ssh_should_exit(void);
 extern void maios_gui_poll_mouse(void);
 
-typedef struct __attribute__((packed)) {
-    uint32_t reserved0;
-    uint64_t rsp0, rsp1, rsp2;
-    uint64_t reserved1;
-    uint64_t ist1, ist2, ist3, ist4, ist5, ist6, ist7;
-    uint64_t reserved2;
-    uint16_t reserved3;
-    uint16_t iomap_base;
-} x86_64_tss_t;
-
-static x86_64_tss_t kernel_tss;
-extern uint64_t gdt[];
-extern uint8_t kernel_stack_top[];
 
 static syscall_cpu_t *current_syscall_cpu(void)
 {
@@ -555,25 +547,10 @@ void linux_timer_tick(uint64_t now)
     }
 }
 
-static void tss_descriptor_set(uint64_t *descriptor, uint64_t base, uint32_t limit)
+/* MSRs de syscall/sysret: cada CPU tem os seus, então os APs também chamam
+ * esta função. O TSS de cada CPU fica em percpu.c. */
+void linux_compat_cpu_init(void)
 {
-    uint64_t low = 0;
-    low |= (uint64_t)(limit & 0xffffu);
-    low |= (base & 0xffffffu) << 16;
-    low |= (uint64_t)0x89u << 40; /* present, available 64-bit TSS */
-    low |= (uint64_t)((limit >> 16) & 0x0fu) << 48;
-    low |= ((base >> 24) & 0xffu) << 56;
-    descriptor[0] = low;
-    descriptor[1] = base >> 32;
-}
-
-void linux_compat_init(void)
-{
-    kernel_tss.rsp0 = (uint64_t)(uintptr_t)kernel_stack_top;
-    kernel_tss.iomap_base = sizeof(kernel_tss);
-    tss_descriptor_set(&gdt[7], (uint64_t)(uintptr_t)&kernel_tss,
-                       sizeof(kernel_tss) - 1);
-    __asm__ volatile("ltr %0" : : "r"((uint16_t)TSS_SELECTOR) : "memory");
     uint32_t efer_low, efer_high;
     uint64_t star = ((uint64_t)0x23 << 48) | ((uint64_t)0x18 << 32);
     __asm__ volatile("rdmsr" : "=a"(efer_low), "=d"(efer_high) : "c"(MSR_EFER));
@@ -583,8 +560,15 @@ void linux_compat_init(void)
     __asm__ volatile("wrmsr" : : "c"(MSR_STAR), "a"((uint32_t)star), "d"((uint32_t)(star >> 32)));
     __asm__ volatile("wrmsr" : : "c"(MSR_LSTAR), "a"((uint32_t)lstar), "d"((uint32_t)(lstar >> 32)));
     __asm__ volatile("wrmsr" : : "c"(MSR_FMASK), "a"(0x4700u), "d"(0));
-    __asm__ volatile("wrmsr" : : "c"(MSR_GS_BASE), "a"((uint32_t)(uintptr_t)&syscall_cpus[0]), "d"((uint32_t)((uintptr_t)&syscall_cpus[0] >> 32)));
-    __asm__ volatile("wrmsr" : : "c"(MSR_KERNEL_GS_BASE), "a"(0), "d"(0));
+    wrmsr64(MSR_GS_BASE, 0);
+    wrmsr64(MSR_KERNEL_GS_BASE, 0);
+}
+
+void linux_compat_init(void)
+{
+    linux_compat_cpu_init();
+    /* A tarefa 0 (kernel_main) começa com a sua área de syscall no GS. */
+    wrmsr64(MSR_GS_BASE, (uint64_t)(uintptr_t)&syscall_cpus[0]);
 }
 
 void linux_scheduler_set_context(uint64_t fs_base, uint64_t gs_base,
@@ -594,14 +578,14 @@ void linux_scheduler_set_context(uint64_t fs_base, uint64_t gs_base,
     wrmsr64(MSR_FS_BASE, fs_base);
     wrmsr64(MSR_GS_BASE, gs_base);
     wrmsr64(MSR_KERNEL_GS_BASE, kernel_gs_base);
-    kernel_tss.rsp0 = kernel_stack ? kernel_stack : (uint64_t)(uintptr_t)kernel_stack_top;
+    percpu_set_kernel_stack(kernel_stack);
 }
 
 void linux_set_kernel_stack(uint64_t stack_top)
 {
     unsigned int id = task_current_id();
     syscall_cpus[id].kernel_rsp = stack_top;
-    kernel_tss.rsp0 = stack_top;
+    percpu_set_kernel_stack(stack_top);
     task_set_current_kernel_stack(stack_top);
     uint64_t cpu_base = (uint64_t)(uintptr_t)&syscall_cpus[id];
     wrmsr64(MSR_FS_BASE, 0);
@@ -627,8 +611,7 @@ void linux_exec_set_state(uint64_t user_stack)
 
 void linux_process_reset(void)
 {
-    uint64_t flags;
-    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
+    uint64_t flags = kernel_lock_irqsave();
     task_kill_linux_threads();
     linux_lifecycle_trace_count = 0;
     linux_wait_trace_count = 0;
@@ -670,7 +653,7 @@ void linux_process_reset(void)
     canonical_length = canonical_offset = 0;
     maios_linux_console_reset();
     wrmsr64(MSR_FS_BASE, 0);
-    __asm__ volatile("pushq %0; popfq" : : "r"(flags) : "memory", "cc");
+    kernel_lock_irqrestore(flags);
 }
 
 void linux_process_set_address_space(uint64_t address_space)
@@ -883,6 +866,10 @@ static void linux_process_exit(uint32_t wait_status, int group_exit)
     unsigned int pid = linux_process_pids[id];
     unsigned int leader = pid ? pid - 1 : id;
     linux_process_t *process = &linux_processes[leader];
+    /* Antes de parar threads irmãs: com o fs lock aqui, nenhuma delas está no
+     * meio de uma operação de arquivos (esperando o disco sem o kernel lock),
+     * que ficaria com o lock preso se a thread nunca mais rodasse. */
+    fs_lock_enter();
     scheduler_critical_enter();
     linux_stop_task(id, process->used && id == leader);
     if (!process->used) goto exit_task;
@@ -919,6 +906,7 @@ static void linux_process_exit(uint32_t wait_status, int group_exit)
 
 exit_task:
     scheduler_critical_leave();
+    fs_lock_leave();
     task_yield();
     for (;;) __asm__ volatile("cli; hlt");
 }
@@ -1003,6 +991,12 @@ void linux_report_user_exception(uint64_t vector, uint64_t error, uint64_t rip,
                                  uint64_t address, uint64_t user_r13,
                                  uint64_t user_r15)
 {
+    /* Entrada pelo stub de exceção (IF=0). Se o processo morrer, a tarefa
+     * não volta e a profundidade do lock some junto com ela. */
+    kernel_lock_acquire();
+    /* Thread de um processo já encerrado (ex.: expulsa do espaço destruído
+     * por TLB_EVICT): sai sem relatar nada. */
+    task_exit_if_killed();
     linux_report_exception("usuario Linux", vector, error, rip, address);
     if (vector == 13) {
         maios_linux_console_write("R13=0x", 6);
@@ -1018,10 +1012,13 @@ void linux_report_user_exception(uint64_t vector, uint64_t error, uint64_t rip,
         if (vector == 6) signal = 4; /* SIGILL */
         linux_process_exit(signal, 1);
     }
+    kernel_lock_release();
 }
 
 void linux_report_kernel_exception(uint64_t vector, uint64_t error, uint64_t rip, uint64_t address)
 {
+    /* O stub para a CPU logo depois; o lock fica preso de propósito. */
+    kernel_lock_acquire();
     linux_report_exception("kernel", vector, error, rip, address);
 }
 
@@ -1190,7 +1187,38 @@ static int64_t linux_close_any(uint64_t fd)
     return linux_fs_close(fd);
 }
 
+static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers);
+
+/* Entrada de syscall (boot.s, com IF=0 pelo FMASK): o handler inteiro roda
+ * com o kernel lock. Se a tarefa bloquear dentro da syscall, o escalonador
+ * guarda a profundidade e solta o lock para a próxima tarefa. */
 int64_t linux_syscall_dispatch(uint64_t *saved_registers)
+{
+    uint32_t depth_before = kernel_lock_depth();
+    kernel_lock_acquire();
+    task_exit_if_killed();
+    int64_t result = linux_syscall_dispatch_locked(saved_registers);
+    if (kernel_lock_depth() != depth_before + 1) {
+        /* Uma syscall deixou o lock desbalanceado: voltar ao modo usuário
+         * segurando-o travaria as outras CPUs. Corrige e avisa uma vez. */
+        static unsigned int reported;
+        static const char message[] = "maiOS: kernel lock desbalanceado numa syscall\n";
+        if (!reported++) maios_linux_console_write(message, sizeof(message) - 1);
+        kernel_lock_set_depth(depth_before + 1);
+    }
+    if (fs_lock_owner() == task_current_id()) {
+        /* Idem para o fs lock (uma leitura ext4 aberta e não encerrada, por
+         * exemplo): preso, ele pararia todo acesso a arquivos. */
+        static unsigned int fs_reported;
+        static const char message[] = "maiOS: fs lock preso ao fim de uma syscall\n";
+        if (!fs_reported++) maios_linux_console_write(message, sizeof(message) - 1);
+        fs_lock_release_all();
+    }
+    kernel_lock_release();
+    return result;
+}
+
+static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
 {
     if (maios_background_ssh_should_exit()) {
         current_syscall_cpu()->exit_code = 0;
@@ -1767,7 +1795,7 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
         saved_registers[11] = clone_args[3]; /* parent_tid */
         saved_registers[5] = clone_args[2]; /* child_tid */
         saved_registers[7] = clone_args[7]; /* TLS */
-        return linux_syscall_dispatch(saved_registers);
+        return linux_syscall_dispatch_locked(saved_registers);
     }
     if (nr == 318) { /* getrandom */
         if (a3 & ~7ull) return -22; /* GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE */

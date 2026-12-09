@@ -1,6 +1,7 @@
 #include "ext4.h"
 #include "scheduler.h"
 #include "virtio_blk.h"
+#include "fslock.h"
 
 #define SECTOR_SIZE 512u
 #define BLOCK_SIZE 1024u
@@ -12,7 +13,15 @@
 #define MAX_FILE_BLOCKS (12u + 256u + 65536u + 16777216u)
 #define MAX_PATH_DEPTH 16u
 #define ROOT_INODE 2u
-#define BLOCK_CACHE_ENTRIES 256u
+/* Mapeamento direto por hash do número do bloco (cache_slot). Com
+ * `bloco % entradas`, os bitmaps e tabelas de inode de todos os grupos (a
+ * cada 8192 blocos) caíam na mesma entrada: alocar lendo o bitmap de um
+ * grupo expulsava o bitmap sujo do anterior e forçava uma gravação a cada
+ * ~4 blocos escritos. */
+#define BLOCK_CACHE_ENTRIES 4096u
+#define BLOCK_CACHE_SHIFT 12u /* log2(BLOCK_CACHE_ENTRIES) */
+/* Grava antes disso para limitar o trabalho de cada gravação. */
+#define DIRTY_LIMIT 2048u
 
 static uint8_t mounted;
 static uint8_t super[BLOCK_SIZE];
@@ -59,12 +68,38 @@ void ext4_release_background_directory(void)
 #define cwd_depth (current_directory()->depth)
 #define cwd_inode (current_directory()->inode)
 static int mount_error;
+/* Cache de blocos com escrita adiada: block_write() só marca o bloco sujo, e
+ * cache_flush() grava os sujos em ordem de bloco, juntando sequências
+ * contíguas num pedido só, quando a operação de arquivos termina (fs lock
+ * solto por completo, ver fslock.h) ou quando falta lugar no cache.
+ * Alocar um bloco escrevia bitmap, descritor de grupo, superbloco, o bloco
+ * zerado, inode e por fim os dados, cada um num pedido ao disco; agora cada
+ * bloco vai uma vez por operação. */
 typedef struct {
     uint32_t block;
     uint8_t valid;
+    uint8_t dirty;
     uint8_t data[BLOCK_SIZE];
 } block_cache_entry_t;
 static block_cache_entry_t block_cache[BLOCK_CACHE_ENTRIES];
+static block_cache_entry_t *cache_slot(uint32_t b)
+{
+    return &block_cache[(uint32_t)(b * 2654435761u) >> (32u - BLOCK_CACHE_SHIFT)];
+}
+static unsigned int dirty_count;
+static uint8_t flush_failed;
+/* Estatísticas (about): blocos passados a block_write, gravações do cache,
+ * gravações forçadas por falta de lugar e pedidos de escrita ao disco. */
+static uint64_t stat_block_writes, stat_flushes, stat_room_flushes, stat_write_requests;
+
+void ext4_cache_stats(uint64_t *block_writes, uint64_t *flushes, uint64_t *room_flushes,
+                      uint64_t *write_requests)
+{
+    *block_writes = stat_block_writes;
+    *flushes = stat_flushes;
+    *room_flushes = stat_room_flushes;
+    *write_requests = stat_write_requests;
+}
 
 static uint16_t rd16(const uint8_t *p) { return p[0] | (uint16_t)p[1]<<8; }
 static uint32_t rd32(const uint8_t *p) { return rd16(p) | (uint32_t)rd16(p+2)<<16; }
@@ -74,21 +109,68 @@ static void zero(uint8_t *p,size_t n) { for(size_t i=0;i<n;i++) p[i]=0; }
 static void copy(uint8_t *d,const uint8_t *s,size_t n) { for(size_t i=0;i<n;i++) d[i]=s[i]; }
 static int same(const char *a,const char *b) { while(*a&&*a==*b){a++;b++;}return *a==*b; }
 
+static int cache_flush(void){
+    if(!dirty_count)return 1;
+    stat_flushes++;
+    static uint16_t order[BLOCK_CACHE_ENTRIES]; /* protegido pelo fs lock */
+    unsigned int n=0;
+    for(unsigned int i=0;i<BLOCK_CACHE_ENTRIES;i++)
+        if(block_cache[i].valid&&block_cache[i].dirty){
+            unsigned int j=n++;
+            while(j&&block_cache[order[j-1]].block>block_cache[i].block){order[j]=order[j-1];j--;}
+            order[j]=(uint16_t)i;
+        }
+    static uint8_t run[VIRTIO_BLK_MAX_READ_BLOCKS*BLOCK_SIZE];
+    int ok=1;
+    for(unsigned int i=0;i<n;){
+        uint32_t first=block_cache[order[i]].block,count=0;
+        while(i+count<n&&count<VIRTIO_BLK_MAX_READ_BLOCKS&&
+              block_cache[order[i+count]].block==first+count){
+            copy(run+count*BLOCK_SIZE,block_cache[order[i+count]].data,BLOCK_SIZE);count++;
+        }
+        stat_write_requests++;
+        int written=count==1?virtio_blk_write_block(first*2,run):
+                             virtio_blk_write_blocks(first*2,count,run);
+        for(uint32_t k=0;k<count;k++){
+            block_cache_entry_t *entry=&block_cache[order[i+k]];
+            entry->dirty=0;
+            /* Uma escrita que falhou pode ter mudado o disco ou não: o bloco
+               sai do cache e a próxima leitura busca o que ficou lá. */
+            if(!written)entry->valid=0;
+        }
+        if(!written)ok=0;
+        i+=count;
+    }
+    dirty_count=0;
+    if(!ok)flush_failed=1;
+    return ok;
+}
+/* Vai reaproveitar a entrada para outro bloco: se ela tem dados ainda não
+ * gravados, grava todos os sujos de uma vez (sequências juntas). */
+static int cache_make_room(block_cache_entry_t *entry,uint32_t b){
+    if(entry->valid&&entry->dirty&&entry->block!=b){stat_room_flushes++;return cache_flush();}
+    return 1;
+}
 static int block_read(uint32_t b,uint8_t *p){
     if(b>=blocks_count)return 0;
-    block_cache_entry_t *entry=&block_cache[b%BLOCK_CACHE_ENTRIES];
+    block_cache_entry_t *entry=cache_slot(b);
     if(entry->valid&&entry->block==b){copy(p,entry->data,BLOCK_SIZE);return 1;}
+    if(!cache_make_room(entry,b))return 0;
     entry->valid=0;
     if(!virtio_blk_read_block(b*2,p))return 0;
-    copy(entry->data,p,BLOCK_SIZE);entry->block=b;entry->valid=1;
+    copy(entry->data,p,BLOCK_SIZE);entry->block=b;entry->valid=1;entry->dirty=0;
     return 1;
 }
 static int block_write(uint32_t b,const uint8_t *p){
     if(b>=blocks_count)return 0;
-    block_cache_entry_t *entry=&block_cache[b%BLOCK_CACHE_ENTRIES];
-    /* Invalidate first: a failed or timed-out write may have changed the disk. */
-    if(entry->valid&&entry->block==b)entry->valid=0;
-    return virtio_blk_write_block(b*2,p);
+    block_cache_entry_t *entry=cache_slot(b);
+    if(!cache_make_room(entry,b))return 0;
+    stat_block_writes++;
+    copy(entry->data,p,BLOCK_SIZE);
+    entry->block=b;entry->valid=1;
+    if(!entry->dirty){entry->dirty=1;dirty_count++;}
+    if(dirty_count>=DIRTY_LIMIT)return cache_flush();
+    return 1;
 }
 static uint8_t *group_desc(uint32_t group) { return group_descs[group]; }
 static int group_desc_write(uint32_t group) {
@@ -289,7 +371,10 @@ triple_indirect:
 
 static int ext4_mount_impl(void){
     uint8_t sec[512]; mounted=0; mount_error=0;
-    for(size_t i=0;i<BLOCK_CACHE_ENTRIES;++i)block_cache[i].valid=0;
+    (void)cache_flush();
+    for(size_t i=0;i<BLOCK_CACHE_ENTRIES;++i){block_cache[i].valid=0;block_cache[i].dirty=0;}
+    dirty_count=0;
+    fs_lock_set_flush(cache_flush);
     if(!virtio_blk_init()){mount_error=1;return 0;}
     if(!virtio_blk_read_sector(2,sec)){mount_error=2;return 0;}
     copy(super,sec,512);
@@ -674,7 +759,7 @@ failed:
     ext4_chdir_impl(original);return 0;
 }
 int ext4_resolve_path(const char *path,char *resolved,size_t capacity,int allow_missing_leaf){
-    scheduler_critical_enter();int ok=ext4_resolve_path_impl(path,resolved,capacity,allow_missing_leaf);scheduler_critical_leave();return ok;
+    fs_lock_enter();int ok=ext4_resolve_path_impl(path,resolved,capacity,allow_missing_leaf);fs_lock_leave();return ok;
 }
 static int ext4_inode_number_impl(const char *path,uint32_t *result){
     char original[256],parent[512],leaf[64];uint32_t ino;uint8_t type;
@@ -689,14 +774,14 @@ static int ext4_inode_number_impl(const char *path,uint32_t *result){
     ext4_chdir_impl(original);*result=ino;return 1;
 }
 int ext4_inode_number(const char *path,uint32_t *inode){
-    scheduler_critical_enter();int ok=ext4_inode_number_impl(path,inode);scheduler_critical_leave();return ok;
+    fs_lock_enter();int ok=ext4_inode_number_impl(path,inode);fs_lock_leave();return ok;
 }
 int ext4_inode_size(uint32_t ino,uint32_t *size){
-    scheduler_critical_enter();
+    fs_lock_enter();
     uint8_t raw[128];
     int ok=mounted&&size&&inode_read(ino,raw);
     if(ok)*size=rd32(raw+4);
-    scheduler_critical_leave();
+    fs_lock_leave();
     return ok;
 }
 static int ext4_readlink_impl(const char *path,char *target,size_t capacity){
@@ -721,7 +806,7 @@ failed:
     return 0;
 }
 int ext4_readlink(const char *path,char *target,size_t capacity){
-    scheduler_critical_enter();int length=ext4_readlink_impl(path,target,capacity);scheduler_critical_leave();return length;
+    fs_lock_enter();int length=ext4_readlink_impl(path,target,capacity);fs_lock_leave();return length;
 }
 static int ext4_entry_type_impl(const char *name){
     uint32_t ino;uint8_t type,raw[128];
@@ -734,13 +819,13 @@ static int ext4_entry_type_impl(const char *name){
 }
 int ext4_entry_exists(const char *name){
     uint32_t ino;uint8_t type;
-    scheduler_critical_enter();
+    fs_lock_enter();
     int result=mounted&&name&&*name?dir_lookup(cwd_inode,name,&ino,&type):-1;
-    scheduler_critical_leave();
+    fs_lock_leave();
     return result;
 }
 int ext4_entry_type(const char *name){
-    scheduler_critical_enter();int type=ext4_entry_type_impl(name);scheduler_critical_leave();return type;
+    fs_lock_enter();int type=ext4_entry_type_impl(name);fs_lock_leave();return type;
 }
 static int ext4_read_start_impl(const char *name,uint32_t *size){
     uint32_t ino;uint8_t type;
@@ -755,7 +840,7 @@ static int ext4_read_block_impl(uint32_t index,uint8_t *data){
     if(mapped!=1 || block>=blocks_count)return 0;
 
     uint32_t size=rd32(read_inode_data+4);
-    block_cache_entry_t *entry=&block_cache[block%BLOCK_CACHE_ENTRIES];
+    block_cache_entry_t *entry=cache_slot(block);
     if(size>=1024u*BLOCK_SIZE && (!entry->valid || entry->block!=block)){
         /* Fetch consecutive blocks of this file with one disk request. */
         uint32_t count=1;
@@ -769,7 +854,10 @@ static int ext4_read_block_impl(uint32_t index,uint8_t *data){
         static uint8_t batch[VIRTIO_BLK_MAX_READ_BLOCKS*BLOCK_SIZE];
         if(count>1 && virtio_blk_read_blocks(block*2,count,batch)){
             for(uint32_t i=0;i<count;++i){
-                block_cache_entry_t *cached=&block_cache[(block+i)%BLOCK_CACHE_ENTRIES];
+                block_cache_entry_t *cached=cache_slot(block+i);
+                /* Dados sujos são mais novos que o disco: ficam. */
+                if(cached->valid&&cached->dirty&&cached->block==block+i)continue;
+                if(!cache_make_room(cached,block+i))return 0;
                 copy(cached->data,batch+i*BLOCK_SIZE,BLOCK_SIZE);
                 cached->block=block+i;
                 cached->valid=1;
@@ -851,55 +939,59 @@ void ext4_space(uint64_t *blocks, uint64_t *free_blocks, uint64_t *inodes, uint6
     *free_blocks = blocks_count ? rd32(super + 12) : 0;
     *free_inodes = inodes_count ? rd32(super + 16) : 0;
 }
-int ext4_mount(void){scheduler_critical_enter();int ok=ext4_mount_impl();scheduler_critical_leave();return ok;}
+int ext4_mount(void){fs_lock_enter();int ok=ext4_mount_impl();fs_lock_leave();return ok;}
 int ext4_mount_last_error(void){return mount_error;}
-int ext4_unlink(const char *name){scheduler_critical_enter();int ok=ext4_unlink_impl(name);scheduler_critical_leave();return ok;}
-int ext4_rmdir(const char *name){scheduler_critical_enter();int ok=ext4_rmdir_impl(name);scheduler_critical_leave();return ok;}
-int ext4_delete(const char *name){scheduler_critical_enter();int ok=ext4_delete_impl(name);scheduler_critical_leave();return ok;}
-int ext4_rename(const char *old_name,const char *new_name){scheduler_critical_enter();int ok=ext4_rename_impl(old_name,new_name);scheduler_critical_leave();return ok;}
-int ext4_list(ext4_entry_t *entries,size_t capacity){scheduler_critical_enter();int count=ext4_list_impl(entries,capacity);scheduler_critical_leave();return count;}
-int ext4_chdir(const char *path){scheduler_critical_enter();char resolved[512];int ok=ext4_resolve_path_impl(path,resolved,sizeof(resolved),0)&&ext4_chdir_impl(resolved);scheduler_critical_leave();return ok;}
-int ext4_pwd(char *buffer,size_t capacity){scheduler_critical_enter();int ok=ext4_pwd_impl(buffer,capacity);scheduler_critical_leave();return ok;}
+int ext4_unlink(const char *name){fs_lock_enter();int ok=ext4_unlink_impl(name);fs_lock_leave();return ok;}
+int ext4_rmdir(const char *name){fs_lock_enter();int ok=ext4_rmdir_impl(name);fs_lock_leave();return ok;}
+int ext4_delete(const char *name){fs_lock_enter();int ok=ext4_delete_impl(name);fs_lock_leave();return ok;}
+int ext4_rename(const char *old_name,const char *new_name){fs_lock_enter();int ok=ext4_rename_impl(old_name,new_name);fs_lock_leave();return ok;}
+int ext4_list(ext4_entry_t *entries,size_t capacity){fs_lock_enter();int count=ext4_list_impl(entries,capacity);fs_lock_leave();return count;}
+int ext4_chdir(const char *path){fs_lock_enter();char resolved[512];int ok=ext4_resolve_path_impl(path,resolved,sizeof(resolved),0)&&ext4_chdir_impl(resolved);fs_lock_leave();return ok;}
+int ext4_pwd(char *buffer,size_t capacity){fs_lock_enter();int ok=ext4_pwd_impl(buffer,capacity);fs_lock_leave();return ok;}
 
 int ext4_read_start(const char *name,uint32_t *size){
-    scheduler_critical_enter();
+    fs_lock_enter();
     char canonical[512],old_directory[256],basename[64];
     if(!ext4_pwd_impl(old_directory,sizeof(old_directory))||
        !ext4_resolve_path_impl(name,canonical,sizeof(canonical),0)){
-        scheduler_critical_leave();return 0;
+        fs_lock_leave();return 0;
     }
     char *slash=0;for(size_t i=0;canonical[i];i++)if(canonical[i]=='/')slash=&canonical[i];
     char *leaf=slash?slash+1:canonical;
     size_t length=0;while(leaf[length])length++;
-    if(!length||length>63){scheduler_critical_leave();return 0;}
+    if(!length||length>63){fs_lock_leave();return 0;}
     for(size_t i=0;i<=length;i++)basename[i]=leaf[i];
-    if(slash){if(slash==canonical)slash[1]=0;else *slash=0;if(!ext4_chdir_impl(canonical)){ext4_chdir_impl(old_directory);scheduler_critical_leave();return 0;}}
+    if(slash){if(slash==canonical)slash[1]=0;else *slash=0;if(!ext4_chdir_impl(canonical)){ext4_chdir_impl(old_directory);fs_lock_leave();return 0;}}
     int ok=ext4_read_start_impl(basename,size);
     ext4_chdir_impl(old_directory);
-    if(!ok){scheduler_critical_leave();return 0;}
+    if(!ok){fs_lock_leave();return 0;}
     return 1;
 }
 int ext4_read_block(uint32_t index,uint8_t *data){return ext4_read_block_impl(index,data);}
-void ext4_read_end(void){if(read_inode){ext4_read_end_impl();scheduler_critical_leave();}}
+/* Só quem abriu a leitura (e por isso segura o fs lock) a encerra: chamadas
+ * depois de um ext4_read_start() que falhou não podem zerar a leitura de outra
+ * tarefa. O mesmo vale para ext4_write_finish(). */
+static int fs_lock_mine(void){return fs_lock_owner()==task_current_id();}
+void ext4_read_end(void){if(read_inode&&fs_lock_mine()){ext4_read_end_impl();fs_lock_leave();}}
 
 int ext4_write_begin(const char *name){
-    scheduler_critical_enter();
-    if(!ext4_write_begin_impl(name,0644)){scheduler_critical_leave();return 0;}
+    fs_lock_enter();
+    if(!ext4_write_begin_impl(name,0644)){fs_lock_leave();return 0;}
     return 1;
 }
 int ext4_write_block(uint32_t index,const uint8_t *data,size_t size){return ext4_write_block_impl(index,data,size);}
 int ext4_write_finish(uint32_t size){
-    if(!active_inode)return 0;
-    int ok=ext4_write_finish_impl(size);scheduler_critical_leave();return ok;
+    if(!active_inode||!fs_lock_mine())return 0;
+    int ok=ext4_write_finish_impl(size)&&cache_flush();fs_lock_leave();return ok;
 }
 int ext4_write(const char *name,const uint8_t *data,size_t size){
-    scheduler_critical_enter();int ok=ext4_write_impl(name,data,size,0644);scheduler_critical_leave();return ok;
+    fs_lock_enter();int ok=ext4_write_impl(name,data,size,0644);fs_lock_leave();return ok;
 }
 int ext4_write_private(const char *name,const uint8_t *data,size_t size){
-    scheduler_critical_enter();
+    fs_lock_enter();
     int ok=!ext4_entry_type_impl(name)&&ext4_write_impl(name,data,size,0600);
-    scheduler_critical_leave();return ok;
+    fs_lock_leave();return ok;
 }
-int ext4_mkdir(const char *name){scheduler_critical_enter();int ok=ext4_mkdir_impl(name);scheduler_critical_leave();return ok;}
-int ext4_symlink(const char *target,const char *name){scheduler_critical_enter();int ok=ext4_symlink_impl(target,name);scheduler_critical_leave();return ok;}
-int ext4_link(const char *existing_path,const char *new_path){scheduler_critical_enter();int ok=ext4_link_impl(existing_path,new_path);scheduler_critical_leave();return ok;}
+int ext4_mkdir(const char *name){fs_lock_enter();int ok=ext4_mkdir_impl(name);fs_lock_leave();return ok;}
+int ext4_symlink(const char *target,const char *name){fs_lock_enter();int ok=ext4_symlink_impl(target,name);fs_lock_leave();return ok;}
+int ext4_link(const char *existing_path,const char *new_path){fs_lock_enter();int ok=ext4_link_impl(existing_path,new_path);fs_lock_leave();return ok;}

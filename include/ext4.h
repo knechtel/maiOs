@@ -13,6 +13,10 @@ int ext4_mount(void);
 /* Block (1 KiB) and inode totals and free counts from the superblock. */
 void ext4_space(uint64_t *blocks, uint64_t *free_blocks, uint64_t *inodes, uint64_t *free_inodes);
 int ext4_mount_last_error(void);
+/* Cache de blocos com escrita adiada: blocos escritos, gravações (e quantas
+ * por falta de lugar) e pedidos de escrita mandados ao disco. */
+void ext4_cache_stats(uint64_t *block_writes, uint64_t *flushes, uint64_t *room_flushes,
+                      uint64_t *write_requests);
 int ext4_list(ext4_entry_t *entries, size_t capacity);
 void ext4_capture_background_directory(void);
 void ext4_use_background_directory(void);

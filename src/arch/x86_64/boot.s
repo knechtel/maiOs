@@ -1,3 +1,6 @@
+/* Precisa bater com MAIOS_MAX_CPUS em src/kernel/percpu.h. */
+.set MAIOS_MAX_CPUS, 64
+
 .section .multiboot,"a"
 .align 4
 .long 0x1BADB002
@@ -152,6 +155,94 @@ irq0_stub:
     movl $1, %esi
     jmp scheduler_interrupt_common
 
+/* IPI de reescalonamento (0xF0): mesmo caminho do timer, com tipo 2. */
+.global resched_ipi_stub
+resched_ipi_stub:
+    pushq %rax
+    pushq %rbx
+    pushq %rcx
+    pushq %rdx
+    pushq %rbp
+    pushq %rsi
+    pushq %rdi
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rsp, %rdi
+    movl $2, %esi
+    jmp scheduler_interrupt_common
+
+/* IPI de TLB shootdown (0xF1): só invalida o TLB e volta (tlb.c). */
+.global tlb_ipi_stub
+tlb_ipi_stub:
+    pushq %rax
+    pushq %rcx
+    pushq %rdx
+    pushq %rsi
+    pushq %rdi
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    pushq %r12
+    movq %rsp, %r12
+    andq $-16, %rsp
+    cld
+    call tlb_ipi_handler
+    movq %r12, %rsp
+    popq %r12
+    popq %r11
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rdi
+    popq %rsi
+    popq %rdx
+    popq %rcx
+    popq %rax
+    iretq
+
+/* MSI-X do virtio-blk (0xF2): pode chegar no modo usuário ou no kernel; o
+ * handler preserva o estado de FPU que usar. */
+.global virtio_blk_irq_stub
+virtio_blk_irq_stub:
+    pushq %rax
+    pushq %rcx
+    pushq %rdx
+    pushq %rsi
+    pushq %rdi
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    pushq %r12
+    movq %rsp, %r12
+    andq $-16, %rsp
+    cld
+    call virtio_blk_irq_handler
+    movq %r12, %rsp
+    popq %r12
+    popq %r11
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rdi
+    popq %rsi
+    popq %rdx
+    popq %rcx
+    popq %rax
+    iretq
+
+/* Spurious do LAPIC (0xFF) e IRQs mascarados do 8259: não pedem EOI. */
+.global interrupt_ignore_stub
+interrupt_ignore_stub:
+    iretq
+
 .global yield_stub
 yield_stub:
     pushq %rax
@@ -177,6 +268,12 @@ scheduler_interrupt_common:
     andq $-16, %rsp
     call scheduler_tick
     movq %rax, %rsp
+    /* Já na pilha da tarefa que entra: só agora a anterior pode ser pega por
+       outra CPU (o rbx é restaurado do quadro logo abaixo). */
+    movq %rsp, %rbx
+    andq $-16, %rsp
+    call scheduler_switch_finish
+    movq %rbx, %rsp
     popq %r15
     popq %r14
     popq %r13
@@ -459,8 +556,10 @@ gdt:
     .quad 0x00CF92000000FFFF /* syscall stack segment (STAR kernel SS) */
     .quad 0x00CFF2000000FFFF /* user data */
     .quad 0x00AFFA000000FFFF /* 64-bit user code */
-    .quad 0x0000000000000000 /* 64-bit TSS descriptor, low half */
-    .quad 0x0000000000000000 /* 64-bit TSS descriptor, high half */
+    /* Um descritor de TSS de 64 bits (2 entradas) por CPU, a partir do
+       seletor 0x38; percpu.c os preenche e cada CPU faz ltr no seu. */
+    .fill 2 * MAIOS_MAX_CPUS, 8, 0
+.global gdt_end
 gdt_end:
 .global gdt_descriptor
 gdt_descriptor:

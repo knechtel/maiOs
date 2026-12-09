@@ -11,6 +11,7 @@
 #include "linux_tmpfs.h"
 #include "net.h"
 #include "scheduler.h"
+#include "fslock.h"
 #include "memory.h"
 
 #define LINUX_EBADF 9
@@ -58,6 +59,10 @@ typedef struct {
     uint8_t cache;         /* page cache entry plus one for read-only ext4 files */
     uint32_t flags;
     uint32_t size, position, page_count, inode;
+    /* Bytes alterados desde a última gravação no ext4 ([start, end)); só os
+     * blocos desse trecho são regravados. Sem isso, cada fsync regravava o
+     * arquivo inteiro, e um download com fsync frequente ficava quadrático. */
+    uint32_t dirty_start, dirty_end;
     uint32_t tmpfs; /* tmpfs node handle; data lives in the node, not in pages[] */
     /* Two-level page table, allocated on demand: index page -> data pages. */
     uint64_t index_pages[FILE_INDEX_PAGES];
@@ -121,7 +126,7 @@ static unsigned int files_group(void)
     return task_linux_files_group(task_current_id());
 }
 
-void linux_fs_set_executable_path(const char *path)
+static void linux_fs_set_executable_path_unlocked(const char *path)
 {
     unsigned int group = files_group();
     if (group >= MAIOS_TASK_LIMIT) return;
@@ -143,7 +148,7 @@ static int is_devnull(unsigned int group, uint64_t fd)
            devnull_fds[group][fd - DEVNULL_FIRST];
 }
 
-int linux_fs_fd_redirected(uint64_t fd)
+static int linux_fs_fd_redirected_unlocked(uint64_t fd)
 {
     unsigned int group = files_group();
     return group < MAIOS_TASK_LIMIT && fd < FD_LIMIT && file_fds[group][fd] != 0;
@@ -299,9 +304,10 @@ static int cache_acquire(const char *path, const char *basename, uint32_t size)
     entry->used = 1;
     entry->inode = inode;
     entry->size = size;
-    uint32_t file_size;
-    if (!ext4_read_start(basename, &file_size) || file_size != size) {
-        if (file_size == size) ext4_read_end();
+    uint32_t file_size = 0;
+    int started = ext4_read_start(basename, &file_size);
+    if (!started || file_size != size) {
+        if (started) ext4_read_end();
         memset(entry, 0, sizeof(*entry));
         return -LINUX_EIO;
     }
@@ -398,6 +404,18 @@ static void file_load(linux_file_t *file, uint32_t offset, uint8_t *data, size_t
     }
 }
 
+static void mark_dirty(linux_file_t *file, uint32_t start, uint32_t end)
+{
+    if (start >= end) return;
+    if (file->dirty_start >= file->dirty_end) {
+        file->dirty_start = start;
+        file->dirty_end = end;
+        return;
+    }
+    if (start < file->dirty_start) file->dirty_start = start;
+    if (end > file->dirty_end) file->dirty_end = end;
+}
+
 static int flush_file(linux_file_t *file)
 {
     if (!file->used || !file->modified || file->tmpfs) return 1;
@@ -405,19 +423,27 @@ static int flush_file(linux_file_t *file)
     if (!path_enter(file->path, old_directory, basename)) return 0;
     if (!ext4_write_begin(basename)) { path_leave(old_directory); return 0; }
     uint8_t block[FILE_BLOCK_SIZE];
-    uint32_t written = 0;
+    int ok = 1;
     uint32_t blocks = (file->size + FILE_BLOCK_SIZE - 1) / FILE_BLOCK_SIZE;
-    for (uint32_t i = 0; i < blocks; ++i) {
+    uint32_t first = file->dirty_start / FILE_BLOCK_SIZE;
+    uint32_t last = (file->dirty_end + FILE_BLOCK_SIZE - 1) / FILE_BLOCK_SIZE;
+    if (file->dirty_start >= file->dirty_end) first = last = 0;
+    if (last > blocks) last = blocks;
+    for (uint32_t i = first; i < last; ++i) {
         size_t count = file->size - i * FILE_BLOCK_SIZE;
         if (count > sizeof(block)) count = sizeof(block);
         file_load(file, i * FILE_BLOCK_SIZE, block, count);
-        if (!ext4_write_block(i, block, count)) break;
-        written += (uint32_t)count;
+        if (!ext4_write_block(i, block, count)) { ok = 0; break; }
     }
-    int ok = ext4_write_finish(written) && written == file->size;
+    /* O tamanho vai para o inode mesmo sem blocos alterados (O_TRUNC); se um
+     * bloco falhou, ele fica com o conteúdo antigo e a chamada dá EIO. */
+    ok = ext4_write_finish(file->size) && ok;
     path_leave(old_directory);
     cache_invalidate(file->inode);
-    if (ok) file->modified = 0;
+    if (ok) {
+        file->modified = 0;
+        file->dirty_start = file->dirty_end = 0;
+    }
     return ok;
 }
 
@@ -429,7 +455,7 @@ static int release_file(unsigned int index)
     return ok;
 }
 
-void linux_fs_process_reset(void)
+static void linux_fs_process_reset_unlocked(void)
 {
     memset(file_fds, 0, sizeof(file_fds));
     memset(file_cloexec, 0, sizeof(file_cloexec));
@@ -447,7 +473,7 @@ void linux_fs_process_reset(void)
     tmpfs_reset();
 }
 
-void linux_fs_process_fork(unsigned int parent, unsigned int child)
+static void linux_fs_process_fork_unlocked(unsigned int parent, unsigned int child)
 {
     unsigned int source = task_linux_files_group(parent);
     unsigned int target = task_linux_files_group(child);
@@ -462,7 +488,7 @@ void linux_fs_process_fork(unsigned int parent, unsigned int child)
     memcpy(executable_paths[target], executable_paths[source], sizeof(executable_paths[0]));
 }
 
-void linux_fs_process_exit(unsigned int group, int last_group_reference)
+static void linux_fs_process_exit_unlocked(unsigned int group, int last_group_reference)
 {
     if (group >= MAIOS_TASK_LIMIT || !last_group_reference) return;
     for (unsigned int i = 0; i < FD_LIMIT; ++i) {
@@ -650,7 +676,7 @@ static uint32_t current_size(const linux_file_t *file)
     return file->tmpfs ? tmpfs_size(file->tmpfs) : file->size;
 }
 
-int64_t linux_fs_openat(uint64_t dirfd, uint64_t user_path, uint64_t flags, uint64_t mode)
+static int64_t linux_fs_openat_unlocked(uint64_t dirfd, uint64_t user_path, uint64_t flags, uint64_t mode)
 {
     (void)mode;
     if ((int32_t)dirfd != -100) return -LINUX_EBADF;
@@ -807,7 +833,7 @@ int64_t linux_fs_openat(uint64_t dirfd, uint64_t user_path, uint64_t flags, uint
     return publish_file(group, descriptor, (unsigned int)index);
 }
 
-int64_t linux_fs_open(uint64_t user_path, uint64_t flags, uint64_t mode)
+static int64_t linux_fs_open_unlocked(uint64_t user_path, uint64_t flags, uint64_t mode)
 {
     return linux_fs_openat((uint64_t)(int64_t)-100, user_path, flags, mode);
 }
@@ -820,12 +846,12 @@ static linux_file_t *get_file(uint64_t fd)
     return entry && entry != FD_DEVNULL ? &files[entry - 1u] : 0;
 }
 
-int linux_fs_fd_valid(uint64_t fd)
+static int linux_fs_fd_valid_unlocked(uint64_t fd)
 {
     return fd < 3 || get_file(fd) != 0 || is_devnull(files_group(), fd);
 }
 
-int64_t linux_fs_close(uint64_t fd)
+static int64_t linux_fs_close_unlocked(uint64_t fd)
 {
     if (linux_memfd_fd_valid(fd)) return linux_memfd_close(fd);
     unsigned int group = files_group();
@@ -841,7 +867,7 @@ int64_t linux_fs_close(uint64_t fd)
     return entry == FD_DEVNULL || release_file(entry - 1u) ? 0 : -LINUX_EIO;
 }
 
-int64_t linux_fs_dup_to(uint64_t source, uint64_t target)
+static int64_t linux_fs_dup_to_unlocked(uint64_t source, uint64_t target)
 {
     unsigned int group = files_group();
     if (group >= MAIOS_TASK_LIMIT) return -LINUX_EBADF;
@@ -860,7 +886,7 @@ int64_t linux_fs_dup_to(uint64_t source, uint64_t target)
     return (int64_t)target;
 }
 
-int64_t linux_fs_read(uint64_t fd, uint64_t buffer, uint64_t count,
+static int64_t linux_fs_read_unlocked(uint64_t fd, uint64_t buffer, uint64_t count,
                       uint64_t offset, int positional)
 {
     if (is_devnull(files_group(), fd))
@@ -901,7 +927,7 @@ int64_t linux_fs_read(uint64_t fd, uint64_t buffer, uint64_t count,
     return (int64_t)done;
 }
 
-int64_t linux_fs_write(uint64_t fd, uint64_t buffer, uint64_t count,
+static int64_t linux_fs_write_unlocked(uint64_t fd, uint64_t buffer, uint64_t count,
                        uint64_t offset, int positional)
 {
     if (is_devnull(files_group(), fd))
@@ -947,11 +973,12 @@ int64_t linux_fs_write(uint64_t fd, uint64_t buffer, uint64_t count,
     }
     if (position + done > file->size) file->size = (uint32_t)(position + done);
     if (!positional) file->position = (uint32_t)(position + done);
+    mark_dirty(file, (uint32_t)position, (uint32_t)(position + done));
     file->modified = 1;
     return (int64_t)done;
 }
 
-int64_t linux_fs_seek(uint64_t fd, int64_t offset, uint64_t whence)
+static int64_t linux_fs_seek_unlocked(uint64_t fd, int64_t offset, uint64_t whence)
 {
     linux_file_t *file = get_file(fd);
     if (!file) return -LINUX_EBADF;
@@ -968,7 +995,7 @@ int64_t linux_fs_seek(uint64_t fd, int64_t offset, uint64_t whence)
     return file->position;
 }
 
-int64_t linux_fs_statfs(uint64_t target, int is_fd, uint64_t user_buffer)
+static int64_t linux_fs_statfs_unlocked(uint64_t target, int is_fd, uint64_t user_buffer)
 {
     struct __attribute__((packed)) {
         int64_t type, bsize;
@@ -1001,7 +1028,7 @@ int64_t linux_fs_statfs(uint64_t target, int is_fd, uint64_t user_buffer)
     return memory_copy_to_user(user_buffer, &info, sizeof(info)) ? 0 : -LINUX_EFAULT;
 }
 
-int64_t linux_fs_fstat(uint64_t fd, uint64_t user_stat)
+static int64_t linux_fs_fstat_unlocked(uint64_t fd, uint64_t user_stat)
 {
     if (linux_memfd_fd_valid(fd)) return linux_memfd_fstat(fd, user_stat);
     if (fd < 3 && !linux_fs_fd_redirected(fd)) {
@@ -1071,7 +1098,7 @@ static int64_t getdents_tmpfs(linux_file_t *file, uint64_t user_buffer, uint64_t
     return (int64_t)written;
 }
 
-int64_t linux_fs_getdents64(uint64_t fd, uint64_t user_buffer, uint64_t count)
+static int64_t linux_fs_getdents64_unlocked(uint64_t fd, uint64_t user_buffer, uint64_t count)
 {
     linux_file_t *file = get_file(fd);
     if (!file) return -LINUX_EBADF;
@@ -1110,7 +1137,7 @@ int64_t linux_fs_getdents64(uint64_t fd, uint64_t user_buffer, uint64_t count)
     return (int64_t)written;
 }
 
-int64_t linux_fs_stat_path(uint64_t user_path, uint64_t user_stat)
+static int64_t linux_fs_stat_path_unlocked(uint64_t user_path, uint64_t user_stat)
 {
     int64_t fd = linux_fs_open(user_path, 0, 0);
     if (fd < 0) return fd;
@@ -1119,7 +1146,7 @@ int64_t linux_fs_stat_path(uint64_t user_path, uint64_t user_stat)
     return result ? result : close_result;
 }
 
-int64_t linux_fs_statx_path(uint64_t user_path, uint64_t user_statx)
+static int64_t linux_fs_statx_path_unlocked(uint64_t user_path, uint64_t user_statx)
 {
     int64_t fd = linux_fs_open(user_path, 0, 0);
     if (fd < 0) return fd;
@@ -1140,13 +1167,13 @@ int64_t linux_fs_statx_path(uint64_t user_path, uint64_t user_statx)
     return copied ? closed : -LINUX_EFAULT;
 }
 
-int64_t linux_fs_access(uint64_t user_path)
+static int64_t linux_fs_access_unlocked(uint64_t user_path)
 {
     int64_t fd = linux_fs_open(user_path, 0, 0);
     return fd < 0 ? fd : linux_fs_close((uint64_t)fd);
 }
 
-int64_t linux_fs_fcntl(uint64_t fd, uint64_t command, uint64_t argument)
+static int64_t linux_fs_fcntl_unlocked(uint64_t fd, uint64_t command, uint64_t argument)
 {
     linux_file_t *file = get_file(fd);
     if (!file) return fd < 3 ? 0 : -LINUX_EBADF;
@@ -1171,13 +1198,13 @@ int64_t linux_fs_fcntl(uint64_t fd, uint64_t command, uint64_t argument)
     return -LINUX_EINVAL;
 }
 
-void linux_fs_set_cloexec(uint64_t fd)
+static void linux_fs_set_cloexec_unlocked(uint64_t fd)
 {
     unsigned int group = files_group();
     if (group < MAIOS_TASK_LIMIT && fd < FD_LIMIT && file_fds[group][fd]) file_cloexec[group][fd] = 1;
 }
 
-void linux_fs_exec_close(void)
+static void linux_fs_exec_close_unlocked(void)
 {
     unsigned int group = files_group();
     if (group >= MAIOS_TASK_LIMIT) return;
@@ -1185,14 +1212,14 @@ void linux_fs_exec_close(void)
         if (file_fds[group][fd] && file_cloexec[group][fd]) (void)linux_fs_close(fd);
 }
 
-int64_t linux_fs_fsync(uint64_t fd)
+static int64_t linux_fs_fsync_unlocked(uint64_t fd)
 {
     linux_file_t *file = get_file(fd);
     if (!file) return fd < 3 ? 0 : -LINUX_EBADF;
     return flush_file(file) ? 0 : -LINUX_EIO;
 }
 
-int64_t linux_fs_ftruncate(uint64_t fd, int64_t length)
+static int64_t linux_fs_ftruncate_unlocked(uint64_t fd, int64_t length)
 {
     linux_file_t *file = get_file(fd);
     if (!file || !file->writable) return -LINUX_EBADF;
@@ -1201,6 +1228,7 @@ int64_t linux_fs_ftruncate(uint64_t fd, int64_t length)
     uint32_t new_size = (uint32_t)length;
     uint32_t first_changed = new_size < file->size ? new_size : file->size;
     uint32_t last_changed = new_size > file->size ? new_size : file->size;
+    mark_dirty(file, first_changed, last_changed);
     uint32_t required = (new_size + 4095u) / 4096u;
     if (!reserve_pages(file, required)) return -LINUX_ENOMEM;
     free_pages_from(file, required);
@@ -1227,7 +1255,7 @@ static int resolve_parent(uint64_t user_path, char *old_directory,
     return 1;
 }
 
-int64_t linux_fs_unlink(uint64_t user_path, int directory)
+static int64_t linux_fs_unlink_unlocked(uint64_t user_path, int directory)
 {
     char canonical[128];
     int temporary = tmpfs_user_path(user_path, canonical);
@@ -1253,7 +1281,7 @@ int64_t linux_fs_unlink(uint64_t user_path, int directory)
     return ok ? 0 : -LINUX_EIO;
 }
 
-int64_t linux_fs_mkdir(uint64_t user_path)
+static int64_t linux_fs_mkdir_unlocked(uint64_t user_path)
 {
     char canonical[128];
     int temporary = tmpfs_user_path(user_path, canonical);
@@ -1268,7 +1296,7 @@ int64_t linux_fs_mkdir(uint64_t user_path)
     return ok ? 0 : exists ? -17 : -LINUX_EIO;
 }
 
-int64_t linux_fs_symlink(uint64_t user_target, uint64_t user_path)
+static int64_t linux_fs_symlink_unlocked(uint64_t user_target, uint64_t user_path)
 {
     char target[128], old_directory[256], parent[128], leaf[64];
     int copied = copy_user_string(user_target, target, sizeof(target));
@@ -1285,7 +1313,7 @@ int64_t linux_fs_symlink(uint64_t user_target, uint64_t user_path)
     return ok ? 0 : exists ? -17 : -LINUX_EIO;
 }
 
-int64_t linux_fs_rename(uint64_t old_user_path, uint64_t new_user_path)
+static int64_t linux_fs_rename_unlocked(uint64_t old_user_path, uint64_t new_user_path)
 {
     char old_directory[256], old_parent[128], old_leaf[64];
     char new_parent[128], new_leaf[64];
@@ -1308,7 +1336,7 @@ int64_t linux_fs_rename(uint64_t old_user_path, uint64_t new_user_path)
     return ok ? 0 : -LINUX_EIO;
 }
 
-int64_t linux_fs_readlink(uint64_t user_path, uint64_t user_buffer, uint64_t count)
+static int64_t linux_fs_readlink_unlocked(uint64_t user_path, uint64_t user_buffer, uint64_t count)
 {
     char path[128], target[512];
     int copied = copy_user_string(user_path, path, sizeof(path));
@@ -1350,7 +1378,7 @@ int64_t linux_fs_readlink(uint64_t user_path, uint64_t user_buffer, uint64_t cou
     return memory_copy_to_user(user_buffer, target, (size_t)length) ? length : -LINUX_EFAULT;
 }
 
-int64_t linux_fs_map_file_cow(uint64_t fd, uint64_t file_offset, uint64_t user_address,
+static int64_t linux_fs_map_file_cow_unlocked(uint64_t fd, uint64_t file_offset, uint64_t user_address,
                               uint64_t length, int writable)
 {
     linux_file_t *file = get_file(fd);
@@ -1374,7 +1402,7 @@ int64_t linux_fs_map_file_cow(uint64_t fd, uint64_t file_offset, uint64_t user_a
     return 1;
 }
 
-int64_t linux_fs_map_file(uint64_t fd, uint64_t file_offset,
+static int64_t linux_fs_map_file_unlocked(uint64_t fd, uint64_t file_offset,
                           uint64_t user_address, uint64_t length)
 {
     linux_file_t *file = get_file(fd);
@@ -1397,7 +1425,7 @@ int64_t linux_fs_map_file(uint64_t fd, uint64_t file_offset,
     return 0;
 }
 
-int64_t linux_fs_chdir(uint64_t user_path)
+static int64_t linux_fs_chdir_unlocked(uint64_t user_path)
 {
     char path[128];
     int result = copy_user_string(user_path, path, sizeof(path));
@@ -1411,7 +1439,7 @@ int64_t linux_fs_chdir(uint64_t user_path)
     return ext4_chdir(path) ? 0 : -LINUX_ENOENT;
 }
 
-int64_t linux_fs_getcwd(uint64_t user_buffer, uint64_t size)
+static int64_t linux_fs_getcwd_unlocked(uint64_t user_buffer, uint64_t size)
 {
     char path[256];
     if (!ext4_pwd(path, sizeof(path))) return -LINUX_EIO;
@@ -1420,4 +1448,264 @@ int64_t linux_fs_getcwd(uint64_t user_buffer, uint64_t size)
     ++length;
     if (size < length) return -LINUX_ERANGE;
     return memory_copy_to_user(user_buffer, path, length) ? (int64_t)user_buffer : -LINUX_EFAULT;
+}
+
+/* ---- Entradas públicas: cada uma segura o fs lock (fslock.h) ---------- */
+
+void linux_fs_process_reset(void)
+{
+    fs_lock_enter();
+    linux_fs_process_reset_unlocked();
+    fs_lock_leave();
+}
+
+void linux_fs_process_fork(unsigned int parent, unsigned int child)
+{
+    fs_lock_enter();
+    linux_fs_process_fork_unlocked(parent, child);
+    fs_lock_leave();
+}
+
+void linux_fs_process_exit(unsigned int group, int last_group_reference)
+{
+    fs_lock_enter();
+    linux_fs_process_exit_unlocked(group, last_group_reference);
+    fs_lock_leave();
+}
+
+void linux_fs_set_executable_path(const char *path)
+{
+    fs_lock_enter();
+    linux_fs_set_executable_path_unlocked(path);
+    fs_lock_leave();
+}
+
+int64_t linux_fs_open(uint64_t user_path, uint64_t flags, uint64_t mode)
+{
+    fs_lock_enter();
+    int64_t result = linux_fs_open_unlocked(user_path, flags, mode);
+    fs_lock_leave();
+    return result;
+}
+
+int64_t linux_fs_openat(uint64_t dirfd, uint64_t user_path, uint64_t flags, uint64_t mode)
+{
+    fs_lock_enter();
+    int64_t result = linux_fs_openat_unlocked(dirfd, user_path, flags, mode);
+    fs_lock_leave();
+    return result;
+}
+
+int64_t linux_fs_close(uint64_t fd)
+{
+    fs_lock_enter();
+    int64_t result = linux_fs_close_unlocked(fd);
+    fs_lock_leave();
+    return result;
+}
+
+int linux_fs_fd_valid(uint64_t fd)
+{
+    fs_lock_enter();
+    int result = linux_fs_fd_valid_unlocked(fd);
+    fs_lock_leave();
+    return result;
+}
+
+int linux_fs_fd_redirected(uint64_t fd)
+{
+    fs_lock_enter();
+    int result = linux_fs_fd_redirected_unlocked(fd);
+    fs_lock_leave();
+    return result;
+}
+
+int64_t linux_fs_dup_to(uint64_t source, uint64_t target)
+{
+    fs_lock_enter();
+    int64_t result = linux_fs_dup_to_unlocked(source, target);
+    fs_lock_leave();
+    return result;
+}
+
+int64_t linux_fs_read(uint64_t fd, uint64_t user_buffer, uint64_t count, uint64_t offset, int positional)
+{
+    fs_lock_enter();
+    int64_t result = linux_fs_read_unlocked(fd, user_buffer, count, offset, positional);
+    fs_lock_leave();
+    return result;
+}
+
+int64_t linux_fs_write(uint64_t fd, uint64_t user_buffer, uint64_t count, uint64_t offset, int positional)
+{
+    fs_lock_enter();
+    int64_t result = linux_fs_write_unlocked(fd, user_buffer, count, offset, positional);
+    fs_lock_leave();
+    return result;
+}
+
+int64_t linux_fs_seek(uint64_t fd, int64_t offset, uint64_t whence)
+{
+    fs_lock_enter();
+    int64_t result = linux_fs_seek_unlocked(fd, offset, whence);
+    fs_lock_leave();
+    return result;
+}
+
+int64_t linux_fs_fstat(uint64_t fd, uint64_t user_stat)
+{
+    fs_lock_enter();
+    int64_t result = linux_fs_fstat_unlocked(fd, user_stat);
+    fs_lock_leave();
+    return result;
+}
+
+int64_t linux_fs_statfs(uint64_t target, int is_fd, uint64_t user_buffer)
+{
+    fs_lock_enter();
+    int64_t result = linux_fs_statfs_unlocked(target, is_fd, user_buffer);
+    fs_lock_leave();
+    return result;
+}
+
+int64_t linux_fs_getdents64(uint64_t fd, uint64_t user_buffer, uint64_t count)
+{
+    fs_lock_enter();
+    int64_t result = linux_fs_getdents64_unlocked(fd, user_buffer, count);
+    fs_lock_leave();
+    return result;
+}
+
+int64_t linux_fs_stat_path(uint64_t user_path, uint64_t user_stat)
+{
+    fs_lock_enter();
+    int64_t result = linux_fs_stat_path_unlocked(user_path, user_stat);
+    fs_lock_leave();
+    return result;
+}
+
+int64_t linux_fs_statx_path(uint64_t user_path, uint64_t user_statx)
+{
+    fs_lock_enter();
+    int64_t result = linux_fs_statx_path_unlocked(user_path, user_statx);
+    fs_lock_leave();
+    return result;
+}
+
+int64_t linux_fs_access(uint64_t user_path)
+{
+    fs_lock_enter();
+    int64_t result = linux_fs_access_unlocked(user_path);
+    fs_lock_leave();
+    return result;
+}
+
+int64_t linux_fs_fcntl(uint64_t fd, uint64_t command, uint64_t argument)
+{
+    fs_lock_enter();
+    int64_t result = linux_fs_fcntl_unlocked(fd, command, argument);
+    fs_lock_leave();
+    return result;
+}
+
+int64_t linux_fs_fsync(uint64_t fd)
+{
+    fs_lock_enter();
+    int64_t result = linux_fs_fsync_unlocked(fd);
+    fs_lock_leave();
+    return result;
+}
+
+void linux_fs_set_cloexec(uint64_t fd)
+{
+    fs_lock_enter();
+    linux_fs_set_cloexec_unlocked(fd);
+    fs_lock_leave();
+}
+
+void linux_fs_exec_close(void)
+{
+    fs_lock_enter();
+    linux_fs_exec_close_unlocked();
+    fs_lock_leave();
+}
+
+int64_t linux_fs_ftruncate(uint64_t fd, int64_t length)
+{
+    fs_lock_enter();
+    int64_t result = linux_fs_ftruncate_unlocked(fd, length);
+    fs_lock_leave();
+    return result;
+}
+
+int64_t linux_fs_map_file(uint64_t fd, uint64_t file_offset, uint64_t user_address, uint64_t length)
+{
+    fs_lock_enter();
+    int64_t result = linux_fs_map_file_unlocked(fd, file_offset, user_address, length);
+    fs_lock_leave();
+    return result;
+}
+
+int64_t linux_fs_map_file_cow(uint64_t fd, uint64_t file_offset, uint64_t user_address, uint64_t length, int writable)
+{
+    fs_lock_enter();
+    int64_t result = linux_fs_map_file_cow_unlocked(fd, file_offset, user_address, length, writable);
+    fs_lock_leave();
+    return result;
+}
+
+int64_t linux_fs_unlink(uint64_t user_path, int directory)
+{
+    fs_lock_enter();
+    int64_t result = linux_fs_unlink_unlocked(user_path, directory);
+    fs_lock_leave();
+    return result;
+}
+
+int64_t linux_fs_mkdir(uint64_t user_path)
+{
+    fs_lock_enter();
+    int64_t result = linux_fs_mkdir_unlocked(user_path);
+    fs_lock_leave();
+    return result;
+}
+
+int64_t linux_fs_symlink(uint64_t user_target, uint64_t user_path)
+{
+    fs_lock_enter();
+    int64_t result = linux_fs_symlink_unlocked(user_target, user_path);
+    fs_lock_leave();
+    return result;
+}
+
+int64_t linux_fs_rename(uint64_t old_path, uint64_t new_path)
+{
+    fs_lock_enter();
+    int64_t result = linux_fs_rename_unlocked(old_path, new_path);
+    fs_lock_leave();
+    return result;
+}
+
+int64_t linux_fs_readlink(uint64_t user_path, uint64_t user_buffer, uint64_t count)
+{
+    fs_lock_enter();
+    int64_t result = linux_fs_readlink_unlocked(user_path, user_buffer, count);
+    fs_lock_leave();
+    return result;
+}
+
+int64_t linux_fs_chdir(uint64_t user_path)
+{
+    fs_lock_enter();
+    int64_t result = linux_fs_chdir_unlocked(user_path);
+    fs_lock_leave();
+    return result;
+}
+
+int64_t linux_fs_getcwd(uint64_t user_buffer, uint64_t size)
+{
+    fs_lock_enter();
+    int64_t result = linux_fs_getcwd_unlocked(user_buffer, size);
+    fs_lock_leave();
+    return result;
 }

@@ -1,11 +1,13 @@
 #include <stddef.h>
 #include <stdint.h>
+#include "klock.h"
 #include "ext4.h"
 #include "linux_compat.h"
 #include "linux_elf.h"
 #include "linux_fs.h"
 #include "memory.h"
 #include "scheduler.h"
+#include "fslock.h"
 
 extern void maios_linux_console_process_active(int active);
 
@@ -256,6 +258,11 @@ static uint64_t push_user_string(uint64_t *stack, const char *text, size_t lengt
 int linux_elf_run(const void *image, size_t image_size,
                   const char *const arguments[], size_t argument_count)
 {
+    /* O fs lock protege exec_image (executável e interpretador) durante a
+     * carga; é solto antes de descer para o modo usuário, senão ficaria preso
+     * enquanto o programa roda. */
+    fs_lock_enter();
+    int fs_held = 1;
     uint64_t checkpoint = memory_checkpoint();
     uint64_t original_address_space = memory_current_address_space();
     int result = -1;
@@ -386,11 +393,18 @@ int linux_elf_run(const void *image, size_t image_size,
     linux_set_program_break(highest_address);
     linux_set_kernel_stack((uint64_t)(uintptr_t)(syscall_stack + sizeof(syscall_stack)));
     maios_linux_console_process_active(1);
+    fs_lock_leave();
+    fs_held = 0;
+    /* Código de usuário roda sem o kernel lock (ver klock.h); as syscalls o
+     * pegam de novo. A profundidade volta quando o processo termina. */
+    uint32_t lock_depth = kernel_lock_release_all();
     result = linux_enter_user(launch_entry, user_stack,
                               (uint64_t)(uintptr_t)(syscall_stack + sizeof(syscall_stack)));
+    kernel_lock_reacquire(lock_depth);
     maios_linux_console_process_active(0);
 
 done:
+    if (fs_held) fs_lock_leave();
     linux_process_reset();
     uint64_t final_address_space = memory_current_address_space();
     if (final_address_space != original_address_space) {
@@ -446,7 +460,7 @@ static int exec_load_file(const char *path, uint32_t *size)
     return 1;
 }
 
-int64_t linux_elf_execve(uint64_t user_path, uint64_t user_argv,
+static int64_t linux_elf_execve_unlocked(uint64_t user_path, uint64_t user_argv,
                          uint64_t user_envp, uint64_t *saved_registers)
 {
     if (!saved_registers) return -14;
@@ -599,4 +613,15 @@ exec_failed:
     memory_destroy_address_space(staged_space);
     scheduler_critical_leave();
     return -8;
+}
+
+/* exec_image é um buffer único preenchido por várias leituras ext4 seguidas
+ * (executável e interpretador): o fs lock fica com a tarefa até o fim. */
+int64_t linux_elf_execve(uint64_t user_path, uint64_t user_argv,
+                         uint64_t user_envp, uint64_t *saved_registers)
+{
+    fs_lock_enter();
+    int64_t result = linux_elf_execve_unlocked(user_path, user_argv, user_envp, saved_registers);
+    fs_lock_leave();
+    return result;
 }

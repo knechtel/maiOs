@@ -2,6 +2,12 @@
 #include "scheduler.h"
 #include "linux_compat.h"
 #include "memory.h"
+#include "apic.h"
+#include "klock.h"
+#include "percpu.h"
+#include "smp.h"
+#include "tlb.h"
+#include "fslock.h"
 
 
 #define STACK_SIZE 1048576
@@ -20,6 +26,10 @@ typedef struct {
     uint8_t linux_user;
     uint64_t wait_key, fs_base, gs_base, kernel_gs_base, kernel_stack_top, address_space;
     uint64_t wait_deadline;
+    uint32_t lock_depth;   /* profundidade do kernel lock ao sair da CPU */
+    /* 1 enquanto alguma CPU executa (ou ainda está saindo da pilha de) esta
+     * tarefa: nenhuma outra CPU a escolhe e o slot não é reaproveitado. */
+    volatile uint8_t on_cpu;
     uint8_t fpu_state[512] __attribute__((aligned(16)));
     uint64_t storage[STACK_SIZE / sizeof(uint64_t)];
 } task_t;
@@ -27,11 +37,33 @@ typedef struct {
 static task_t tasks[MAIOS_TASK_LIMIT];
 static uint8_t linux_file_groups[MAIOS_TASK_LIMIT];
 static uint8_t linux_file_group_refs[MAIOS_TASK_LIMIT];
-static unsigned int current_task;
 static unsigned int next_id = 1;
-static volatile unsigned int critical_depth;
-static uint64_t critical_initial_flags;
-static volatile uint64_t pit_ticks;
+/* Estado por CPU (percpu.h). Ler current_task só é estável com IF=0 ou com o
+ * kernel lock: com IF=1 a tarefa pode ser preemptada e migrar entre o cálculo
+ * de this_cpu() e a leitura do campo. */
+#define current_task (this_cpu()->current_task)
+#define critical_depth (this_cpu()->critical_depth)
+#define critical_initial_flags (this_cpu()->critical_initial_flags)
+
+static inline uint64_t irq_save(void)
+{
+    uint64_t flags;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
+    return flags;
+}
+
+static inline void irq_restore(uint64_t flags)
+{
+    if (flags & 0x200) __asm__ volatile("sti" : : : "memory");
+}
+/* Relógio do escalonador em ticks de SCHEDULER_HZ. Vem do TSC quando ele foi
+ * calibrado (tsc_per_tick != 0); `timer_ticks` guarda o maior valor já visto,
+ * para que o relógio nunca volte mesmo se os TSCs das CPUs diferirem um
+ * pouco. Sem TSC, o BSP incrementa timer_ticks a cada interrupção. */
+static uint64_t timer_ticks;
+static uint64_t tsc_base, tsc_per_tick;
+/* Último tick cujos prazos já foram processados (com o kernel lock). */
+static uint64_t deadlines_done;
 static uint8_t initial_fpu_state[512] __attribute__((aligned(16)));
 
 typedef struct __attribute__((packed)) {
@@ -52,6 +84,10 @@ typedef struct __attribute__((packed)) {
 static idt_entry_t idt[256];
 extern void irq0_stub(void);
 extern void yield_stub(void);
+extern void interrupt_ignore_stub(void);
+extern void resched_ipi_stub(void);
+extern void tlb_ipi_stub(void);
+extern void virtio_blk_irq_stub(void);
 extern void *linux_exception_stub_table[];
 extern uint8_t kernel_stack_top[];
 extern void linux_scheduler_set_context(uint64_t fs_base, uint64_t gs_base,
@@ -70,11 +106,6 @@ static uint64_t read_msr(uint32_t msr)
     return ((uint64_t)high << 32) | low;
 }
 
-static inline void outb(uint16_t port, uint8_t value)
-{
-    __asm__ volatile("outb %0,%1" : : "a"(value), "Nd"(port));
-}
-
 static void idt_set_gate(unsigned int vector, void (*entry)(void), uint8_t attributes)
 {
     uint64_t address = (uint64_t)(uintptr_t)entry;
@@ -89,18 +120,32 @@ static void idt_set_gate(unsigned int vector, void (*entry)(void), uint8_t attri
 
 static void task_bootstrap(void)
 {
+    uint64_t flags = irq_save();
     task_t *task = &tasks[current_task];
+    irq_restore(flags);
     task->entry(task->argument);
     task->state = TASK_UNUSED;
     task_yield();
-    for (;;) __asm__ volatile("hlt");
+    for (;;) kernel_lock_wait_interrupt();
+}
+
+void scheduler_load_idt(void)
+{
+    idt_pointer_t pointer = { sizeof(idt) - 1, (uint64_t)(uintptr_t)idt };
+    __asm__ volatile("lidt %0" : : "m"(pointer));
 }
 
 void scheduler_init(void)
 {
     task_linux_files_reset();
-    idt_set_gate(0x20, irq0_stub, 0x8E);
+    idt_set_gate(TIMER_VECTOR, irq0_stub, 0x8E);
+    for (unsigned int vector = PIC_SPURIOUS_FIRST; vector <= PIC_SPURIOUS_LAST; ++vector)
+        idt_set_gate(vector, interrupt_ignore_stub, 0x8E);
     idt_set_gate(0x30, yield_stub, 0x8E);
+    idt_set_gate(RESCHEDULE_VECTOR, resched_ipi_stub, 0x8E);
+    idt_set_gate(TLB_SHOOTDOWN_VECTOR, tlb_ipi_stub, 0x8E);
+    idt_set_gate(VIRTIO_BLK_VECTOR, virtio_blk_irq_stub, 0x8E);
+    idt_set_gate(LAPIC_SPURIOUS_VECTOR, interrupt_ignore_stub, 0x8E);
     for (unsigned int vector = 0; vector < 32; ++vector)
         idt_set_gate(vector, (void (*)(void))linux_exception_stub_table[vector], 0x8E);
     linux_compat_init();
@@ -108,37 +153,69 @@ void scheduler_init(void)
     for (unsigned int i = 0; i < MAIOS_TASK_LIMIT; ++i)
         for (unsigned int j = 0; j < sizeof(initial_fpu_state); ++j)
             tasks[i].fpu_state[j] = initial_fpu_state[j];
-    idt_pointer_t pointer = { sizeof(idt) - 1, (uint64_t)(uintptr_t)idt };
-    __asm__ volatile("lidt %0" : : "m"(pointer));
+    scheduler_load_idt();
 
-    /* Remapeia o PIC e deixa habilitado somente o IRQ0 (PIT). */
-    outb(0x20, 0x11); outb(0xA0, 0x11);
-    outb(0x21, 0x20); outb(0xA1, 0x28);
-    outb(0x21, 0x04); outb(0xA1, 0x02);
-    outb(0x21, 0x01); outb(0xA1, 0x01);
-    outb(0x21, 0xFE); outb(0xA1, 0xFF);
-
-    outb(0x43, 0x36);
-    outb(0x40, 11932 & 0xFF);
-    outb(0x40, 11932 >> 8);
+    /* LAPIC timer periódico; o PIT (IRQ0) só entra se não houver LAPIC. */
+    timer_init(SCHEDULER_HZ);
+    if (tsc_frequency()) {
+        tsc_base = __builtin_ia32_rdtsc();
+        tsc_per_tick = tsc_frequency() / SCHEDULER_HZ;
+    }
     tasks[TASK_MAIN].state = TASK_RUNNING;
     tasks[TASK_MAIN].kernel_stack_top = (uint64_t)(uintptr_t)kernel_stack_top;
     tasks[TASK_MAIN].address_space = memory_current_address_space();
     tasks[TASK_MAIN].fs_base = read_msr(MSR_FS_BASE);
     tasks[TASK_MAIN].gs_base = read_msr(MSR_GS_BASE);
     tasks[TASK_MAIN].kernel_gs_base = read_msr(MSR_KERNEL_GS_BASE);
+    tasks[TASK_MAIN].on_cpu = 1;
     current_task = TASK_MAIN;
+    /* A tarefa 0 é código de kernel: a partir daqui ela segura o kernel lock
+     * (ver klock.h) e só o solta ao esperar ou descer para o modo usuário. */
+    kernel_lock_acquire();
     __asm__ volatile("sti" : : : "memory");
+}
+
+/* ---- IPIs de reescalonamento ---------------------------------------------- */
+
+static void send_reschedule(unsigned int cpu)
+{
+    lapic_send_ipi_vector(cpu_local(cpu)->apic_id, RESCHEDULE_VECTOR);
+}
+
+/* Uma tarefa ficou pronta: acorda uma CPU ociosa (se houver) para pegá-la já,
+ * em vez de esperar o próximo tick dela. Chamar com o kernel lock. */
+static void kick_idle_cpu(void)
+{
+    unsigned int count = smp_cpu_count();
+    if (count <= 1 || timer_source() != TIMER_SOURCE_LAPIC) return;
+    unsigned int self = cpu_current_index();
+    for (unsigned int cpu = 0; cpu < count; ++cpu) {
+        const cpu_local_t *local = cpu_local(cpu);
+        if (cpu == self || !local->online || cpu_running_task(local) != CPU_NO_TASK) continue;
+        send_reschedule(cpu);
+        return;
+    }
+}
+
+/* A tarefa `id` foi encerrada: se outra CPU a executa, manda-a reescalonar
+ * para que a abandone já. Chamar com o kernel lock. */
+static void kick_cpu_running(unsigned int id)
+{
+    unsigned int count = smp_cpu_count();
+    if (count <= 1 || timer_source() != TIMER_SOURCE_LAPIC) return;
+    unsigned int self = cpu_current_index();
+    for (unsigned int cpu = 0; cpu < count; ++cpu)
+        if (cpu != self && cpu_local(cpu)->online && cpu_running_task(cpu_local(cpu)) == id)
+            send_reschedule(cpu);
 }
 
 int task_create(task_entry_t entry, void *argument)
 {
     if (!entry) return -1;
-    uint64_t flags;
-    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
+    uint64_t flags = kernel_lock_irqsave();
     int id = -1;
     for (unsigned int i = 1; i < MAIOS_TASK_LIMIT; ++i) {
-        if (tasks[i].state == TASK_UNUSED) {
+        if (tasks[i].state == TASK_UNUSED && !tasks[i].on_cpu) {
             task_t *task = &tasks[i];
             uint64_t *sp = task->storage + STACK_SIZE / sizeof(uint64_t) - 1;
             uint64_t initial_rsp = (uint64_t)(uintptr_t)sp;
@@ -154,6 +231,7 @@ int task_create(task_entry_t entry, void *argument)
             task->linux_user = 0;
             task->wait_key = 0;
             task->wait_deadline = 0;
+            task->lock_depth = 1; /* tarefa de kernel: nasce com o kernel lock */
             task->fs_base = task->gs_base = task->kernel_gs_base = 0;
             task->kernel_stack_top = (uint64_t)(uintptr_t)kernel_stack_top;
             task->address_space = memory_kernel_address_space();
@@ -161,10 +239,11 @@ int task_create(task_entry_t entry, void *argument)
                 task->fpu_state[n] = initial_fpu_state[n];
             task->state = TASK_READY;
             id = (int)next_id++;
+            kick_idle_cpu();
             break;
         }
     }
-    if (flags & 0x200) __asm__ volatile("sti" : : : "memory");
+    kernel_lock_irqrestore(flags);
     return id;
 }
 
@@ -175,11 +254,10 @@ int task_create_linux_user(const uint64_t registers[15], uint64_t rip,
                            uint64_t address_space)
 {
     if (!registers || !linux_kernel_stack || !address_space) return -1;
-    uint64_t flags;
-    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
+    uint64_t flags = kernel_lock_irqsave();
     int id = -1;
     for (unsigned int i = 1; i < MAIOS_TASK_LIMIT; ++i) {
-        if (tasks[i].state != TASK_UNUSED) continue;
+        if (tasks[i].state != TASK_UNUSED || tasks[i].on_cpu) continue;
         unsigned int group;
         for (group = 0; group < MAIOS_TASK_LIMIT; ++group)
             if (!linux_file_group_refs[group]) break;
@@ -193,6 +271,7 @@ int task_create_linux_user(const uint64_t registers[15], uint64_t rip,
         task->linux_user = 1;
         task->wait_key = 0;
         task->wait_deadline = 0;
+        task->lock_depth = 0;
         task->fs_base = fs_base;
         task->gs_base = gs_base;
         task->kernel_gs_base = kernel_gs_base;
@@ -205,6 +284,7 @@ int task_create_linux_user(const uint64_t registers[15], uint64_t rip,
             task->fpu_state[n] = tasks[current_task].fpu_state[n];
         task->state = TASK_READY;
         id = (int)i;
+        kick_idle_cpu();
         break;
     }
     if (id < 0) {
@@ -214,11 +294,17 @@ int task_create_linux_user(const uint64_t registers[15], uint64_t rip,
         static const char message[] = "maiOS: limite de tarefas atingido (MAIOS_TASK_LIMIT)\n";
         if (reported++ < 4) maios_linux_console_write(message, sizeof(message) - 1);
     }
-    if (flags & 0x200) __asm__ volatile("sti" : : : "memory");
+    kernel_lock_irqrestore(flags);
     return id;
 }
 
-unsigned int task_current_id(void) { return current_task; }
+unsigned int task_current_id(void)
+{
+    uint64_t flags = irq_save();
+    unsigned int id = current_task;
+    irq_restore(flags);
+    return id;
+}
 unsigned int task_linux_files_group(unsigned int task)
 {
     if (task >= MAIOS_TASK_LIMIT) return MAIOS_TASK_LIMIT;
@@ -263,30 +349,50 @@ void task_linux_files_reset(void)
 }
 void task_set_current_kernel_stack(uint64_t top)
 {
-    if (top) tasks[current_task].kernel_stack_top = top;
+    if (!top) return;
+    uint64_t flags = irq_save();
+    tasks[current_task].kernel_stack_top = top;
+    irq_restore(flags);
 }
 void task_set_current_address_space(uint64_t address_space)
 {
-    if (address_space) tasks[current_task].address_space = address_space;
+    if (!address_space) return;
+    /* Com o lock: pick_next() de outras CPUs lê este campo para não rodar
+     * duas tarefas do mesmo espaço de endereçamento ao mesmo tempo. */
+    uint64_t flags = kernel_lock_irqsave();
+    tasks[current_task].address_space = address_space;
+    kernel_lock_irqrestore(flags);
 }
 void task_set_current_cpu_context(uint64_t fs_base, uint64_t gs_base,
                                  uint64_t kernel_gs_base)
 {
-    tasks[current_task].fs_base = fs_base;
-    tasks[current_task].gs_base = gs_base;
-    tasks[current_task].kernel_gs_base = kernel_gs_base;
+    uint64_t flags = irq_save();
+    task_t *task = &tasks[current_task];
+    task->fs_base = fs_base;
+    task->gs_base = gs_base;
+    task->kernel_gs_base = kernel_gs_base;
+    irq_restore(flags);
 }
 int task_slot_available(unsigned int id)
 {
-    return id > 0 && id < MAIOS_TASK_LIMIT && tasks[id].state == TASK_UNUSED;
+    return id > 0 && id < MAIOS_TASK_LIMIT && tasks[id].state == TASK_UNUSED &&
+           !tasks[id].on_cpu;
 }
-int task_is_linux_user(void) { return tasks[current_task].linux_user != 0; }
+int task_is_linux_user(void)
+{
+    uint64_t flags = irq_save();
+    int linux_user = tasks[current_task].linux_user != 0;
+    irq_restore(flags);
+    return linux_user;
+}
 
 void task_block_on(uint64_t key)
 {
     if (!key) return;
+    uint64_t flags = kernel_lock_irqsave();
     tasks[current_task].wait_key = key;
     tasks[current_task].state = TASK_BLOCKED;
+    kernel_lock_irqrestore(flags);
     task_yield();
 }
 
@@ -294,15 +400,14 @@ int task_block_on_if_unchanged(uint64_t key, volatile uint64_t *generation,
                                uint64_t observed_generation)
 {
     if (!key || !generation) return 0;
-    uint64_t flags;
-    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
+    uint64_t flags = kernel_lock_irqsave();
     if (*generation != observed_generation) {
-        if (flags & 0x200) __asm__ volatile("sti" : : : "memory");
+        kernel_lock_irqrestore(flags);
         return 0;
     }
     tasks[current_task].wait_key = key;
     tasks[current_task].state = TASK_BLOCKED;
-    if (flags & 0x200) __asm__ volatile("sti" : : : "memory");
+    kernel_lock_irqrestore(flags);
     task_yield();
     return 1;
 }
@@ -311,21 +416,20 @@ int task_block_on_if_u32_unchanged(uint64_t key, volatile uint32_t *value,
                                    uint32_t expected_value, uint64_t deadline)
 {
     if (!key || !value) return 0;
-    uint64_t flags;
-    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
+    uint64_t flags = kernel_lock_irqsave();
     if (*value != expected_value) {
-        if (flags & 0x200) __asm__ volatile("sti" : : : "memory");
+        kernel_lock_irqrestore(flags);
         return 0;
     }
-    if (deadline <= pit_ticks) {
-        if (flags & 0x200) __asm__ volatile("sti" : : : "memory");
+    if (deadline <= scheduler_ticks()) {
+        kernel_lock_irqrestore(flags);
         return -1;
     }
     task_t *task = &tasks[current_task];
     task->wait_key = key;
     task->wait_deadline = deadline;
     task->state = TASK_BLOCKED;
-    if (flags & 0x200) __asm__ volatile("sti" : : : "memory");
+    kernel_lock_irqrestore(flags);
     task_yield();
     int result = task->wait_deadline ? -1 : 1;
     task->wait_deadline = 0;
@@ -336,6 +440,7 @@ unsigned int task_wake_key(uint64_t key, unsigned int maximum)
 {
     unsigned int woke = 0;
     if (!key || !maximum) return 0;
+    uint64_t flags = kernel_lock_irqsave();
     for (unsigned int i = 0; i < MAIOS_TASK_LIMIT && woke < maximum; ++i) {
         if (tasks[i].state == TASK_BLOCKED && tasks[i].wait_key == key) {
             tasks[i].wait_key = 0;
@@ -344,12 +449,15 @@ unsigned int task_wake_key(uint64_t key, unsigned int maximum)
             ++woke;
         }
     }
+    if (woke) kick_idle_cpu();
+    kernel_lock_irqrestore(flags);
     return woke;
 }
 
 void task_mark_exited(unsigned int id, int waitable)
 {
     if (id == TASK_MAIN || id >= MAIOS_TASK_LIMIT) return;
+    uint64_t flags = kernel_lock_irqsave();
     task_t *task = &tasks[id];
     task->state = waitable ? TASK_EXITED : TASK_UNUSED;
     task->wait_key = 0;
@@ -358,25 +466,53 @@ void task_mark_exited(unsigned int id, int waitable)
         task->linux_user = 0;
         task->address_space = 0;
     }
+    if (task->on_cpu) kick_cpu_running(id);
+    kernel_lock_irqrestore(flags);
 }
 
 void task_reap(unsigned int id)
 {
-    if (id == TASK_MAIN || id >= MAIOS_TASK_LIMIT || tasks[id].state != TASK_EXITED) return;
-    tasks[id].state = TASK_UNUSED;
-    tasks[id].linux_user = 0;
-    tasks[id].wait_key = 0;
-    tasks[id].address_space = 0;
+    if (id == TASK_MAIN || id >= MAIOS_TASK_LIMIT) return;
+    uint64_t flags = kernel_lock_irqsave();
+    if (tasks[id].state == TASK_EXITED) {
+        tasks[id].state = TASK_UNUSED;
+        tasks[id].linux_user = 0;
+        tasks[id].wait_key = 0;
+        tasks[id].address_space = 0;
+    }
+    kernel_lock_irqrestore(flags);
 }
 
 void task_kill_linux_threads(void)
 {
+    uint64_t flags = kernel_lock_irqsave();
+    /* Uma thread no meio de uma operação de arquivos (que solta o kernel
+     * lock enquanto espera o disco) segura o fs lock: matá-la ali deixaria o
+     * lock preso para sempre. Com o lock nas mãos de quem mata, nenhuma
+     * vítima o segura. */
+    kernel_lock_irqrestore(flags);
+    fs_lock_enter();
+    flags = kernel_lock_irqsave();
     for (unsigned int i = 1; i < MAIOS_TASK_LIMIT; ++i) {
         if (!tasks[i].linux_user) continue;
         tasks[i].state = TASK_UNUSED;
         tasks[i].linux_user = 0;
         tasks[i].wait_key = 0;
+        if (tasks[i].on_cpu) kick_cpu_running(i);
     }
+    kernel_lock_irqrestore(flags);
+    fs_lock_leave();
+}
+
+void task_exit_if_killed(void)
+{
+    uint64_t flags = kernel_lock_irqsave();
+    unsigned int id = current_task;
+    int killed = id < MAIOS_TASK_LIMIT && id != TASK_MAIN &&
+                 (tasks[id].state == TASK_UNUSED || tasks[id].state == TASK_EXITED);
+    kernel_lock_irqrestore(flags);
+    /* O escalonador nunca volta a escolher uma tarefa UNUSED/EXITED. */
+    if (killed) for (;;) task_yield();
 }
 
 void task_yield(void)
@@ -386,91 +522,268 @@ void task_yield(void)
 
 void task_sleep_one_tick(void)
 {
-    uint64_t flags;
-    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
+    uint64_t flags = kernel_lock_irqsave();
     task_t *task = &tasks[current_task];
     task->wait_key = 0;
-    task->wait_deadline = pit_ticks + 1;
+    task->wait_deadline = scheduler_ticks() + 1;
     task->state = TASK_BLOCKED;
     task_yield();
-    if (flags & 0x200) __asm__ volatile("sti" : : : "memory");
+    kernel_lock_irqrestore(flags);
 }
 
+/* Seção crítica com interrupções ligadas: segura o kernel lock e impede a
+ * preempção (scheduler_tick não troca de tarefa enquanto critical_depth > 0). */
 void scheduler_critical_enter(void)
 {
-    uint64_t flags;
-    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
+    uint64_t flags = kernel_lock_irqsave();
     if (critical_depth++ == 0) critical_initial_flags = flags;
     if (flags & 0x200) __asm__ volatile("sti" : : : "memory");
 }
 
 void scheduler_critical_leave(void)
 {
-    uint64_t flags;
-    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
-    if (critical_depth) --critical_depth;
-    if (critical_depth == 0 && (critical_initial_flags & 0x200))
+    /* Só desliga interrupções: a referência ao lock a soltar é a que
+     * scheduler_critical_enter() pegou. (Pegar o lock aqui de novo deixava
+     * uma referência sobrando a cada par enter/leave.) */
+    uint64_t flags = irq_save();
+    if (!critical_depth) {
+        if (flags & 0x200) __asm__ volatile("sti" : : : "memory");
+        return;
+    }
+    uint64_t initial = critical_initial_flags;
+    unsigned int depth = --critical_depth;
+    kernel_lock_release();
+    if (depth == 0 && (initial & 0x200))
         __asm__ volatile("sti" : : : "memory");
-    else if (critical_depth != 0 && (flags & 0x200))
+    else if (depth != 0 && (flags & 0x200))
         __asm__ volatile("sti" : : : "memory");
 }
 
 unsigned int task_count(void)
 {
     unsigned int count = 0;
+    uint64_t flags = kernel_lock_irqsave();
     for (unsigned int i = 1; i < MAIOS_TASK_LIMIT; ++i)
         if (tasks[i].state != TASK_UNUSED) ++count;
+    kernel_lock_irqrestore(flags);
     return count;
 }
 
 uint64_t scheduler_ticks(void)
 {
-    return pit_ticks;
+    uint64_t seen = __atomic_load_n(&timer_ticks, __ATOMIC_RELAXED);
+    if (!tsc_per_tick) return seen;
+    uint64_t now = (__builtin_ia32_rdtsc() - tsc_base) / tsc_per_tick;
+    while (now > seen &&
+           !__atomic_compare_exchange_n(&timer_ticks, &seen, now, 1,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    return now > seen ? now : seen;
 }
 
+int scheduler_can_block(void)
+{
+    uint64_t flags = irq_save();
+    int can = (tsc_per_tick || timer_ticks) ? 1 : 0;
+    if (current_task >= MAIOS_TASK_LIMIT) can = 0;
+    irq_restore(flags);
+    return can;
+}
+
+uint64_t scheduler_critical_suspend(void)
+{
+    uint64_t flags = irq_save();
+    uint64_t saved = ((uint64_t)critical_depth << 32) | (uint32_t)critical_initial_flags;
+    critical_depth = 0;
+    irq_restore(flags);
+    return saved;
+}
+
+void scheduler_critical_resume(uint64_t saved)
+{
+    uint64_t flags = irq_save();
+    critical_depth = (uint32_t)(saved >> 32);
+    critical_initial_flags = (uint32_t)saved;
+    irq_restore(flags);
+}
+
+/* ---- Troca de tarefa ----------------------------------------------------- */
+
+/* Daqui em diante o estado por CPU é acessado explicitamente via `cpu->`. */
+#undef current_task
+#undef critical_depth
+#undef critical_initial_flags
+
+/* Laço da CPU sem tarefa. Não segura o kernel lock. */
+static void cpu_idle_loop(void)
+{
+    for (;;) __asm__ volatile("sti; hlt" : : : "memory");
+}
+
+/* Quadro de interrupção novo, no topo da pilha ociosa da CPU, que retoma
+ * cpu_idle_loop(). O contexto ocioso não tem estado a preservar. */
+static uint64_t *idle_frame(const cpu_local_t *cpu)
+{
+    uint64_t *sp = (uint64_t *)(uintptr_t)cpu->idle_stack_top;
+    uint64_t top = (uint64_t)(uintptr_t)sp;
+    *--sp = 0x10;                              /* SS */
+    *--sp = top;                               /* RSP */
+    *--sp = 0x202;                             /* RFLAGS: IF */
+    *--sp = 0x18;                              /* CS */
+    *--sp = (uint64_t)(uintptr_t)cpu_idle_loop; /* RIP */
+    for (unsigned int n = 0; n < 15; ++n) *--sp = 0;
+    return sp;
+}
+
+static unsigned int pick_next(const cpu_local_t *cpu, unsigned int previous,
+                              uint64_t hardware_irq)
+{
+    unsigned int start = previous < MAIOS_TASK_LIMIT ? previous : cpu->index;
+    for (unsigned int step = 1; step <= MAIOS_TASK_LIMIT; ++step) {
+        unsigned int id = (start + step) % MAIOS_TASK_LIMIT;
+        const task_t *task = &tasks[id];
+        if (task->state != TASK_READY) continue;
+        if (task->on_cpu && id != previous) continue;
+        return id;
+    }
+    /* Rede de segurança herdada do escalonador de uma CPU: sem nada pronto, o
+     * BSP retoma a tarefa 0 mesmo bloqueada (acordar espúrio), para esperas
+     * sem quem as acorde. Agora só no tick de hardware, e só se a tarefa 0
+     * não estiver em outra CPU; no task_yield o BSP fica ocioso até o tick. */
+    const task_t *main_task = &tasks[TASK_MAIN];
+    if (cpu->index == 0 && hardware_irq &&
+        (main_task->state == TASK_BLOCKED || main_task->state == TASK_READY) &&
+        (!main_task->on_cpu || previous == TASK_MAIN))
+        return TASK_MAIN;
+    return CPU_NO_TASK;
+}
+
+/* Prazos vencidos (timers POSIX e tarefas dormindo), com o kernel lock. */
+static void wake_expired_tasks(uint64_t now)
+{
+    linux_timer_tick(now);
+    unsigned int woke = 0;
+    for (unsigned int i = 0; i < MAIOS_TASK_LIMIT; ++i) {
+        task_t *task = &tasks[i];
+        if (task->state == TASK_BLOCKED && task->wait_deadline &&
+            task->wait_deadline <= now) {
+            task->wait_key = 0;
+            task->state = TASK_READY;
+            ++woke;
+        }
+    }
+    if (woke) kick_idle_cpu();
+}
+
+/* Chamado pelos stubs de interrupção com IF=0, na pilha da tarefa
+ * interrompida.
+ *
+ * Tick de hardware: tenta pegar o kernel lock; se outra CPU o segura, a
+ * tarefa atual simplesmente continua (tipicamente código de usuário).
+ * task_yield(): espera pelo lock, porque quem cede a CPU pode ter acabado
+ * de se marcar como bloqueado.
+ *
+ * Ao trocar, a profundidade do lock passa da tarefa que sai para a que entra
+ * (o lock acompanha a tarefa como o IF), e a tarefa que sai continua com
+ * on_cpu = 1 até scheduler_switch_finish(), já na pilha da próxima. */
 uint64_t *scheduler_tick(uint64_t *saved_stack, uint64_t hardware_irq)
 {
-    if (hardware_irq) {
-        ++pit_ticks;
-        linux_timer_tick(pit_ticks);
-        for (unsigned int i = 0; i < MAIOS_TASK_LIMIT; ++i) {
-            task_t *task = &tasks[i];
-            if (task->state == TASK_BLOCKED && task->wait_deadline &&
-                task->wait_deadline <= pit_ticks) {
-                task->wait_key = 0;
-                task->state = TASK_READY;
-            }
+    cpu_local_t *cpu = this_cpu();
+    cpu->switch_from = CPU_NO_TASK;
+    cpu->halted = 0; /* a tarefa pode trocar; quem dorme marca de novo */
+    if (hardware_irq == 2) {
+        /* IPI de reescalonamento: se o lock está ocupado, pede para ser
+         * cutucado de novo quando ele for solto e tenta mais uma vez (o
+         * dono pode ter soltado entre as duas tentativas). */
+        ++cpu->ipis_received;
+        lapic_eoi();
+        if (!kernel_lock_try_acquire()) {
+            kernel_lock_kick_when_free(cpu->index);
+            if (!kernel_lock_try_acquire()) return saved_stack;
         }
+    } else if (hardware_irq) {
+        if (!tsc_per_tick && cpu->index == 0)
+            __atomic_add_fetch(&timer_ticks, 1, __ATOMIC_RELAXED);
+        uint64_t now = scheduler_ticks();
+        if (cpu->current_task < MAIOS_TASK_LIMIT && !cpu->halted) ++cpu->busy_ticks;
+        else ++cpu->idle_ticks;
+        timer_eoi();
+        if (!kernel_lock_try_acquire()) return saved_stack;
+        /* Qualquer CPU que pegue o lock processa os prazos vencidos. */
+        if (now != deadlines_done) {
+            deadlines_done = now;
+            /* linux_timer_tick() é compilado com SSE e roda antes de o estado
+             * da tarefa interrompida ser salvo: preserva os registradores. */
+            __asm__ volatile("fxsave %0" : "=m"(cpu->fpu_scratch));
+            wake_expired_tasks(now);
+            __asm__ volatile("fxrstor %0" : : "m"(cpu->fpu_scratch));
+        }
+    } else {
+        kernel_lock_acquire();
     }
-    if (hardware_irq) outb(0x20, 0x20);
-    if (critical_depth) return saved_stack;
-    __asm__ volatile("fxsave %0" : "=m"(tasks[current_task].fpu_state));
-    tasks[current_task].stack = saved_stack;
-    if (tasks[current_task].state == TASK_RUNNING)
-        tasks[current_task].state = TASK_READY;
-    tasks[current_task].fs_base = read_msr(MSR_FS_BASE);
-    tasks[current_task].gs_base = read_msr(MSR_GS_BASE);
-    tasks[current_task].kernel_gs_base = read_msr(MSR_KERNEL_GS_BASE);
+    if (cpu->critical_depth) {
+        kernel_lock_release();
+        return saved_stack;
+    }
 
-    for (unsigned int step = 1; step <= MAIOS_TASK_LIMIT; ++step) {
-        unsigned int candidate = (current_task + step) % MAIOS_TASK_LIMIT;
-        if (tasks[candidate].state == TASK_READY) {
-            current_task = candidate;
-            tasks[candidate].state = TASK_RUNNING;
-            memory_switch_address_space(tasks[candidate].address_space);
-            __asm__ volatile("fxrstor %0" : : "m"(tasks[candidate].fpu_state));
-            linux_scheduler_set_context(tasks[candidate].fs_base,
-                tasks[candidate].gs_base, tasks[candidate].kernel_gs_base,
-                tasks[candidate].kernel_stack_top);
-            return tasks[candidate].stack;
-        }
+    unsigned int previous = cpu->current_task;
+    task_t *outgoing = previous < MAIOS_TASK_LIMIT ? &tasks[previous] : 0;
+    if (outgoing) {
+        __asm__ volatile("fxsave %0" : "=m"(outgoing->fpu_state));
+        outgoing->stack = saved_stack;
+        /* O CR3 em uso é o da tarefa: execve troca para o espaço novo antes
+         * de terminar a carga e pode dormir no meio (esperando o disco). */
+        outgoing->address_space = memory_current_address_space();
+        outgoing->lock_depth = kernel_lock_depth() - 1; /* sem a referência deste tick */
+        if (outgoing->state == TASK_RUNNING)
+            outgoing->state = TASK_READY;
+        outgoing->fs_base = read_msr(MSR_FS_BASE);
+        outgoing->gs_base = read_msr(MSR_GS_BASE);
+        outgoing->kernel_gs_base = read_msr(MSR_KERNEL_GS_BASE);
     }
-    current_task = TASK_MAIN;
-    tasks[TASK_MAIN].state = TASK_RUNNING;
-    memory_switch_address_space(tasks[TASK_MAIN].address_space);
-    __asm__ volatile("fxrstor %0" : : "m"(tasks[TASK_MAIN].fpu_state));
-    linux_scheduler_set_context(tasks[TASK_MAIN].fs_base,
-        tasks[TASK_MAIN].gs_base, tasks[TASK_MAIN].kernel_gs_base,
-        tasks[TASK_MAIN].kernel_stack_top);
-    return tasks[TASK_MAIN].stack ? tasks[TASK_MAIN].stack : saved_stack;
+
+    unsigned int next = pick_next(cpu, previous, hardware_irq == 1);
+    if (next == previous) {
+        if (outgoing) outgoing->state = TASK_RUNNING;
+        kernel_lock_release();
+        return saved_stack;
+    }
+    cpu->switch_from = previous;
+    ++cpu->context_switches;
+
+    if (next == CPU_NO_TASK) {
+        cpu->current_task = CPU_NO_TASK;
+        /* O espaço da tarefa que saiu pode ser destruído enquanto a CPU dorme. */
+        memory_switch_address_space(memory_kernel_address_space());
+        linux_scheduler_set_context(0, 0, 0, 0);
+        kernel_lock_set_depth(1); /* o ocioso roda sem o lock */
+        kernel_lock_release();
+        return idle_frame(cpu);
+    }
+
+    /* A tarefa que saiu continua pronta: uma CPU ociosa pode pegá-la. */
+    if (outgoing && outgoing->state == TASK_READY) kick_idle_cpu();
+
+    task_t *incoming = &tasks[next];
+    incoming->on_cpu = 1;
+    incoming->state = TASK_RUNNING;
+    cpu->current_task = next;
+    memory_switch_address_space(incoming->address_space);
+    __asm__ volatile("fxrstor %0" : : "m"(incoming->fpu_state));
+    linux_scheduler_set_context(incoming->fs_base, incoming->gs_base,
+        incoming->kernel_gs_base, incoming->kernel_stack_top);
+    uint64_t *stack = incoming->stack ? incoming->stack : saved_stack;
+    kernel_lock_set_depth(incoming->lock_depth + 1);
+    kernel_lock_release();
+    return stack;
+}
+
+/* Chamado pelo stub (boot.s) logo depois de trocar para a pilha da tarefa
+ * que entra: a anterior já pode ser escolhida por outra CPU. */
+void scheduler_switch_finish(void)
+{
+    cpu_local_t *cpu = this_cpu();
+    unsigned int previous = cpu->switch_from;
+    cpu->switch_from = CPU_NO_TASK;
+    if (previous < MAIOS_TASK_LIMIT && previous != cpu->current_task)
+        __atomic_store_n(&tasks[previous].on_cpu, 0, __ATOMIC_RELEASE);
 }

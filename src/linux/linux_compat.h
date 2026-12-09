@@ -10,6 +10,8 @@
 
 void linux_compat_init(void);
 int64_t linux_syscall_dispatch(uint64_t *saved_registers);
+/* MSRs de syscall da CPU atual (BSP via linux_compat_init, APs no boot). */
+void linux_compat_cpu_init(void);
 int linux_enter_user(uint64_t entry, uint64_t user_stack, uint64_t kernel_stack);
 void linux_set_kernel_stack(uint64_t stack_top);
 void linux_set_program_break(uint64_t address);

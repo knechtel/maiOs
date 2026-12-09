@@ -4,6 +4,8 @@
 #include <stdint.h>
 
 #define MAIOS_TASK_LIMIT 192u
+/* Frequência do tick do escalonador (scheduler_ticks() conta nesta taxa). */
+#define SCHEDULER_HZ 100u
 
 typedef void (*task_entry_t)(void *argument);
 
@@ -35,11 +37,24 @@ void task_mark_exited(unsigned int id, int waitable);
 void task_reap(unsigned int id);
 void task_kill_linux_threads(void);
 void task_yield(void);
+/* Se a tarefa atual foi encerrada por outra (ex.: exit_group numa outra CPU
+ * enquanto esta esperava o kernel lock), sai dela e não volta. */
+void task_exit_if_killed(void);
+/* Uso do stub de interrupção (boot.s) após trocar de pilha. */
+void scheduler_switch_finish(void);
 void task_sleep_one_tick(void);
 unsigned int task_count(void);
 uint64_t scheduler_ticks(void);
 uint64_t *scheduler_tick(uint64_t *saved_stack, uint64_t hardware_irq);
 void scheduler_init(void);
+/* Carrega a IDT do kernel na CPU atual (BSP ou AP). */
+void scheduler_load_idt(void);
+/* A tarefa atual pode bloquear (há tarefa e o relógio do escalonador anda)?
+ * Numa seção crítica, quem precisa esperar outra tarefa a suspende antes
+ * (senão task_yield() não troca de tarefa) e a retoma depois. */
+int scheduler_can_block(void);
+uint64_t scheduler_critical_suspend(void);
+void scheduler_critical_resume(uint64_t saved);
 void scheduler_critical_enter(void);
 void scheduler_critical_leave(void);
 
