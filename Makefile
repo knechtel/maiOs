@@ -72,6 +72,9 @@ FIREFOX_ARCHIVE ?= build/firefox-$(FIREFOX_VERSION).tar.xz
 FIREFOX_ARCHIVE_URL = https://archive.mozilla.org/pub/firefox/releases/$(FIREFOX_VERSION)/linux-x86_64/en-US/firefox-$(FIREFOX_VERSION).tar.xz
 FIREFOX_PIXBUF_ARCHIVE = build/gdk-pixbuf-2.44.8.tar.xz
 FIREFOX_PACKAGE = build/firefox-maios-161.0.1-1-x86_64.pkg.tar.zst
+# gcc do Arch recompilado com executáveis PIE (o do Arch não carrega no maiOS).
+GCC_PIE_NAME = gcc-16.2.1+r23+gd564253eb6c8-1-x86_64.pkg.tar.zst
+GCC_PIE_PACKAGE = build/gcc-pie/$(GCC_PIE_NAME)
 GRUB_ISO = build/maios-grub.iso
 GRUB_CFG = $(ARCH_DIR)/grub.cfg
 GRUB_ISO_ROOT = build/grub/iso
@@ -87,7 +90,7 @@ QEMU_DISPLAY_FLAGS ?= -display gtk,zoom-to-fit=on
 # INIT/SIPI. Use QEMU_SMP=1 para testar o caminho de uma CPU só.
 QEMU_SMP ?= 4
 
-.PHONY: all run run-grub run-pvh grub-iso clean micropython-force install-python-stdlib firefox-package firefox-stage disk
+.PHONY: all run run-grub run-pvh grub-iso clean micropython-force install-python-stdlib firefox-package firefox-stage gcc-package gcc-stage disk
 
 all: $(KERNEL_IMAGE)
 
@@ -109,7 +112,7 @@ KERNEL_OBJECTS = \
     $(OBJ_DIR)/linux/linux_memfd.o $(OBJ_DIR)/linux/linux_tmpfs.o $(OBJ_DIR)/linux/linux_elf.o \
     $(OBJ_DIR)/linux/linux_fs.o \
     $(OBJ_DIR)/packages/archpkg.o $(OBJ_DIR)/packages/archrepo.o $(OBJ_DIR)/packages/pacman.o \
-    $(OBJ_DIR)/packages/gitpack.o \
+    $(OBJ_DIR)/packages/gitpack.o $(OBJ_DIR)/packages/syncdb.o \
     $(OBJ_DIR)/ui/terminal_auth.o $(OBJ_DIR)/ui/login_screen.o $(OBJ_DIR)/ui/desktop_theme.o \
     $(OBJ_DIR)/fs/ext4.o $(OBJ_DIR)/fs/virtio_blk.o \
     $(OBJ_DIR)/net/e1000.o $(OBJ_DIR)/net/net.o $(OBJ_DIR)/net/netsock.o $(OBJ_DIR)/net/netthread.o \
@@ -270,6 +273,17 @@ firefox-package: $(FIREFOX_PACKAGE)
 
 firefox-stage: $(FIREFOX_PACKAGE) $(MAIOS_DISK)
 	debugfs -w -R "write $(FIREFOX_PACKAGE) /root/firefox-maios-161.0.1-1-x86_64.pkg.tar.zst" $(MAIOS_DISK)
+
+$(GCC_PIE_PACKAGE): tools/gcc/build-pie.sh
+	tools/gcc/build-pie.sh build/gcc-pie $@
+
+gcc-package: $(GCC_PIE_PACKAGE)
+
+# Copia o pacote para /root do disco; no maiOS: pacman -U /root/$(GCC_PIE_NAME)
+gcc-stage: $(GCC_PIE_PACKAGE) $(MAIOS_DISK)
+	@if pgrep -af '^qemu-system-x86_64' >/dev/null; then echo "Feche o QEMU antes de executar make gcc-stage."; exit 1; fi
+	debugfs -w -R "rm /root/$(GCC_PIE_NAME)" $(MAIOS_DISK) >/dev/null 2>&1 || true
+	debugfs -w -R "write $(GCC_PIE_PACKAGE) /root/$(GCC_PIE_NAME)" $(MAIOS_DISK)
 
 run: run-grub
 

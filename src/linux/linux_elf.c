@@ -20,9 +20,13 @@ extern void maios_linux_console_process_active(int active);
 #define ELF_ET_DYN 3u
 #define ELF_EM_X86_64 62u
 #define ELF_MAX_PROGRAM_HEADERS 64u
-#define EXEC_VECTOR_LIMIT 64u
+/* argv/envp do execve: o gcc passa dezenas de argumentos e variáveis longas
+ * (COLLECT_GCC_OPTIONS) para cc1, as, collect2 e ld. */
+#define EXEC_VECTOR_LIMIT 512u
+#define EXEC_STRING_SPACE (256u * 1024u)
+#define EXEC_PATH_MAX 512u
 #define PAGE_SIZE 4096u
-#define MAX_ELF_IMAGE (8u * 1024u * 1024u)
+#define MAX_ELF_IMAGE (64u * 1024u * 1024u) /* cc1plus do gcc tem 51 MB */
 #define MAIN_PIE_OFFSET 0x100000000ull
 #define INTERP_PIE_OFFSET 0x200000000ull
 
@@ -99,6 +103,15 @@ static int exec_is_prebased(const elf64_header_t *header,
     return 1;
 }
 
+static int fixed_dynamic_refused;
+
+int linux_elf_refused_fixed_dynamic(void)
+{
+    int refused = fixed_dynamic_refused;
+    fixed_dynamic_refused = 0;
+    return refused;
+}
+
 static int rebase_fixed_executable(const void **image, size_t image_size)
 {
     const elf64_header_t *source_header;
@@ -106,6 +119,15 @@ static int rebase_fixed_executable(const void **image, size_t image_size)
     if (!parse_elf(*image, image_size, &source_header, &source_programs)) return 0;
     if (source_header->type != ELF_ET_EXEC ||
         exec_is_prebased(source_header, source_programs)) return 1;
+    /* Um executável dinâmico não-PIE (o gcc do Arch, em 0x400000) tem endereços
+     * absolutos no código e nas relocações que o ld.so aplica: mudar só os
+     * segmentos de lugar o derruba (o ld.so escreve no endereço original, que
+     * no maiOS é do kernel). Recusa com um motivo em vez do crash. */
+    for (uint16_t i = 0; i < source_header->phnum; ++i)
+        if (source_programs[i].type == ELF_PT_INTERP) {
+            fixed_dynamic_refused = 1;
+            return 0;
+        }
     if (image_size > sizeof(exec_image)) return 0;
     const uint8_t *source = *image;
     for (size_t i = 0; i < image_size; ++i) exec_image[i] = source[i];
@@ -427,16 +449,28 @@ static int user_string_copy(uint64_t source, char *destination, size_t capacity)
     return 0;
 }
 
-static int user_vector_copy(uint64_t source, char strings[EXEC_VECTOR_LIMIT][128],
-                            uint64_t pointers[EXEC_VECTOR_LIMIT], size_t *count)
+/* Cópias do argv/envp no kernel, todas num só espaço (estático: o execve
+ * roda com o fs lock, e a pilha da thread tem só 64 KiB). */
+static char exec_strings[EXEC_STRING_SPACE];
+static size_t exec_strings_used;
+static const char *exec_arguments[EXEC_VECTOR_LIMIT], *exec_environment[EXEC_VECTOR_LIMIT];
+static uint64_t exec_argv_addresses[EXEC_VECTOR_LIMIT], exec_env_addresses[EXEC_VECTOR_LIMIT];
+static uint64_t exec_words[2u * EXEC_VECTOR_LIMIT + 64u];
+
+static int user_vector_copy(uint64_t source, const char *strings[EXEC_VECTOR_LIMIT], size_t *count)
 {
     *count = 0;
     if (!source) return 1;
     for (size_t i = 0; i < EXEC_VECTOR_LIMIT; ++i) {
-        if (!memory_copy_from_user(&pointers[i], source + i * sizeof(uint64_t),
+        uint64_t pointer;
+        if (!memory_copy_from_user(&pointer, source + i * sizeof(uint64_t),
                                    sizeof(uint64_t))) return 0;
-        if (!pointers[i]) { *count = i; return 1; }
-        if (!user_string_copy(pointers[i], strings[i], sizeof(strings[i]))) return 0;
+        if (!pointer) { *count = i; return 1; }
+        int length = user_string_copy(pointer, exec_strings + exec_strings_used,
+                                      EXEC_STRING_SPACE - exec_strings_used);
+        if (!length) return 0;
+        strings[i] = exec_strings + exec_strings_used;
+        exec_strings_used += (size_t)length;
     }
     return 0;
 }
@@ -464,13 +498,13 @@ static int64_t linux_elf_execve_unlocked(uint64_t user_path, uint64_t user_argv,
                          uint64_t user_envp, uint64_t *saved_registers)
 {
     if (!saved_registers) return -14;
-    char path[128];
-    char arguments[EXEC_VECTOR_LIMIT][128], environment[EXEC_VECTOR_LIMIT][128];
-    uint64_t argument_ptrs[EXEC_VECTOR_LIMIT], environment_ptrs[EXEC_VECTOR_LIMIT];
+    static char path[EXEC_PATH_MAX];
+    const char **arguments = exec_arguments, **environment = exec_environment;
     size_t argument_count, environment_count;
+    exec_strings_used = 0;
     if (!user_string_copy(user_path, path, sizeof(path))) return -36;
-    if (!user_vector_copy(user_argv, arguments, argument_ptrs, &argument_count) ||
-        !user_vector_copy(user_envp, environment, environment_ptrs, &environment_count))
+    if (!user_vector_copy(user_argv, arguments, &argument_count) ||
+        !user_vector_copy(user_envp, environment, &environment_count))
         return -7;
 
     scheduler_critical_enter();
@@ -484,6 +518,14 @@ static int64_t linux_elf_execve_unlocked(uint64_t user_path, uint64_t user_argv,
     if (!parse_elf(exec_image, image_size, &header, &programs)) {
         scheduler_critical_leave();
         return -8;
+    }
+    if (header->type == ELF_ET_EXEC && !exec_is_prebased(header, programs)) {
+        /* Não-PIE de endereço baixo: ver rebase_fixed_executable. */
+        for (uint16_t i = 0; i < header->phnum; ++i)
+            if (programs[i].type == ELF_PT_INTERP) {
+                scheduler_critical_leave();
+                return -8;
+            }
     }
     char interpreter_path[128] = {0};
     for (uint16_t i = 0; i < header->phnum; ++i) {
@@ -545,7 +587,7 @@ static int64_t linux_elf_execve_unlocked(uint64_t user_path, uint64_t user_argv,
         if (!physical || !memory_map_user_page(address, physical, 1)) goto exec_failed;
     }
     uint64_t user_stack = stack_top;
-    uint64_t argv_addresses[EXEC_VECTOR_LIMIT], env_addresses[EXEC_VECTOR_LIMIT];
+    uint64_t *argv_addresses = exec_argv_addresses, *env_addresses = exec_env_addresses;
     for (size_t i = argument_count; i > 0; --i) {
         size_t length = 0; while (arguments[i - 1][length]) ++length;
         argv_addresses[i - 1] = push_user_string(&user_stack, arguments[i - 1], length + 1);
@@ -568,7 +610,7 @@ static int64_t linux_elf_execve_unlocked(uint64_t user_path, uint64_t user_argv,
     uint64_t random_ptr = user_stack;
     if (!memory_load_to_user(random_ptr, random_values, sizeof(random_values))) goto exec_failed;
 
-    uint64_t words[256]; size_t word_count = 0;
+    uint64_t *words = exec_words; size_t word_count = 0;
 #define EXEC_PUSH(value) do { words[word_count++] = (uint64_t)(value); } while (0)
     EXEC_PUSH(argument_count);
     for (size_t i = 0; i < argument_count; ++i) EXEC_PUSH(argv_addresses[i]);

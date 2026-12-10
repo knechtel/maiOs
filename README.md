@@ -104,6 +104,11 @@ o `ruby` fornece `ruby-reline`, então `pacman -S ruby-irb` não procura esse no
 no repositório. A lista de cada pacote fica em `/var/lib/pacman/NOME.provides`;
 para pacotes instalados antes dela existir, o pacman consulta a ficha do pacote
 de nome prefixo (`ruby` para `ruby-reline`) e grava a lista na primeira vez.
+Um nome que não é pacote nem é fornecido por algo instalado (`libverto-module-base`,
+sonames como `libisl.so`) é procurado no banco do repositório: o pacman baixa
+`core.db`/`extra.db` e grava em `/var/lib/pacman/sync/REPO.provides` qual pacote
+fornece cada nome, refazendo o índice no máximo uma vez por boot quando um nome
+não aparece nele. Metapacotes sem arquivos (`ca-certificates`) também instalam.
 Assinaturas PGP, permissões Unix, scripts `.INSTALL`, dependências opcionais,
 `conflicts` e o motivo de instalação (explícito ou dependência, usado
 por `-Rs`/`-Qdt`) ainda não são tratados.
@@ -133,6 +138,21 @@ rodam pelo interpretador indicado, inclusive `#!/usr/bin/env PROGRAMA` (por
 exemplo, `pacman -S ruby-irb` e depois `irb`); um script chamado por outro
 programa Linux, via `execve`, ainda não é aceito. Um comando com `/`
 (`/caminho/programa`, `./programa`) roda direto aquele arquivo.
+
+O maiOS só carrega programas PIE: o kernel ocupa os endereços baixos onde
+executáveis não-PIE (como o `gcc` do Arch, em `0x400000`) precisam ficar, e o
+loader os recusa com uma mensagem. Para ter gcc e g++, `make gcc-package` compila
+o mesmo gcc do Arch com `--enable-host-pie` (`tools/gcc/build-pie.sh`, uns 15
+minutos) e `make gcc-stage` copia o pacote para `/root` do disco; no maiOS:
+
+```
+pacman -S binutils libisl libmpc
+pacman -U /root/gcc-16.2.1+r23+gd564253eb6c8-1-x86_64.pkg.tar.zst
+gcc arquivo.c -o programa
+```
+
+O pacote tem o mesmo nome e versão do `gcc` do Arch e o substitui; depois de
+uma atualização do gcc no Arch, `pacman -Syu` traria de volta o não-PIE.
 
 Gems do Ruby instalam com `gem install`, em `/.local/share/gem/ruby/VERSÃO`;
 os executáveis delas (`rails`, `rake`...) também são achados pelo nome, nesse

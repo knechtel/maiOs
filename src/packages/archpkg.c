@@ -655,7 +655,8 @@ int archpkg_install_tar(const char *archive_path)
         pax_size = 0;
         pax_has_size = 0;
     }
-    if (!saw_end || !installed_entries) result = 0;
+    /* Metapacotes (ca-certificates) só têm .PKGINFO: valem sem nenhum arquivo. */
+    if (!saw_end || (!installed_entries && !installed_package_name[0])) result = 0;
     ext4_read_end();
     if (result && installed_package_name[0] && !store_package_manifest(previous_directory)) {
         last_error = ARCHPKG_ERROR_MANIFEST; result = 0;

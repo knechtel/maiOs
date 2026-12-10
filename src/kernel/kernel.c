@@ -3400,7 +3400,7 @@ static void run_linux_file(char *command_arguments, const char *missing_message)
         print("Feche o Firefox antes de iniciar outro executavel Linux.\n");
         return;
     }
-    enum { MAX_ELF_SIZE = 8u * 1024u * 1024u };
+    enum { MAX_ELF_SIZE = 64u * 1024u * 1024u };
     char *arguments[16];
     size_t argument_count = 0;
     char *cursor = command_arguments;
@@ -3422,7 +3422,7 @@ static void run_linux_file(char *command_arguments, const char *missing_message)
     }
     if (!size || size > MAX_ELF_SIZE) {
         ext4_read_end();
-        print("ELF vazio ou maior que o limite de 8 MiB.\n");
+        print("ELF vazio ou maior que o limite de 64 MiB.\n");
         return;
     }
     uint64_t pages = (size + 4095u) / 4096u;
@@ -3519,7 +3519,10 @@ static void run_linux_file(char *command_arguments, const char *missing_message)
                                (const char *const *)arguments, argument_count);
     linux_full_screen_pending = 0;
     memory_reset_user(checkpoint);
-    if (status < 0) print("ELF invalido, interpretador ausente ou recurso incompativel.\n");
+    if (status < 0 && linux_elf_refused_fixed_dynamic())
+        print("Executavel nao-PIE (endereco fixo baixo, como o gcc do Arch): o maiOS\n"
+              "so carrega programas PIE. Para compilar C, use o clang (pacman -S clang).\n");
+    else if (status < 0) print("ELF invalido, interpretador ausente ou recurso incompativel.\n");
     else if (status || (!full_screen && !quiet)) {
         print("Processo encerrado com codigo "); print_u32((uint32_t)status); put_char('\n');
     }
@@ -4183,10 +4186,41 @@ static void show_date_time(void)
     print_two_digits(time.second); put_char('\n');
 }
 
+/* Detalhe do último erro de extração (archpkg), para -S e -U. */
+static void print_archpkg_error_detail(void)
+{
+    int detail = archpkg_last_error();
+    if (detail == ARCHPKG_ERROR_ARCHIVE_READ) print("leitura do arquivo");
+    else if (detail == ARCHPKG_ERROR_ZSTD_INIT) print("inicializacao do decoder zstd");
+    else if (detail == ARCHPKG_ERROR_ZSTD_DECODE) print("frame zstd invalido ou incompleto");
+    else if (detail == ARCHPKG_ERROR_TEMP_WRITE) print("gravacao do tar temporario");
+    else if (detail == ARCHPKG_ERROR_TAR_FORMAT) print("formato tar ou .PKGINFO invalido");
+    else if (detail == ARCHPKG_ERROR_TAR_FILESYSTEM) {
+        print("sistema de arquivos (");
+        int operation = archpkg_last_filesystem_error();
+        if (operation == ARCHPKG_FS_ERROR_PATH) print("preparacao do diretorio");
+        else if (operation == ARCHPKG_FS_ERROR_REPLACE) print("substituicao de arquivo existente");
+        else if (operation == ARCHPKG_FS_ERROR_SYMLINK) print("criacao de link simbolico");
+        else if (operation == ARCHPKG_FS_ERROR_HARDLINK) print("criacao de link fisico");
+        else if (operation == ARCHPKG_FS_ERROR_FILE_OPEN) print("abertura do arquivo para gravacao");
+        else if (operation == ARCHPKG_FS_ERROR_FILE_READ) print("leitura do conteudo tar");
+        else if (operation == ARCHPKG_FS_ERROR_FILE_WRITE) print("gravacao de bloco (disco cheio ou erro I/O)");
+        else if (operation == ARCHPKG_FS_ERROR_FILE_FINISH) print("finalizacao do arquivo");
+        else print("operacao desconhecida");
+        print(")");
+    }
+    else if (detail == ARCHPKG_ERROR_MANIFEST) print("manifesto excedeu o limite ou nao pode ser salvo");
+    else print("erro interno");
+    const char *path = archpkg_last_failed_path();
+    if (path && *path) { print(": "); print(path); }
+}
+
 static void report_arch_package_install(int extracted)
 {
     if (!extracted) {
-        print("Falha ao extrair o pacote Arch.\n");
+        print("Falha ao extrair o pacote Arch (");
+        print_archpkg_error_detail();
+        print(").\n");
         return;
     }
     char package_name[64], package_version[96];
@@ -4276,31 +4310,8 @@ static void report_arch_install_error(void)
     }
     else if (error == ARCHREPO_ERROR_DOWNLOAD) print("download do arquivo do repositorio");
     else if (error == ARCHREPO_ERROR_EXTRACT) {
-        int detail = archpkg_last_error();
         print("extracao do pacote tar.zst (");
-        if (detail == ARCHPKG_ERROR_ARCHIVE_READ) print("leitura do arquivo");
-        else if (detail == ARCHPKG_ERROR_ZSTD_INIT) print("inicializacao do decoder zstd");
-        else if (detail == ARCHPKG_ERROR_ZSTD_DECODE) print("frame zstd invalido ou incompleto");
-        else if (detail == ARCHPKG_ERROR_TEMP_WRITE) print("gravacao do tar temporario");
-        else if (detail == ARCHPKG_ERROR_TAR_FORMAT) print("formato tar ou .PKGINFO invalido");
-        else if (detail == ARCHPKG_ERROR_TAR_FILESYSTEM) {
-            print("sistema de arquivos (");
-            int operation = archpkg_last_filesystem_error();
-            if (operation == ARCHPKG_FS_ERROR_PATH) print("preparacao do diretorio");
-            else if (operation == ARCHPKG_FS_ERROR_REPLACE) print("substituicao de arquivo existente");
-            else if (operation == ARCHPKG_FS_ERROR_SYMLINK) print("criacao de link simbolico");
-            else if (operation == ARCHPKG_FS_ERROR_HARDLINK) print("criacao de link fisico");
-            else if (operation == ARCHPKG_FS_ERROR_FILE_OPEN) print("abertura do arquivo para gravacao");
-            else if (operation == ARCHPKG_FS_ERROR_FILE_READ) print("leitura do conteudo tar");
-            else if (operation == ARCHPKG_FS_ERROR_FILE_WRITE) print("gravacao de bloco (disco cheio ou erro I/O)");
-            else if (operation == ARCHPKG_FS_ERROR_FILE_FINISH) print("finalizacao do arquivo");
-            else print("operacao desconhecida");
-            print(")");
-        }
-        else if (detail == ARCHPKG_ERROR_MANIFEST) print("manifesto excedeu o limite ou nao pode ser salvo");
-        else print("erro interno");
-        const char *path = archpkg_last_failed_path();
-        if (path && *path) { print(": "); print(path); }
+        print_archpkg_error_detail();
         put_char(')');
     }
     else if (error == ARCHREPO_ERROR_PACKAGE_INFO) print("leitura dos metadados .PKGINFO");

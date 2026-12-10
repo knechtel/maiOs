@@ -5,13 +5,17 @@
 #include "ext4.h"
 #include "net.h"
 #include "pacman.h"
+#include "syncdb.h"
 
 #define JSON_CAPACITY 65536u
 
 extern void maios_busy_pump(void);
 #define PACKAGE_CAPACITY (64u * 1024u * 1024u)
-#define PACKAGE_LIMIT 48u
-#define DEPENDENCY_LIMIT 32u
+/* O gcc puxa uns 60 pacotes (binutils, curl, coreutils, pam, krb5...). */
+#define PACKAGE_LIMIT 256u
+#define DEPENDENCY_LIMIT 64u
+#define SYNC_ARCHIVE_CAPACITY (24u * 1024u * 1024u) /* extra.db tem uns 9 MB */
+#define SYNC_INDEX_CAPACITY (1024u * 1024u)          /* o índice do extra, uns 280 KB */
 
 typedef struct {
     char data[JSON_CAPACITY];
@@ -178,9 +182,8 @@ static int copy_dependency_name(const char *value, char *name, size_t capacity)
     if (!n || n >= capacity) return 0;
     for (size_t i = 0; i < n; ++i) name[i] = value[i];
     name[n] = 0;
-    /* Shared-library sonames are provided by packages, not named repository packages. */
-    for (size_t i = 0; i + 2 < n; ++i)
-        if (name[i] == '.' && name[i + 1] == 's' && name[i + 2] == 'o') return 0;
+    /* Sonames ("libisl.so") are virtual names: install_one finds the package
+     * that provides them in the repository index (sync_provider). */
     /* Arch's bash package provides the virtual dependency named "sh". */
     if (same_text(name, "sh")) {
         name[0] = 'b'; name[1] = 'a'; name[2] = 's'; name[3] = 'h'; name[4] = 0;
@@ -427,6 +430,132 @@ static int legacy_provider(const char *name)
     return 0;
 }
 
+/* Nomes virtuais que nenhum pacote instalado fornece ("libverto-module-base",
+ * "libisl.so"): a API JSON do Arch só acha pacotes pelo nome, então, como o
+ * pacman de verdade, lemos o banco do repositório (REPO.db) e guardamos o que
+ * cada pacote fornece em /var/lib/pacman/sync/REPO.provides, uma linha
+ * "VIRTUAL PACOTE" por nome. O índice é refeito no máximo uma vez por boot, e
+ * só quando o nome procurado não está no que já existe. */
+static const char *const sync_repositories[] = {"core", "extra"};
+static uint8_t sync_archive[SYNC_ARCHIVE_CAPACITY];
+static char sync_index[SYNC_INDEX_CAPACITY];
+static uint8_t sync_rebuilt[2];
+
+typedef struct {
+    uint8_t *data;
+    size_t length, capacity;
+} memory_sink_t;
+
+static int memory_sink(const uint8_t *data, uint16_t length, void *context)
+{
+    memory_sink_t *sink = context;
+    maios_busy_pump();
+    if (length > sink->capacity - sink->length) return 0;
+    for (uint16_t i = 0; i < length; ++i) sink->data[sink->length++] = data[i];
+    return 1;
+}
+
+static int enter_sync_directory(void)
+{
+    if (!ext4_chdir("/var/lib/pacman")) return 0;
+    return ext4_chdir("sync") || (ext4_mkdir("sync") && ext4_chdir("sync"));
+}
+
+static void sync_filename(const char *repository, char *filename, size_t capacity)
+{
+    size_t n = append(filename, 0, capacity, repository);
+    (void)append(filename, n, capacity, ".provides");
+}
+
+static int build_sync_index(size_t repository)
+{
+    static const char *const hosts[] = {"geo.mirror.pkgbuild.com", "mirrors.kernel.org"};
+    static const char *const prefixes[] = {"/", "/archlinux/"};
+    const char *name = sync_repositories[repository];
+    sync_rebuilt[repository] = 1;
+    if (report) {
+        char label[64];
+        size_t n = append(label, 0, sizeof(label), name);
+        (void)append(label, n, sizeof(label), ".db (nomes virtuais)");
+        report(label);
+    }
+    memory_sink_t sink = {sync_archive, 0, sizeof(sync_archive)};
+    int downloaded = 0;
+    for (size_t mirror = 0; mirror < sizeof(hosts) / sizeof(hosts[0]) && !downloaded; ++mirror) {
+        char path[96];
+        size_t n = append(path, 0, sizeof(path), prefixes[mirror]);
+        n = append(path, n, sizeof(path), name);
+        n = append(path, n, sizeof(path), "/os/x86_64/");
+        n = append(path, n, sizeof(path), name);
+        (void)append(path, n, sizeof(path), ".db");
+        uint16_t status = 0;
+        uint32_t received = 0;
+        sink.length = 0;
+        downloaded = net_https_request(hosts[mirror], path, "GET", 0, 0, 0, memory_sink, &sink,
+                                       &received, &status) &&
+                     status == 200 && sink.length && received == sink.length;
+    }
+    if (!downloaded) return 0;
+    long size = syncdb_provides_index(sync_archive, sink.length, sync_index, sizeof(sync_index));
+    if (size < 0) return 0;
+    char previous[512], filename[32];
+    if (!ext4_pwd(previous, sizeof(previous))) return 0;
+    sync_filename(name, filename, sizeof(filename));
+    int ok = enter_sync_directory() && ext4_write(filename, (const uint8_t *)sync_index, (size_t)size);
+    (void)ext4_chdir(previous);
+    return ok;
+}
+
+/* 1 e o pacote em provider se o índice do repositório lista o nome; 0 se não. */
+static int sync_index_lookup(size_t repository, const char *name, char *provider, size_t capacity)
+{
+    char previous[512], filename[32];
+    if (!ext4_pwd(previous, sizeof(previous))) return 0;
+    sync_filename(sync_repositories[repository], filename, sizeof(filename));
+    uint32_t size = 0;
+    int readable = enter_sync_directory() && ext4_read_start(filename, &size);
+    if (readable && size > sizeof(sync_index)) { ext4_read_end(); readable = 0; }
+    if (readable) {
+        for (uint32_t offset = 0; offset < size; offset += 1024u) {
+            uint8_t block[1024];
+            if (!ext4_read_block(offset / 1024u, block)) { readable = 0; break; }
+            uint32_t count = size - offset < 1024u ? size - offset : 1024u;
+            for (uint32_t i = 0; i < count; ++i) sync_index[offset + i] = (char)block[i];
+        }
+        ext4_read_end();
+    }
+    (void)ext4_chdir(previous);
+    if (!readable) return 0;
+    for (uint32_t line = 0; line < size;) {
+        uint32_t i = 0;
+        while (name[i] && line + i < size && sync_index[line + i] == name[i]) ++i;
+        uint32_t end = line;
+        while (end < size && sync_index[end] != '\n') ++end;
+        if (!name[i] && line + i < size && sync_index[line + i] == ' ') {
+            uint32_t start = line + i + 1, n = 0;
+            while (start + n < end && n + 1 < capacity) { provider[n] = sync_index[start + n]; ++n; }
+            provider[n] = 0;
+            if (n) return 1;
+        }
+        line = end + 1;
+    }
+    return 0;
+}
+
+static int sync_provider(const char *name, char *provider, size_t capacity)
+{
+    for (int pass = 0; pass < 2; ++pass) {
+        for (size_t r = 0; r < sizeof(sync_repositories) / sizeof(sync_repositories[0]); ++r)
+            if (sync_index_lookup(r, name, provider, capacity)) return 1;
+        if (pass) break;
+        int rebuilt = 0;
+        for (size_t r = 0; r < sizeof(sync_repositories) / sizeof(sync_repositories[0]); ++r)
+            if (!sync_rebuilt[r] && build_sync_index(r)) rebuilt = 1;
+        if (!rebuilt) break;
+    }
+    return 0;
+}
+
 static int install_one(const char *name, unsigned depth)
 {
     if (!safe_component(name) || depth >= 16) { set_error(ARCHREPO_ERROR_PACKAGE_NAME); return 0; }
@@ -446,7 +575,14 @@ static int install_one(const char *name, unsigned depth)
      * repository package of the same name. */
     if (depth > 0 && legacy_provider(name)) return 1;
     package_metadata_t metadata;
-    if (!fetch_metadata(name, &metadata)) { set_error(ARCHREPO_ERROR_METADATA); return 0; }
+    if (!fetch_metadata(name, &metadata)) {
+        /* Não é pacote: talvez um nome virtual que algum pacote fornece. */
+        char provider[64];
+        if (sync_provider(name, provider, sizeof(provider)) && !same_text(provider, name))
+            return install_one(provider, depth + 1);
+        set_error(ARCHREPO_ERROR_METADATA);
+        return 0;
+    }
     for (size_t i = 0; i < metadata.dependency_count; ++i)
         if (!install_one(metadata.dependencies[i], depth + 1)) { set_error(ARCHREPO_ERROR_DEPENDENCY); return 0; }
     return download_package(&metadata) && extract_and_register(&metadata, name);
