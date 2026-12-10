@@ -57,7 +57,14 @@ ser chamadas por tarefas concorrentes sem sincronização.
 
 Comandos disponíveis: `help`, `clear`, `echo`, `about`, `date`, `time`, `tasks`, `parallel`, `ls`, `cd`, `pwd`, `vi`,
 `touch`, `mkdir`, `rmdir`, `rm`, `delete`, `mv`, `write`, `cat`, `python`, `python-stop`, `sqlite3`, `curl`, `halt` e `reboot`. O kernel lê e grava uma imagem ext4
-por um dispositivo virtio-blk com filas DMA. `make run` conecta `images/ext4-2g.netsurf.img` (altere com `MAIOS_DISK=...`);
+por um dispositivo virtio-blk com filas DMA. `make run` conecta `images/ext4-5g.img` (altere com `MAIOS_DISK=...`).
+Essa imagem de 5 GiB é criada por `make disk` (ou na primeira execução) a partir de
+uma cópia de `images/ext4-2g.netsurf.img`: o `e2fsck` corrige a cópia e o
+`resize2fs` a aumenta, mantendo tudo o que estava instalado; a imagem de 2 GiB
+não é alterada. O tamanho vem de `MAIOS_DISK_SIZE` (padrão `5G`) e a origem de
+`MAIOS_DISK_SOURCE`; sem a origem, é criada uma imagem vazia. O driver ext4 do
+maiOS aceita até 8 GiB (blocos de 1 KiB). Para outro tamanho, use outro nome, por
+exemplo `make disk MAIOS_DISK=images/ext4-8g.img MAIOS_DISK_SIZE=8G`.
 `make install-python-stdlib` cria `images/ext4-2g.img`, uma imagem ext4 de 2 GiB.
 O driver mapeia blocos diretos e indiretos simples, duplos e triplos.
 O comando `help` pagina a lista; pressione qualquer tecla para avançar ou `q`
@@ -92,9 +99,25 @@ atualização, a nova versão e dependências novas são baixadas antes de remov
 arquivos da versão anterior. Quando um pacote transforma um diretório real em
 link (o `filesystem` do Arch faz `/bin -> usr/bin` e `/lib64 -> usr/lib`), o
 conteúdo do diretório é movido para o destino antes de criar o link.
+Dependências virtuais (`provides`) são resolvidas pelos pacotes instalados:
+o `ruby` fornece `ruby-reline`, então `pacman -S ruby-irb` não procura esse nome
+no repositório. A lista de cada pacote fica em `/var/lib/pacman/NOME.provides`;
+para pacotes instalados antes dela existir, o pacman consulta a ficha do pacote
+de nome prefixo (`ruby` para `ruby-reline`) e grava a lista na primeira vez.
 Assinaturas PGP, permissões Unix, scripts `.INSTALL`, dependências opcionais,
-`provides`/`conflicts` e o motivo de instalação (explícito ou dependência, usado
+`conflicts` e o motivo de instalação (explícito ou dependência, usado
 por `-Rs`/`-Qdt`) ainda não são tratados.
+
+No desktop, o `pacman` roda numa tarefa própria: o mouse, as janelas e os outros
+terminais seguem funcionando durante downloads e extrações. A saída aparece no
+terminal que iniciou o comando (acumulada enquanto ele não está em foco), e esse
+terminal só aceita Ctrl+C, que cancela o download em andamento, até o pacman
+terminar. Fechar esse terminal também cancela o download e descarta a saída.
+Só um `pacman` roda por vez, e enquanto ele usa a rede outros comandos de rede
+(`curl` etc.) respondem que a rede está ocupada. Para isso o pacman tem diretório
+atual próprio no ext4, e as leituras e gravações longas emprestam o lock do
+sistema de arquivos a quem espera por ele. No modo texto e por SSH ele continua
+rodando em primeiro plano.
 
 Pacotes maiOS (`.mpk`) contêm um único arquivo, instalado em `/apps`; podem ser
 criados no host com `python3 tools/make_maios_package.py NOME VERSAO ARQUIVO
@@ -105,7 +128,29 @@ SAIDA.mpk`, depois `cd /apps` e `python arquivo.py`.
 
 Programas instalados pelo `pacman` rodam pelo nome: um comando que o shell não
 conhece é procurado em `/usr/local/bin`, `/usr/bin` e `/bin` (por exemplo,
-`pacman -S nano` e depois `nano arquivo.txt`).
+`pacman -S nano` e depois `nano arquivo.txt`). Scripts que começam com `#!`
+rodam pelo interpretador indicado, inclusive `#!/usr/bin/env PROGRAMA` (por
+exemplo, `pacman -S ruby-irb` e depois `irb`); um script chamado por outro
+programa Linux, via `execve`, ainda não é aceito. Um comando com `/`
+(`/caminho/programa`, `./programa`) roda direto aquele arquivo.
+
+Gems do Ruby instalam com `gem install`, em `/.local/share/gem/ruby/VERSÃO`;
+os executáveis delas (`rails`, `rake`...) também são achados pelo nome, nesse
+`bin/`. Não há compilador C no maiOS, então gems com extensão nativa precisam
+vir prontas do pacman antes. Para o Rails:
+
+```
+pacman -S ruby-bigdecimal ruby-racc ruby-nio4r ruby-websocket-driver
+gem install rails
+rails -v
+```
+
+O `rails new` precisa do `git` (ou de `--skip-git`), e o `bundle install`
+compila extensões de gems como `puma`, o que ainda não funciona. Os programas
+Linux veem caminhos de até 511 bytes e nomes de até 255, como o ext4 em disco
+(no `/tmp`, que fica em memória, os limites continuam 127 e 63), com até 48
+níveis de diretório. `chmod` e `chown` aceitam qualquer arquivo que exista,
+mas não mudam nada: o maiOS não guarda dono nem permissões.
 
 Para obter Vim dos repositórios Arch, conecte a rede no maiOS e rode
 `pacman -S vim`. Abra o editor com `vi [ARQUIVO]`; o comando inicia
