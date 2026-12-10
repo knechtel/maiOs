@@ -4,8 +4,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Nomes de até 255 bytes, como no ext4 em disco (eram 63: o gem install rails
+ * tem migrações com nomes de 71). */
+#define EXT4_NAME_MAX 255u
+
 typedef struct {
-    char name[64];
+    char name[EXT4_NAME_MAX + 1];
     uint8_t directory;
 } ext4_entry_t;
 
@@ -21,6 +25,12 @@ int ext4_list(ext4_entry_t *entries, size_t capacity);
 void ext4_capture_background_directory(void);
 void ext4_use_background_directory(void);
 void ext4_release_background_directory(void);
+void ext4_capture_job_directory(void);
+void ext4_use_job_directory(void);
+void ext4_release_job_directory(void);
+/* Inside a read/write stream: if another task waits for the fs lock, lets it
+ * run, keeping the stream. Only at a point between two ext4 calls. */
+void ext4_yield(void);
 int ext4_chdir(const char *path);
 int ext4_pwd(char *buffer, size_t capacity);
 int ext4_resolve_path(const char *path, char *resolved, size_t capacity,

@@ -30,6 +30,8 @@ int task_is_linux_user(void);
 void task_block_on(uint64_t key);
 int task_block_on_if_unchanged(uint64_t key, volatile uint64_t *generation,
                                uint64_t observed_generation);
+/* 1: acordada por task_wake_key; -1: prazo vencido; 2: retomada espúria;
+ * 0: o valor já era outro. */
 int task_block_on_if_u32_unchanged(uint64_t key, volatile uint32_t *value,
                                    uint32_t expected_value, uint64_t deadline);
 unsigned int task_wake_key(uint64_t key, unsigned int maximum);

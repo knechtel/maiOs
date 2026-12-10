@@ -28,6 +28,10 @@ void fs_lock_release_all(void);
 /* Função chamada quando o lock vai ser solto por completo, ainda com ele em
  * mãos: o ext4 grava ali os blocos que adiou (cache com escrita adiada). */
 void fs_lock_set_flush(int (*flush)(void));
+/* Se outra tarefa espera o lock, entrega-o a ela e o retoma na mesma
+ * profundidade (quem chama não pode ter operação de disco pela metade). */
+void fs_lock_pass(void);
+int fs_lock_waiters(void);
 /* Tarefa dona do lock ou FS_LOCK_NO_OWNER. */
 unsigned int fs_lock_owner(void);
 

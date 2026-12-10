@@ -61,7 +61,11 @@ DROPBEAR_OBJECT = $(DROPBEAR_BUILD)/ssh_server.o
 SSH_SHELL_BINARY = $(CURDIR)/build/maios-ssh-shell
 SSH_SHELL_OBJECT = $(CURDIR)/build/maios_ssh_shell.o
 IMAGES_DIR = images
-MAIOS_DISK ?= $(IMAGES_DIR)/ext4-2g.netsurf.img
+# Disco do sistema: imagem de 5 GiB criada a partir da de 2 GiB (make disk).
+# Para usar outra: make run-grub MAIOS_DISK=images/ext4-2g.netsurf.img
+MAIOS_DISK_SIZE ?= 5G
+MAIOS_DISK ?= $(IMAGES_DIR)/ext4-5g.img
+MAIOS_DISK_SOURCE ?= $(IMAGES_DIR)/ext4-2g.netsurf.img
 BLANK_DISK = $(IMAGES_DIR)/ext4-2g.img
 FIREFOX_VERSION = 161.0.1
 FIREFOX_ARCHIVE ?= build/firefox-$(FIREFOX_VERSION).tar.xz
@@ -83,7 +87,7 @@ QEMU_DISPLAY_FLAGS ?= -display gtk,zoom-to-fit=on
 # INIT/SIPI. Use QEMU_SMP=1 para testar o caminho de uma CPU só.
 QEMU_SMP ?= 4
 
-.PHONY: all run run-grub run-pvh grub-iso clean micropython-force install-python-stdlib firefox-package firefox-stage
+.PHONY: all run run-grub run-pvh grub-iso clean micropython-force install-python-stdlib firefox-package firefox-stage disk
 
 all: $(KERNEL_IMAGE)
 
@@ -219,6 +223,31 @@ $(BLANK_DISK):
 	@mkdir -p $(dir $@)
 	truncate -s 2G $@
 	mke2fs -q -F -t ext4 -b 1024 -O ^has_journal,^metadata_csum,^64bit,^extent,^flex_bg,^dir_index $@
+
+# Copia a imagem de origem (mantendo o que já está instalado), corrige-a com
+# e2fsck (resize2fs exige um sistema de arquivos limpo) e a aumenta. Sem a
+# origem, cria uma imagem vazia do tamanho pedido. O driver do maiOS aceita
+# até 8 GiB com blocos de 1 KiB.
+$(MAIOS_DISK):
+	@mkdir -p $(dir $@)
+	@if [ -f "$(MAIOS_DISK_SOURCE)" ]; then \
+		echo "Criando $@ ($(MAIOS_DISK_SIZE)) a partir de $(MAIOS_DISK_SOURCE)"; \
+		cp --sparse=always "$(MAIOS_DISK_SOURCE)" "$@.tmp" && \
+		{ for pass in 1 2 3; do e2fsck -fy "$@.tmp" >/dev/null 2>&1; \
+			e2fsck -fn "$@.tmp" >/dev/null 2>&1 && break; done; } && \
+		e2fsck -fn "$@.tmp" >/dev/null 2>&1 && \
+		truncate -s $(MAIOS_DISK_SIZE) "$@.tmp" && \
+		resize2fs "$@.tmp" && \
+		e2fsck -fn "$@.tmp" && \
+		mv "$@.tmp" "$@" || { rm -f "$@.tmp"; exit 1; }; \
+	else \
+		echo "Criando $@ vazia ($(MAIOS_DISK_SIZE))"; \
+		truncate -s $(MAIOS_DISK_SIZE) "$@.tmp" && \
+		mke2fs -q -F -t ext4 -b 1024 -O ^has_journal,^metadata_csum,^64bit,^extent,^flex_bg,^dir_index "$@.tmp" && \
+		mv "$@.tmp" "$@" || { rm -f "$@.tmp"; exit 1; }; \
+	fi
+
+disk: $(MAIOS_DISK)
 
 install-python-stdlib: $(BLANK_DISK) $(PYTHON_STDLIB_ZIP)
 	python3 tools/install_python_stdlib.py $(BLANK_DISK) $(PYTHON_STDLIB_ZIP)

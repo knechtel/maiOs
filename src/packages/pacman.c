@@ -867,6 +867,62 @@ int pacman_required_by(const char *name, pacman_package_t *required_by, size_t c
     return result < 0 ? -1 : (int)found;
 }
 
+/* Installed Arch package whose NAME.provides lists `name` (a virtual
+ * dependency such as ruby-reline, provided by ruby). 1 = found (its name goes
+ * to provider), 0 = none, -1 = database error. */
+int pacman_provider(const char *name, char *provider, size_t capacity)
+{
+    static pacman_package_t packages[PACMAN_PACKAGE_LIMIT];
+    int count = pacman_arch_packages(packages, PACMAN_PACKAGE_LIMIT);
+    if (count < 0) return -1;
+    if ((size_t)count > PACMAN_PACKAGE_LIMIT) count = PACMAN_PACKAGE_LIMIT;
+    char original[1100];
+    if (!open_db(original, sizeof(original))) return -1;
+    int result = 0;
+    for (int i = 0; i < count && result == 0; ++i) {
+        deps_search_t search = { name, 0 };
+        if (for_each_line(packages[i].name, ".provides", deps_search_visit, &search) < 0) result = -1;
+        else if (search.hit) {
+            size_t n = 0;
+            while (packages[i].name[n] && n + 1 < capacity) { provider[n] = packages[i].name[n]; ++n; }
+            if (capacity) provider[n] = 0;
+            result = 1;
+        }
+    }
+    close_db(original);
+    return result;
+}
+
+/* Was NAME.provides recorded (at install, or later by the resolver)? */
+int pacman_provides_recorded(const char *package)
+{
+    if (!valid_component(package)) return 0;
+    char filename[80], original[1100];
+    size_t n = 0;
+    while (package[n] && n < 63) { filename[n] = package[n]; ++n; }
+    static const char suffix[] = ".provides";
+    for (size_t i = 0; i < sizeof(suffix); ++i) filename[n + i] = suffix[i];
+    if (!open_db(original, sizeof(original))) return 0;
+    int exists = ext4_entry_exists(filename) == 1;
+    close_db(original);
+    return exists;
+}
+
+/* Records NAME.provides for a package installed before the file existed. */
+int pacman_store_provides(const char *package, const char *text, size_t length)
+{
+    if (!valid_component(package)) return 0;
+    char filename[80], original[1100];
+    size_t n = 0;
+    while (package[n] && n < 63) { filename[n] = package[n]; ++n; }
+    static const char suffix[] = ".provides";
+    for (size_t i = 0; i < sizeof(suffix); ++i) filename[n + i] = suffix[i];
+    if (!open_db(original, sizeof(original))) return 0;
+    int ok = ext4_write(filename, (const uint8_t *)text, length);
+    close_db(original);
+    return ok;
+}
+
 int pacman_show_info(const char *name, pacman_write_fn write)
 {
     if (!valid_component(name)) return -1;

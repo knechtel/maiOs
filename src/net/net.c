@@ -615,8 +615,20 @@ static int net_dns_resolve_once(const char *name,uint32_t *address)
     return 0;
 }
 
+/* The TCP client and DNS state are global: while a background job (pacman in
+ * the desktop) uses them, other tasks are refused instead of corrupting its
+ * connection. */
+static volatile unsigned int client_owner_task;
+void net_client_reserve(unsigned int task) { client_owner_task = task; }
+int net_client_busy(void)
+{
+    unsigned int owner = client_owner_task;
+    return owner && owner != task_current_id();
+}
+
 int net_dns_resolve(const char *name,uint32_t *address)
 {
+    if(net_client_busy())return 0;
     for(uint8_t attempt=0;attempt<3;attempt++)
         if(net_dns_resolve_once(name,address))return 1;
     return 0;
@@ -934,7 +946,7 @@ static int tcp_wait_ack(uint32_t expected)
 int net_tcp_connect(uint32_t destination,uint16_t port)
 {
     tcp_connect_error=NET_TCP_CONNECT_ERROR_NONE;
-    if(!destination||!port)return 0;
+    if(!destination||!port||net_client_busy())return 0;
     tcp_state.address=destination;tcp_state.remote_port=port;
     tcp_state.local_port=tcp_port_seed++;if(tcp_port_seed<49152)tcp_port_seed=49152;
     tcp_state.send_sequence=++tcp_sequence_seed;tcp_state.connected=0;

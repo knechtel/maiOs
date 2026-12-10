@@ -30,6 +30,9 @@ int pacman_list_files(const char *name, pacman_write_fn write);
 int pacman_owner(const char *path, pacman_write_fn write);
 int pacman_required_by(const char *name, pacman_package_t *required_by, size_t capacity);
 int pacman_show_info(const char *name, pacman_write_fn write);
+int pacman_provider(const char *name, char *provider, size_t capacity);
+int pacman_store_provides(const char *package, const char *text, size_t length);
+int pacman_provides_recorded(const char *package);
 /* Removes cached archives (all, or those not matching an installed version). */
 int pacman_clean_cache(int remove_all, unsigned *kept);
 

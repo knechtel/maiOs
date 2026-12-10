@@ -479,7 +479,10 @@ int64_t linux_socket_dup_to(uint64_t fd, uint64_t target)
 int64_t linux_socket_getfl(uint64_t fd)
 {
     linux_socket_t *socket = socket_get(fd);
-    return socket ? (int64_t)(socket->nonblock ? 0x800u : 0u) : -EBADF;
+    /* O_RDWR, como um socket no Linux. Os pipes também são pares de sockets
+     * aqui: com O_RDONLY, o IO.pipe do Ruby recusava a ponta de escrita
+     * (EINVAL em IO#initialize), e o gem install não compilava extensões. */
+    return socket ? (int64_t)(2u | (socket->nonblock ? 0x800u : 0u)) : -EBADF;
 }
 
 int64_t linux_socket_setfl(uint64_t fd, uint64_t flags)

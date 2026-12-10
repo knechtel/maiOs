@@ -1072,6 +1072,13 @@ void linux_report_kernel_exception(uint64_t vector, uint64_t error, uint64_t rip
 
 typedef struct { char fields[6][65]; } linux_utsname_t;
 
+/* 0 se o caminho (relativo a dirfd, como no *at) existe; senão o erro do open. */
+static int64_t linux_path_exists(uint64_t dirfd, uint64_t user_path)
+{
+    int64_t fd = linux_fs_openat(dirfd, user_path, 0, 0);
+    return fd < 0 ? fd : linux_fs_close((uint64_t)fd);
+}
+
 static int64_t linux_uname(uint64_t destination)
 {
     linux_utsname_t name = {{
@@ -2026,17 +2033,24 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
         return linux_duplicate_fd(a1, a2);
     }
     if (nr == 5) return linux_fstat(a1, a2);
-    if (nr == 91) return linux_pty_fd_valid(a1) ? 0 : -LINUX_ENOSYS; /* fchmod */
-    if (nr == 93) return linux_pty_fd_valid(a1) ? 0 : -LINUX_ENOSYS; /* fchown */
-    if (nr == 260) { /* fchownat used by grantpt() */
-        if ((int32_t)a1 != -100 || !linux_pty_path_is_virtual(a2) || (a5 & ~0x100ull))
-            return -LINUX_ENOSYS;
-        return 0;
+    /* chmod/chown: o maiOS não guarda dono nem permissões (o stat devolve modos
+     * fixos), então basta o arquivo existir. O gem install chama chmod em cada
+     * arquivo extraído e desistia com ENOSYS. */
+    if (nr == 91 || nr == 93) /* fchmod, fchown */
+        return linux_pty_fd_valid(a1) || linux_fs_fd_valid(a1) ||
+               linux_memfd_fd_valid(a1) || a1 < 3 ? 0 : -LINUX_EBADF;
+    if (nr == 90 || nr == 92 || nr == 94) /* chmod, chown, lchown */
+        return linux_pty_path_is_virtual(a1) ? 0 : linux_path_exists(-100, a1);
+    if (nr == 268 || nr == 452) { /* fchmodat, fchmodat2 */
+        uint64_t flags = nr == 268 ? 0 : a4;
+        if (flags & ~0x1100ull) return -22;
+        if (linux_pty_path_is_virtual(a2)) return 0;
+        return linux_path_exists(a1, a2);
     }
-    if (nr == 268) { /* fchmodat used by grantpt() */
-        if ((int32_t)a1 != -100 || !linux_pty_path_is_virtual(a2) || (a4 & ~0x100ull))
-            return -LINUX_ENOSYS;
-        return 0;
+    if (nr == 260) { /* fchownat */
+        if (a5 & ~0x1100ull) return -22;
+        if (linux_pty_path_is_virtual(a2)) return 0;
+        return linux_path_exists(a1, a2);
     }
     if (nr == 8) return linux_fs_seek(a1, (int64_t)a2, a3);
     if (nr == 17) return linux_pty_fd_valid(a1) ? -29 :
@@ -2062,7 +2076,8 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
         }
         if (eventfd_index(a1) >= 0) {
             if (a2 == 0 || a2 == 1030) return eventfd_dup_min(a1, a3);
-            if (a2 == 1 || a2 == 2 || a2 == 3 || a2 == 4) return 0;
+            if (a2 == 3) return 2; /* O_RDWR, como no Linux */
+            if (a2 == 1 || a2 == 2 || a2 == 4) return 0;
             return -22;
         }
         if (linux_socket_fd_valid(a1)) {
@@ -2074,7 +2089,8 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
         }
         if (linux_pty_fd_valid(a1)) {
             if (a2 == 0 || a2 == 1030) return linux_pty_dup_min(a1, a3);
-            if (a2 == 1 || a2 == 2 || a2 == 3 || a2 == 4) return 0;
+            if (a2 == 3) return 2; /* O_RDWR: o Ruby confere o modo em IO.new */
+            if (a2 == 1 || a2 == 2 || a2 == 4) return 0;
             return -22;
         }
         return linux_fs_fcntl(a1, a2, a3);

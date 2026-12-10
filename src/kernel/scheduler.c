@@ -433,8 +433,19 @@ int task_block_on_if_u32_unchanged(uint64_t key, volatile uint32_t *value,
     task->state = TASK_BLOCKED;
     kernel_lock_irqrestore(flags);
     task_yield();
-    int result = task->wait_deadline ? -1 : 1;
+    /* task_wake_key zera chave e prazo; o prazo vencido zera só a chave. A
+     * tarefa 0 também volta sem nenhum dos dois (rede de segurança do BSP em
+     * select_task): isso é um acordar espúrio, não um timeout. Antes ele virava
+     * ETIMEDOUT numa espera sem prazo, e o pthread_cond_wait do Ruby abortava
+     * ("[BUG] pthread_cond_wait: ETIMEDOUT" no gem install). */
+    flags = kernel_lock_irqsave();
+    int result;
+    if (!task->wait_deadline) result = 1;
+    else if (!task->wait_key || scheduler_ticks() >= deadline) result = -1;
+    else result = 2;
+    task->wait_key = 0;
     task->wait_deadline = 0;
+    kernel_lock_irqrestore(flags);
     return result;
 }
 

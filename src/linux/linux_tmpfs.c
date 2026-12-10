@@ -80,11 +80,11 @@ static int in_tmpfs(const char *path)
 
 int tmpfs_canonical(const char *path, char canonical[TMPFS_PATH_CAPACITY])
 {
-    char work[384];
+    char work[1024]; /* cwd (até 512) + caminho do usuário (até 512) */
     size_t length = 0;
     if (!path || !*path) return -TMPFS_ENOENT;
     if (path[0] != '/') {
-        if (!ext4_pwd(work, 256)) return -TMPFS_EIO;
+        if (!ext4_pwd(work, 512)) return -TMPFS_EIO;
         length = strlen(work);
         work[length++] = '/';
     }
@@ -95,6 +95,7 @@ int tmpfs_canonical(const char *path, char canonical[TMPFS_PATH_CAPACITY])
     /* Normalize: collapse "//", drop ".", resolve "..". */
     char result[sizeof(work)];
     size_t out = 0;
+    int long_name = 0; /* o limite de 63 vale só no tmpfs; o ext4 aceita 255 */
     const char *cursor = work;
     while (*cursor) {
         while (*cursor == '/') ++cursor;
@@ -107,7 +108,7 @@ int tmpfs_canonical(const char *path, char canonical[TMPFS_PATH_CAPACITY])
             if (out) --out;
             continue;
         }
-        if (component > 63) return -TMPFS_ENAMETOOLONG;
+        if (component > 63) long_name = 1;
         if (out + 1 + component >= sizeof(result)) return -TMPFS_ENAMETOOLONG;
         result[out++] = '/';
         memcpy(result + out, start, component);
@@ -116,7 +117,7 @@ int tmpfs_canonical(const char *path, char canonical[TMPFS_PATH_CAPACITY])
     if (!out) result[out++] = '/';
     result[out] = 0;
     if (!in_tmpfs(result)) return 0;
-    if (out >= TMPFS_PATH_CAPACITY) return -TMPFS_ENAMETOOLONG;
+    if (long_name || out >= TMPFS_PATH_CAPACITY) return -TMPFS_ENAMETOOLONG;
     memcpy(canonical, result, out + 1);
     return 1;
 }

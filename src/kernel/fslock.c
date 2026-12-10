@@ -81,6 +81,37 @@ void fs_lock_release_all(void)
     kernel_lock_release();
 }
 
+/* Entrega o lock a quem espera por ele e o pega de volta na mesma
+ * profundidade. Para fluxos longos (pacman): sem isso a interface ficaria
+ * parada no primeiro acesso ao disco. Não grava o cache (quem pegar o lock o
+ * grava ao soltar). */
+void fs_lock_pass(void)
+{
+    kernel_lock_acquire();
+    unsigned int self = task_current_id();
+    if (owner != self || !waiters || !scheduler_can_block()) {
+        kernel_lock_release();
+        return;
+    }
+    uint32_t saved_depth = depth;
+    depth = 0;
+    __atomic_store_n(&owner, FS_LOCK_NO_OWNER, __ATOMIC_RELEASE);
+    (void)task_wake_key(FS_WAIT_KEY, MAIOS_TASK_LIMIT);
+    uint64_t critical = scheduler_critical_suspend();
+    kernel_lock_release();
+    task_yield();
+    scheduler_critical_resume(critical);
+    fs_lock_enter();
+    kernel_lock_acquire();
+    depth = saved_depth;
+    kernel_lock_release();
+}
+
+int fs_lock_waiters(void)
+{
+    return __atomic_load_n(&waiters, __ATOMIC_RELAXED) != 0;
+}
+
 unsigned int fs_lock_owner(void)
 {
     return __atomic_load_n(&owner, __ATOMIC_RELAXED);

@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "ext4.h"
+#include "fslock.h"
 #include "virtio_blk.h"
 #include "netthread.h"
 #include "e1000.h"
@@ -202,9 +203,64 @@ static volatile uint8_t keyboard_ctrl_down;
 static volatile uint8_t keyboard_interrupt;
 static volatile uint8_t linux_process_active;
 
+/* pacman in the desktop runs in its own task (a "job") so the desktop keeps
+ * working. Its output goes to a buffer that the desktop copies into the
+ * terminal that started it, when that terminal is the live one. */
+#define PACMAN_JOB_OUTPUT 65536u
+/* 0: no job; PACMAN_JOB_STARTING until the task fills in its own id. */
+#define PACMAN_JOB_STARTING 0xFFFFFFFFu
+static volatile unsigned int pacman_job_task;
+static volatile uint8_t pacman_job_cancel, pacman_job_finished;
+static volatile int pacman_job_slot = -1;      /* terminal slot; -1: output dropped */
+static char pacman_job_arguments[INPUT_SIZE];
+static char pacman_job_output[PACMAN_JOB_OUTPUT];
+static volatile uint32_t pacman_job_head, pacman_job_tail;
+
+static int pacman_job_current(void)
+{
+    unsigned int task = pacman_job_task;
+    return task && task_current_id() == task;
+}
+
+static void pacman_job_put(char c)
+{
+    while (pacman_job_head - pacman_job_tail >= PACMAN_JOB_OUTPUT) {
+        if (pacman_job_slot < 0) return;
+        /* Wait for the desktop to copy it; it may be waiting for our disk. */
+        ext4_yield();
+        task_yield();
+    }
+    if (pacman_job_slot < 0) return;
+    pacman_job_output[pacman_job_head % PACMAN_JOB_OUTPUT] = c;
+    __atomic_store_n(&pacman_job_head, pacman_job_head + 1, __ATOMIC_RELEASE);
+}
+
+static int pacman_job_owns(int slot)
+{
+    return pacman_job_task && slot >= 0 && pacman_job_slot == slot;
+}
+
+/* Stops showing the job's output (its terminal closed or the desktop ended). */
+static void pacman_job_detach(void)
+{
+    if (!pacman_job_task) return;
+    pacman_job_slot = -1;
+    pacman_job_cancel = 1;
+    pacman_job_tail = pacman_job_head;
+}
+
 /* Network waits run in C, so they must poll the PS/2 controller too. */
+void maios_busy_pump(void);
+
 int maios_poll_keyboard_interrupt(void)
 {
+    /* The job must not read the keyboard: the desktop owns it. Ctrl+C in
+     * the job's terminal sets pacman_job_cancel. */
+    if (pacman_job_current()) {
+        kernel_lock_yield_if_contended(); /* let the desktop run */
+        return pacman_job_cancel;
+    }
+    maios_busy_pump();
     if (background_python_state == 1 || linux_process_active) return 0;
     while ((inb(0x64) & 0x21) == 1) {
         uint8_t scan = inb(0x60);
@@ -435,6 +491,8 @@ static void django_perf_report(void)
 static void print_https_failure(void)
 {
     int failure=net_https_last_error();
+    if(net_client_busy()){print("Rede ocupada pelo pacman em outro terminal; aguarde.\n");return;}
+    if(pacman_job_current()&&pacman_job_cancel){print("Download cancelado (Ctrl+C).\n");return;}
     if(failure==NET_HTTPS_ERROR_DNS)print("Falha DNS ao resolver o host.\n");
     else if(failure==NET_HTTPS_ERROR_TCP){
         int error=net_tcp_last_connect_error();
@@ -728,6 +786,7 @@ static int console_mirror_to_serial(void)
 
 static void put_char(char c)
 {
+    if (pacman_job_current()) { pacman_job_put(c); return; }
     if (console_mirror_to_serial() && !linux_console_batch) {
         unsigned int spins = 1000000;
         while (!(inb(0x3FD) & 0x20) && --spins) { }
@@ -1572,6 +1631,29 @@ static int gui_mouse_poll(void){
  return clicked;
 }
 
+/* Long kernel commands (pacman, curl, git) run inside the desktop loop, so
+ * nothing else would draw until they return. Their loops call this: at most
+ * once per tick it moves the pointer and refreshes the clock, so the system
+ * does not look frozen. Clicks are dropped while the command runs. */
+void maios_busy_pump(void)
+{
+    static uint64_t last_tick, last_second;
+    if (pacman_job_current()) { kernel_lock_yield_if_contended(); return; }
+    if (!gui_desktop_active || !gui_fb || gui_netsurf_active || task_current_id() != 0) return;
+    uint64_t now = scheduler_ticks();
+    if (now == last_tick) return;
+    last_tick = now;
+    if (gui_mouse_available) {
+        int old_x = gui_mouse_x, old_y = gui_mouse_y;
+        (void)gui_mouse_poll();
+        if (gui_mouse_x != old_x || gui_mouse_y != old_y) { gui_cursor_restore(); gui_cursor_draw(); }
+    }
+    if (now / 100u != last_second) {
+        last_second = now / 100u;
+        gui_cursor_restore(); gui_clock_draw(); gui_cursor_draw();
+    }
+}
+
 void maios_gui_poll_mouse(void)
 {
  if(gui_netsurf_active&&task_current_id()==0&&gui_mouse_available)
@@ -2382,6 +2464,7 @@ static void gui_close_focused(int *window,size_t *command_length){
   return;
  }
  if(gui_is_terminal(target)){
+  if(pacman_job_owns(gui_terminal_slot(target)))pacman_job_detach();
   gui_terminal_switch(gui_terminal_slot(target));
   *command_length=0;gui_terminal_close();gui_terminals[gui_terminal_slot(target)].maximized=0;
  }
@@ -2495,6 +2578,28 @@ static void gui_draw_scene(int menu,int window){
   }
  }
  gui_cursor_draw();
+}
+/* Desktop side: copies the job's output into its terminal and, once the job
+ * ended, gives that terminal its prompt back. */
+static void pacman_job_drain(void){
+ if(!pacman_job_task)return;
+ if(pacman_job_slot<0){
+  pacman_job_tail=pacman_job_head;
+  if(pacman_job_finished){pacman_job_task=0;net_client_reserve(0);}
+  return;
+ }
+ if(pacman_job_slot!=gui_terminal_current||term_cells!=term_shadow)return;
+ uint32_t head=__atomic_load_n(&pacman_job_head,__ATOMIC_ACQUIRE);
+ if(head!=pacman_job_tail){
+  ++term_defer_flush;
+  while(pacman_job_tail!=head){put_char(pacman_job_output[pacman_job_tail%PACMAN_JOB_OUTPUT]);++pacman_job_tail;}
+  --term_defer_flush;
+  gui_terminal_flush(0);
+ }
+ if(pacman_job_finished&&pacman_job_tail==__atomic_load_n(&pacman_job_head,__ATOMIC_ACQUIRE)){
+  pacman_job_task=0;pacman_job_slot=-1;net_client_reserve(0);
+  gui_console_char('\n');gui_terminal_prompt();
+ }
 }
 static void win_desktop(void){
  if(gui_desktop_active)return;
@@ -2622,6 +2727,9 @@ static void win_desktop(void){
     else if(key=='\b')gui_files_refresh("..");
     gui_cursor_restore();gui_draw(menu,window);
    }
+   else if(gui_terminal_active&&pacman_job_owns(gui_terminal_current)){
+    if(key==3&&!pacman_job_cancel){pacman_job_cancel=1;print("^C (cancelando o pacman...)\n");}
+   }
    else if(gui_terminal_active){
     if(key=='\n'){
      put_char('\n');gui_command[gui_command_length]=0;
@@ -2649,7 +2757,7 @@ static void win_desktop(void){
       }
       gui_console_char('\n');gui_terminal_prompt();
       if(ok){gui_editor_return_window=window;gui_focus(&window,4);gui_cursor_restore();gui_draw(menu,window);}
-     }else {execute_command(gui_command);if(local_session_active){gui_console_char('\n');gui_terminal_prompt();}}
+     }else {execute_command(gui_command);if(local_session_active&&!pacman_job_owns(gui_terminal_current)){gui_console_char('\n');gui_terminal_prompt();}}
      gui_command_length=0;
     }
     else if(key=='\t'){
@@ -2664,8 +2772,10 @@ static void win_desktop(void){
    if(!gui_terminal_active&&!gui_netsurf_active){gui_cursor_restore();gui_draw(menu,window);}
   }
   if(serial_console_ready&&(inb(0x3FD)&1)){if(inb(0x3F8)==27)break;}
+  pacman_job_drain();
   kernel_lock_wait_interrupt();
  }
+ pacman_job_detach();
  gui_terminal_active=0;for(int i=0;i<GUI_WINDOWS;++i)gui_minimized[i]=0;gui_stack_count=0;
  gui_terminal_started=0;gui_command_length=0;gui_terminal_current=-1;
  for(int i=0;i<GUI_TERMINALS;++i){
@@ -2745,6 +2855,39 @@ static void ansi_apply_sgr(void)
         }
     }
     ansi_update_color();
+}
+
+/* Answers a program queries with (cursor position, status) wait here and
+ * are read before the keyboard, as a terminal would send them back. */
+static char console_reply[24];
+static size_t console_reply_offset, console_reply_length;
+
+static void console_reply_number(unsigned int value)
+{
+    char digits[10];
+    size_t count = 0;
+    do { digits[count++] = (char)('0' + value % 10u); value /= 10u; } while (value && count < sizeof(digits));
+    while (count && console_reply_length < sizeof(console_reply)) console_reply[console_reply_length++] = digits[--count];
+}
+
+/* CSI n: "ESC[6n" asks where the cursor is (reline in irb depends on it),
+ * "ESC[5n" whether the terminal is fine. */
+static void console_device_status(unsigned int request)
+{
+    if (!linux_process_active || maios_background_ssh_context()) return;
+    if (console_reply_offset >= console_reply_length) console_reply_offset = console_reply_length = 0;
+    if (console_reply_length + 12 > sizeof(console_reply)) return;
+    console_reply[console_reply_length++] = 0x1b;
+    console_reply[console_reply_length++] = '[';
+    if (request == 5) {
+        console_reply[console_reply_length++] = '0';
+        console_reply[console_reply_length++] = 'n';
+        return;
+    }
+    console_reply_number((unsigned int)cursor_y + 1u);
+    console_reply[console_reply_length++] = ';';
+    console_reply_number((unsigned int)cursor_x + 1u);
+    console_reply[console_reply_length++] = 'R';
 }
 
 static void ansi_finish_csi(char final)
@@ -2869,6 +3012,9 @@ static void ansi_finish_csi(char final)
         }
         break;
     case 'm': ansi_apply_sgr(); break;
+    case 'n':
+        if (!ansi_private && (ansi_params[0] == 5 || ansi_params[0] == 6)) console_device_status(ansi_params[0]);
+        break;
     default: break;
     }
     update_hardware_cursor();
@@ -3034,6 +3180,10 @@ void maios_python_erase_line_from_cursor(unsigned int count)
 
 static void print(const char *text)
 {
+    if (pacman_job_current()) {
+        while (*text) pacman_job_put(*text++);
+        return;
+    }
     ++term_defer_flush;
     while (*text)
         put_char(*text++);
@@ -3306,6 +3456,61 @@ static void run_linux_file(char *command_arguments, const char *missing_message)
         return;
     }
 
+    /* Scripts ("#!/usr/bin/ruby", "#!/usr/bin/env python3") run through
+     * their interpreter: INTERPRETADOR [ARG] SCRIPT ARGUMENTOS... */
+    const uint8_t *image = (const uint8_t *)(uintptr_t)first_page;
+    if (size > 2 && image[0] == '#' && image[1] == '!') {
+        static uint8_t script_depth;
+        static char script_command[INPUT_SIZE + 160];
+        char line[160];
+        size_t length = 0;
+        for (uint32_t i = 2; i < size && image[i] != '\n' && length + 1 < sizeof(line); ++i)
+            line[length++] = (char)image[i];
+        while (length && (line[length - 1] == '\r' || line[length - 1] == ' ' || line[length - 1] == '\t')) --length;
+        line[length] = 0;
+        memory_reset_user(checkpoint);
+        if (script_depth) {
+            print("O interpretador do script tambem e um script; nao suportado.\n");
+            return;
+        }
+        char *interpreter = line;
+        while (*interpreter == ' ' || *interpreter == '\t') ++interpreter;
+        char *option = interpreter;
+        while (*option && *option != ' ' && *option != '\t') ++option;
+        if (*option) {
+            *option++ = 0;
+            while (*option == ' ' || *option == '\t') ++option;
+        }
+        if (!*interpreter) { print("Script sem interpretador na linha #!.\n"); return; }
+        size_t used = 0;
+        const char *base = interpreter;
+        for (const char *p = interpreter; *p; ++p) if (*p == '/') base = p + 1;
+        if (streq(base, "env") && *option) {
+            /* "#!/usr/bin/env NAME": NAME from /usr/bin (bin is a link to it). */
+            char *program = option;
+            while (*option && *option != ' ' && *option != '\t') ++option;
+            if (*option) { *option++ = 0; while (*option == ' ' || *option == '\t') ++option; }
+            if (*program != '/') for (const char *p = "/usr/bin/"; *p; ++p) script_command[used++] = *p;
+            interpreter = program;
+        }
+        for (const char *p = interpreter; *p && used + 1 < sizeof(script_command); ++p) script_command[used++] = *p;
+        if (*option && used + 1 < sizeof(script_command)) {
+            script_command[used++] = ' ';
+            for (const char *p = option; *p && used + 1 < sizeof(script_command); ++p) script_command[used++] = *p;
+        }
+        for (size_t a = 0; a < argument_count; ++a) {
+            if (used + 1 < sizeof(script_command)) script_command[used++] = ' ';
+            for (const char *p = arguments[a]; *p && used + 1 < sizeof(script_command); ++p) script_command[used++] = *p;
+        }
+        script_command[used] = 0;
+        run_linux_full_screen = full_screen;
+        run_linux_quiet = quiet;
+        ++script_depth;
+        run_linux_file(script_command, "Interpretador do script nao encontrado.\n");
+        --script_depth;
+        return;
+    }
+
     /* linux_elf_run resets the console first, so the alternate screen is
        entered when the process starts (maios_linux_console_process_active). */
     if (full_screen && gui_desktop_active) linux_full_screen_pending = 1;
@@ -3322,9 +3527,51 @@ static void run_linux_file(char *command_arguments, const char *missing_message)
 
 /* Unknown shell commands are looked up like a PATH (/usr/local/bin, /usr/bin,
  * /bin), so programs installed with pacman run by name: "nano arquivo.txt". */
+/* 1 se DIRECTORY/NAME existe e é arquivo ou link. Muda o diretório atual. */
+static int path_has_program(const char *directory, const char *name)
+{
+    return ext4_chdir(directory) && (ext4_entry_type(name) == 1 || ext4_entry_type(name) == 3);
+}
+
+/* Diretório de executáveis dos gems do usuário (gem install põe o rails, por
+ * exemplo, em /.local/share/gem/ruby/3.4.0/bin), sem fixar a versão do Ruby. */
+static int gem_bin_with_program(const char *name, char *directory, size_t capacity)
+{
+    static const char base[] = "/.local/share/gem/ruby/";
+    static ext4_entry_t versions[8];
+    if (!ext4_chdir(base)) return 0;
+    int count = ext4_list(versions, sizeof(versions) / sizeof(versions[0]));
+    if (count > (int)(sizeof(versions) / sizeof(versions[0])))
+        count = (int)(sizeof(versions) / sizeof(versions[0]));
+    for (int i = 0; i < count; ++i) {
+        if (!versions[i].directory) continue;
+        size_t used = 0;
+        for (const char *p = base; *p && used + 1 < capacity; ++p) directory[used++] = *p;
+        for (const char *p = versions[i].name; *p && used + 1 < capacity; ++p) directory[used++] = *p;
+        for (const char *p = "/bin/"; *p && used + 1 < capacity; ++p) directory[used++] = *p;
+        directory[used] = 0;
+        if (path_has_program(directory, name)) return 1;
+    }
+    return 0;
+}
+
 static int run_from_path(const char *command)
 {
     static const char *const directories[] = {"/usr/local/bin/", "/usr/bin/", "/bin/"};
+    if (!disk_ready) return 0;
+    if (command[0] == '/' || (command[0] == '.' && command[1] == '/') ||
+        (command[0] == '.' && command[1] == '.' && command[2] == '/')) {
+        /* Caminho explícito, como num shell: /caminho/programa ARGS. */
+        char invocation[INPUT_SIZE + 32];
+        size_t used = 0;
+        while (command[used] && used + 1 < sizeof(invocation)) {
+            invocation[used] = command[used];
+            ++used;
+        }
+        invocation[used] = 0;
+        run_linux_file(invocation, "Executavel nao encontrado.\n");
+        return 1;
+    }
     size_t name_length = 0;
     while (command[name_length] && command[name_length] != ' ') {
         char c = command[name_length];
@@ -3332,34 +3579,29 @@ static int run_from_path(const char *command)
               c == '-' || c == '_' || c == '.' || c == '+')) return 0;
         ++name_length;
     }
-    if (!name_length || name_length > 63 || !disk_ready) return 0;
+    if (!name_length || name_length > 63) return 0;
     char original[1100];
     if (!ext4_pwd(original, sizeof(original))) return 0;
-    char invocation[INPUT_SIZE + 32];
+    char leaf[64];
+    for (size_t i = 0; i < name_length; ++i) leaf[i] = command[i];
+    leaf[name_length] = 0;
+    char directory[160];
     int found = 0;
     for (size_t d = 0; d < sizeof(directories) / sizeof(directories[0]) && !found; ++d) {
-        size_t used = 0;
-        for (const char *p = directories[d]; *p; ++p) invocation[used++] = *p;
-        for (size_t i = 0; i < name_length; ++i) invocation[used++] = command[i];
-        invocation[used] = 0;
-        char directory[32];
         size_t n = 0;
         for (const char *p = directories[d]; *p; ++p) directory[n++] = *p;
         directory[n] = 0;
-        if (!ext4_chdir(directory)) continue;
-        char leaf[64];
-        for (size_t i = 0; i < name_length; ++i) leaf[i] = command[i];
-        leaf[name_length] = 0;
-        int type = ext4_entry_type(leaf);
-        found = type == 1 || type == 3;
-        if (found) {
-            for (size_t i = name_length; command[i] && used + 1 < sizeof(invocation); ++i)
-                invocation[used++] = command[i];
-            invocation[used] = 0;
-        }
+        found = path_has_program(directory, leaf);
     }
+    if (!found) found = gem_bin_with_program(leaf, directory, sizeof(directory));
     (void)ext4_chdir(original);
     if (!found) return 0;
+    char invocation[INPUT_SIZE + 192];
+    size_t used = 0;
+    for (const char *p = directory; *p; ++p) invocation[used++] = *p;
+    for (size_t i = 0; command[i] && used + 1 < sizeof(invocation); ++i)
+        invocation[used++] = command[i];
+    invocation[used] = 0;
     run_linux_quiet = 1;
     run_linux_file(invocation, "Executavel ilegivel.\n");
     return 1;
@@ -4372,10 +4614,50 @@ static void pacman_command(char *arguments)
     }
 }
 
+static void pacman_job_worker(void *argument)
+{
+    (void)argument;
+    /* task_create() returns a serial number, not the table slot that
+     * task_current_id() reports, so the task names itself. */
+    unsigned int self = task_current_id();
+    net_client_reserve(self);
+    pacman_job_task = self;
+    ext4_use_job_directory();
+    net_clear_interrupt();
+    pacman_command(pacman_job_arguments);
+    net_clear_interrupt();
+    fs_lock_release_all();
+    ext4_release_job_directory();
+    pacman_job_finished = 1;
+}
+
+/* Runs pacman in its own task; the desktop keeps working meanwhile. */
+static void pacman_job_start(const char *arguments)
+{
+    size_t length = 0;
+    while (arguments[length] && length + 1 < sizeof(pacman_job_arguments)) {
+        pacman_job_arguments[length] = arguments[length];
+        ++length;
+    }
+    pacman_job_arguments[length] = 0;
+    scheduler_critical_enter();
+    pacman_job_head = pacman_job_tail = 0;
+    pacman_job_cancel = pacman_job_finished = 0;
+    pacman_job_slot = gui_terminal_current;
+    if (disk_ready) ext4_capture_job_directory();
+    pacman_job_task = PACMAN_JOB_STARTING;
+    int task = task_create(pacman_job_worker, 0);
+    if (task < 0) { pacman_job_task = 0; pacman_job_slot = -1; }
+    scheduler_critical_leave();
+    if (task < 0) print("Nao foi possivel criar a tarefa do pacman.\n");
+}
+
 static void execute_command(char *command)
 {
     reap_background_python();
     if (*command == '\0') return;
+    /* A Ctrl+C that ended an earlier network command must not end this one. */
+    net_clear_interrupt();
     if (network_command_conflicts_with_server(command)) {
         print("Comando indisponivel enquanto o servidor Python usa CPython ou a rede.\n");
         return;
@@ -4426,7 +4708,10 @@ static void execute_command(char *command)
     } else if (streq(command, "django-perf")) {
         django_perf_report();
     } else if (streq(command, "pacman") || starts_with(command, "pacman ")) {
-        pacman_command(command + 6);
+        if (pacman_job_task) print("O pacman ja esta em execucao em outro terminal; aguarde.\n");
+        else if (gui_desktop_active && task_current_id() == 0 && gui_terminal_current >= 0)
+            pacman_job_start(command + 6);
+        else pacman_command(command + 6);
     } else if (streq(command, "tasks")) {
         print("Tarefas ativas: "); print_u32(task_count()); put_char('\n');
         if (background_python_state == 1) print("Python em segundo plano: ativo.\n");
@@ -5185,6 +5470,7 @@ void maios_linux_console_reset(void)
     ansi_scroll_bottom = VGA_HEIGHT - 1;
     linux_console_echo = 1;
     linux_process_active = 0;
+    console_reply_offset = console_reply_length = 0;
     update_hardware_cursor();
 }
 
@@ -5232,6 +5518,8 @@ static int console_next_key(int wait)
 int maios_linux_console_read_char(void)
 {
     if (maios_background_ssh_context()) return 0;
+    if (console_reply_offset < console_reply_length)
+        return (unsigned char)console_reply[console_reply_offset++];
     if (console_sequence_offset < console_sequence_length)
         return (unsigned char)console_sequence[console_sequence_offset++];
     console_sequence_offset = console_sequence_length = 0;
@@ -5270,7 +5558,8 @@ int maios_linux_console_read_char(void)
 int maios_linux_console_input_ready(void)
 {
     if (maios_background_ssh_context()) return 0;
-    if (console_sequence_offset < console_sequence_length || console_key >= 0) return 1;
+    if (console_reply_offset < console_reply_length ||
+        console_sequence_offset < console_sequence_length || console_key >= 0) return 1;
     console_key = console_next_key(0);
     return console_key >= 0;
 }

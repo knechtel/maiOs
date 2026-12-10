@@ -7,6 +7,8 @@
 #include "pacman.h"
 
 #define JSON_CAPACITY 65536u
+
+extern void maios_busy_pump(void);
 #define PACKAGE_CAPACITY (64u * 1024u * 1024u)
 #define PACKAGE_LIMIT 48u
 #define DEPENDENCY_LIMIT 32u
@@ -78,6 +80,7 @@ static int safe_archive_filename(const char *text)
 static int json_sink(const uint8_t *data, uint16_t length, void *context)
 {
     json_response_t *response = context;
+    maios_busy_pump();
     if (length > sizeof(response->data) - 1 - response->length) return 0;
     for (uint16_t i = 0; i < length; ++i) response->data[response->length++] = (char)data[i];
     response->data[response->length] = 0;
@@ -87,6 +90,8 @@ static int json_sink(const uint8_t *data, uint16_t length, void *context)
 static int package_sink(const uint8_t *data, uint16_t length, void *context)
 {
     package_writer_t *writer = context;
+    maios_busy_pump();
+    ext4_yield(); /* the download holds the cache file's write stream */
     if (writer->total > PACKAGE_CAPACITY - length) { writer->failed = 1; return 0; }
     for (uint16_t i = 0; i < length; ++i) {
         writer->block[writer->used++] = data[i];
@@ -378,16 +383,68 @@ static int remember_request(const char *name)
     return 1;
 }
 
+/* For packages installed before NAME.provides was recorded: a dependency that
+ * is not a repository package may be a virtual name provided by an installed
+ * one. Packages whose name prefixes it ("ruby" for "ruby-reline") are asked
+ * for their "provides" list, which is then recorded for next time. */
+static int legacy_provider(const char *name)
+{
+    static pacman_package_t packages[PACMAN_PACKAGE_LIMIT];
+    int count = pacman_arch_packages(packages, PACMAN_PACKAGE_LIMIT);
+    if (count <= 0) return 0;
+    if ((size_t)count > PACMAN_PACKAGE_LIMIT) count = PACMAN_PACKAGE_LIMIT;
+    for (int p = 0; p < count; ++p) {
+        const char *candidate = packages[p].name;
+        size_t n = 0;
+        while (candidate[n] && candidate[n] == name[n]) ++n;
+        if (candidate[n] || name[n] != '-') continue;
+        if (pacman_provides_recorded(candidate)) continue;
+        if (!fetch_package_json(candidate)) continue;
+        const char *array = json_key(response.data, "provides");
+        if (!array || *array != '[') continue;
+        static char text[4096];
+        size_t used = 0;
+        int found = 0;
+        ++array;
+        while (*array && *array != ']') {
+            while (*array == ' ' || *array == ',' || *array == '\n') ++array;
+            if (*array != '"') break;
+            char item[128], provided[64];
+            if (!json_string(array, item, sizeof(item))) break;
+            ++array;
+            while (*array && *array != '"') { if (*array == '\\' && array[1]) ++array; ++array; }
+            if (*array == '"') ++array;
+            if (!copy_dependency_name(item, provided, sizeof(provided))) continue;
+            if (same_text(provided, name)) found = 1;
+            size_t length = 0; while (provided[length]) ++length;
+            if (used + length + 1 > sizeof(text)) continue;
+            for (size_t i = 0; i < length; ++i) text[used++] = provided[i];
+            text[used++] = '\n';
+        }
+        (void)pacman_store_provides(candidate, text, used);
+        if (found) return 1;
+    }
+    return 0;
+}
+
 static int install_one(const char *name, unsigned depth)
 {
     if (!safe_component(name) || depth >= 16) { set_error(ARCHREPO_ERROR_PACKAGE_NAME); return 0; }
     int installed = pacman_package_installed(name);
     if (installed > 0) return 1;
     if (installed < 0) { set_error(ARCHREPO_ERROR_PACKAGE_DATABASE); return 0; }
+    char provider[64];
+    int provided = pacman_provider(name, provider, sizeof(provider));
+    if (provided > 0) return 1;
+    if (provided < 0) { set_error(ARCHREPO_ERROR_PACKAGE_DATABASE); return 0; }
     int fresh = remember_request(name);
     if (fresh <= 0) return fresh == 0;
     if (report) report(name);
 
+    /* A dependency may be a virtual name that an installed package provides
+     * (ruby provides ruby-reline and ruby-cgi). Real pacman prefers it over a
+     * repository package of the same name. */
+    if (depth > 0 && legacy_provider(name)) return 1;
     package_metadata_t metadata;
     if (!fetch_metadata(name, &metadata)) { set_error(ARCHREPO_ERROR_METADATA); return 0; }
     for (size_t i = 0; i < metadata.dependency_count; ++i)
@@ -686,6 +743,7 @@ static void search_char(search_stream_t *state, char c)
 static int search_sink(const uint8_t *data, uint16_t length, void *context)
 {
     search_stream_t *state = context;
+    maios_busy_pump();
     for (uint16_t i = 0; i < length; ++i) search_char(state, (char)data[i]);
     return 1;
 }

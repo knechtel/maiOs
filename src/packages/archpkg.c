@@ -16,6 +16,10 @@ static char installed_package_name[64];
 static char installed_package_version[96];
 static char installed_dependencies[32][96];
 static size_t installed_dependency_count;
+/* Virtual names the package provides (".PKGINFO" "provides = "): ruby
+ * provides ruby-reline, for example. */
+static char installed_provides[128][64];
+static size_t installed_provides_count;
 static char package_manifest[1024u * 1024u];
 static uint32_t package_manifest_size;
 static int last_error;
@@ -23,6 +27,7 @@ static int last_filesystem_error;
 static char last_failed_path[PATH_CAP];
 static archpkg_progress_fn progress_callback;
 static int ensure_directory(const char *path);
+extern void maios_busy_pump(void); /* keeps the desktop pointer and clock alive */
 
 int archpkg_last_error(void) { return last_error; }
 const char *archpkg_last_failed_path(void) { return last_failed_path; }
@@ -106,10 +111,27 @@ static int store_package_dependencies(char *manifest_name, size_t name_length)
     return ext4_write(manifest_name, (const uint8_t *)text, used);
 }
 
+/* Writes NAME.provides the same way: one virtual package name per line. */
+static int store_package_provides(char *manifest_name, size_t name_length)
+{
+    static const char suffix[] = ".provides";
+    for (size_t i = 0; i < sizeof(suffix); ++i) manifest_name[name_length + i] = suffix[i];
+    static char text[sizeof(installed_provides)];
+    size_t used = 0;
+    for (size_t p = 0; p < installed_provides_count; ++p) {
+        size_t n = 0; while (installed_provides[p][n]) ++n;
+        if (used + n + 1 > sizeof(text)) return 0;
+        for (size_t i = 0; i < n; ++i) text[used++] = installed_provides[p][i];
+        text[used++] = '\n';
+    }
+    /* Written even when empty: an existing file means "provides recorded". */
+    return ext4_write(manifest_name, (const uint8_t *)text, used);
+}
+
 static int store_package_manifest(const char *previous_directory)
 {
     if (!valid_package_name(installed_package_name)) return 0;
-    char manifest_name[80];
+    char manifest_name[96];
     size_t n = 0;
     while (installed_package_name[n]) { manifest_name[n] = installed_package_name[n]; ++n; }
     const char suffix[] = ".files";
@@ -129,6 +151,7 @@ static int store_package_manifest(const char *previous_directory)
     }
     if (!ext4_write_finish(ok ? package_manifest_size : offset)) ok = 0;
     if (ok) ok = store_package_dependencies(manifest_name, n);
+    if (ok) ok = store_package_provides(manifest_name, n);
     (void)ext4_chdir(previous_directory);
     return ok;
 }
@@ -292,7 +315,7 @@ static int split_path(const char *path, char *parent, char *leaf)
         if (path[length] == '/') slash = length;
         ++length;
     }
-    if (path[length] || !length || length - (slash == (size_t)-1 ? 0 : slash + 1) > 63) return 0;
+    if (path[length] || !length || length - (slash == (size_t)-1 ? 0 : slash + 1) > EXT4_NAME_MAX) return 0;
     size_t start = slash == (size_t)-1 ? 0 : slash + 1;
     if (slash == (size_t)-1) parent[0] = 0;
     else {
@@ -417,6 +440,7 @@ int archpkg_install_tar(const char *archive_path)
     last_failed_path[0] = 0;
     installed_package_name[0] = installed_package_version[0] = 0;
     installed_dependency_count = 0;
+    installed_provides_count = 0;
     package_manifest_size = 0;
     char previous_directory[256];
     if (!ext4_pwd(previous_directory, sizeof(previous_directory))) {
@@ -437,6 +461,8 @@ int archpkg_install_tar(const char *archive_path)
     uint32_t cursor = 0;
     int result = 1, saw_end = 0, installed_entries = 0;
     while (cursor <= archive_size && archive_size - cursor >= TAR_BLOCK) {
+        maios_busy_pump();
+        ext4_yield();
         if (!tar_read(&reader, cursor, header, sizeof(header))) { result = 0; break; }
         int zero_header = 1;
         for (size_t i = 0; i < sizeof(header); ++i) if (header[i]) { zero_header = 0; break; }
@@ -457,7 +483,7 @@ int archpkg_install_tar(const char *archive_path)
             cursor = payload + padded_pax;
             continue;
         }
-        char path[PATH_CAP], parent[PATH_CAP], leaf[64];
+        char path[PATH_CAP], parent[PATH_CAP], leaf[EXT4_NAME_MAX + 1];
         if (!tar_path(header, path)) { result = 0; break; }
         if (pax_path[0]) {
             size_t n = 0; while (pax_path[n]) ++n;
@@ -501,6 +527,23 @@ int archpkg_install_tar(const char *archive_path)
                         for (uint32_t i = 0; i < n; ++i)
                             installed_dependencies[installed_dependency_count][i] = (char)metadata[at + 9 + i];
                         installed_dependencies[installed_dependency_count++][n] = 0;
+                    }
+                    static const char provides_key[] = "provides = ";
+                    uint32_t key_length = sizeof(provides_key) - 1, k = 0;
+                    while (k < key_length && at + k < end && metadata[at + k] == (uint8_t)provides_key[k]) ++k;
+                    if (k == key_length && end - at > key_length &&
+                        installed_provides_count < sizeof(installed_provides) / sizeof(installed_provides[0])) {
+                        char value[96], name[64];
+                        uint32_t n = end - at - key_length;
+                        if (n >= sizeof(value)) n = sizeof(value) - 1;
+                        for (uint32_t i = 0; i < n; ++i) value[i] = (char)metadata[at + key_length + i];
+                        value[n] = 0;
+                        /* Sonames (libfoo.so=1-64) are skipped, versions dropped. */
+                        if (dependency_package_name(value, name, sizeof(name))) {
+                            size_t m = 0;
+                            while (name[m]) { installed_provides[installed_provides_count][m] = name[m]; ++m; }
+                            installed_provides[installed_provides_count++][m] = 0;
+                        }
                     }
                     at = end + (end < size);
                 }
@@ -587,6 +630,7 @@ int archpkg_install_tar(const char *archive_path)
                         last_error = ARCHPKG_ERROR_TAR_FILESYSTEM; result = 0; break;
                     }
                     remaining -= (uint32_t)count;
+                    if ((index & 63u) == 63u) { maios_busy_pump(); ext4_yield(); }
                     ++index;
                 }
                 int finish_ok = ext4_write_finish(result ? size : 0);
@@ -652,6 +696,8 @@ int archpkg_install_zstd(const char *archive_path)
     size_t pending = 0, last_hint = 1;
     int saw_frame = 0;
     while (ok && (source_offset < compressed_size || input.pos < input.size)) {
+        maios_busy_pump();
+        ext4_yield();
         if (input.pos == input.size) {
             size_t amount = compressed_size - source_offset;
             if (amount > sizeof(zstd_input)) amount = sizeof(zstd_input);
@@ -743,7 +789,7 @@ int archpkg_install_zstd(const char *archive_path)
 
 static int remove_manifest_path(const char *path, char kind)
 {
-    char parent[PATH_CAP], leaf[64];
+    char parent[PATH_CAP], leaf[EXT4_NAME_MAX + 1];
     if (!split_path(path, parent, leaf) || !ext4_chdir("/")) return 0;
     /* A missing parent means the entry is already gone (e.g. removed by hand). */
     if (parent[0] && !ext4_chdir(parent)) return 1;
@@ -808,6 +854,9 @@ int archpkg_remove_files(const char *package_name)
         static const char deps_suffix[] = ".deps";
         for (size_t i = 0; i < sizeof(deps_suffix); ++i) manifest_name[name_length + i] = deps_suffix[i];
         (void)ext4_unlink(manifest_name); /* Absent for packages installed before .deps existed. */
+        static const char provides_suffix[] = ".provides";
+        for (size_t i = 0; i < sizeof(provides_suffix); ++i) manifest_name[name_length + i] = provides_suffix[i];
+        (void)ext4_unlink(manifest_name);
     }
     (void)ext4_chdir(original);
     return ok;

@@ -21,6 +21,10 @@ void net_init(const uint8_t mac[6]);
 void net_poll(void);
 void net_poll_without_keyboard(void);
 int net_interrupt_pending(void);
+/* Gives the TCP client and DNS to `task` (0 frees them); net_client_busy()
+ * tells another task that they are taken. */
+void net_client_reserve(unsigned int task);
+int net_client_busy(void);
 void net_clear_interrupt(void);
 void net_request_interrupt(void);
 int net_background_http_port_available(uint16_t port);

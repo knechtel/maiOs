@@ -5,13 +5,13 @@
 
 #define SECTOR_SIZE 512u
 #define BLOCK_SIZE 1024u
-#define MAX_BLOCKS 2097152u
+#define MAX_BLOCKS 8388608u /* 8 GiB with 1 KiB blocks */
 #define BLOCKS_PER_GROUP_LIMIT 8192u
-#define MAX_GROUPS 256u
+#define MAX_GROUPS 1024u
 #define GROUP_DESC_SIZE 32u
 #define GROUP_DESCS_PER_BLOCK (BLOCK_SIZE / GROUP_DESC_SIZE)
 #define MAX_FILE_BLOCKS (12u + 256u + 65536u + 16777216u)
-#define MAX_PATH_DEPTH 16u
+#define MAX_PATH_DEPTH 48u /* railties tem arquivos 18 níveis abaixo da raiz */
 #define ROOT_INODE 2u
 /* Mapeamento direto por hash do número do bloco (cache_slot). Com
  * `bloco % entradas`, os bitmaps e tabelas de inode de todos os grupos (a
@@ -34,16 +34,17 @@ static uint32_t read_inode;
 static uint8_t read_inode_data[128];
 typedef struct {
     uint32_t stack[MAX_PATH_DEPTH + 1];
-    char names[MAX_PATH_DEPTH][64];
+    char names[MAX_PATH_DEPTH][EXT4_NAME_MAX + 1];
     uint32_t depth, inode;
 } ext4_directory_t;
 extern int maios_background_ssh_context(void);
-static ext4_directory_t default_directory, background_directory, ssh_directory;
-static unsigned int background_directory_task;
+static ext4_directory_t default_directory, background_directory, ssh_directory, job_directory;
+static unsigned int background_directory_task, job_directory_task;
 
 static ext4_directory_t *current_directory(void)
 {
     if (maios_background_ssh_context()) return &ssh_directory;
+    if (job_directory_task && task_current_id() == job_directory_task) return &job_directory;
     return background_directory_task && task_current_id() == background_directory_task
         ? &background_directory : &default_directory;
 }
@@ -61,6 +62,23 @@ void ext4_use_background_directory(void)
 void ext4_release_background_directory(void)
 {
     background_directory_task = 0;
+}
+
+/* A job (pacman in the desktop) runs in its own task with its own directory,
+ * so its chdir calls do not move the terminals' directory and vice versa. */
+void ext4_capture_job_directory(void)
+{
+    job_directory = *current_directory();
+}
+
+void ext4_use_job_directory(void)
+{
+    job_directory_task = task_current_id();
+}
+
+void ext4_release_job_directory(void)
+{
+    job_directory_task = 0;
 }
 
 #define cwd_stack (current_directory()->stack)
@@ -383,7 +401,7 @@ static int ext4_mount_impl(void){
     if(rd16(super+56)!=0xef53||rd32(super+24)!=0||rd16(super+88)<128){mount_error=4;return 0;}
     blocks_count=rd32(super+4);inodes_count=rd32(super);first_data_block=rd32(super+20);blocks_per_group=rd32(super+32);inodes_per_group=rd32(super+40);inode_size=rd16(super+88);
     uint32_t compat=rd32(super+92), incompat=rd32(super+96), ro=rd32(super+100);
-    /* 1 KiB ext2-layout subset with up to 256 block groups. */
+    /* 1 KiB ext2-layout subset with up to MAX_GROUPS block groups. */
     uint16_t desc_size=rd16(super+254);
     if(!blocks_count||blocks_count>MAX_BLOCKS||first_data_block!=1||!blocks_per_group||blocks_per_group>BLOCKS_PER_GROUP_LIMIT||!inodes_per_group||inodes_per_group>BLOCKS_PER_GROUP_LIMIT||inode_size>BLOCK_SIZE||BLOCK_SIZE%inode_size|| (desc_size&&desc_size!=GROUP_DESC_SIZE)){mount_error=5;return 0;}
     if((compat&~0x59u)||(incompat&~0x02u)||(ro&~0x6bu)){mount_error=6;return 0;}
@@ -569,6 +587,12 @@ static int remove_entry(const char *name,int want_directory){
         if(rd16(parent+26)>2)wr16(parent+26,rd16(parent+26)-1);
         if(!inode_write(parent_ino,parent))return 0;
     }
+    /* A deleted inode has no links and a deletion time; otherwise e2fsck
+     * takes it for a live file that lost its directory entry. The driver has
+     * no clock, so the time is fixed; a value below the inode count would be
+     * read as an orphan list link. */
+    wr16(raw+26,0);wr32(raw+20,1700000000u);
+    if(!inode_write(ino,raw))return 0;
     return free_inode(ino,is_directory);
 }
 
@@ -576,7 +600,7 @@ static int ext4_unlink_impl(const char *name){return remove_entry(name,0);}
 static int ext4_rmdir_impl(const char *name){return remove_entry(name,1);}
 
 static int delete_directory_contents(void){
-    ext4_entry_t entries[16];
+    ext4_entry_t entries[1]; /* só a primeira entrada é usada; a função é recursiva */
     for(;;){
         int count=ext4_list(entries,sizeof(entries)/sizeof(entries[0]));
         if(count<0)return 0;
@@ -624,7 +648,7 @@ static int ext4_list_impl(ext4_entry_t *entries,size_t capacity){
     for(uint32_t b=0;b<blocks;b++){
         uint32_t physical;if(inode_map_block(cwd_inode,raw,b,0,&physical)!=1||!block_read(physical,data))return -1;
         for(uint32_t off=0;off+8<=BLOCK_SIZE;){uint32_t ino=rd32(data+off);uint16_t rec=rd16(data+off+4);uint8_t len=data[off+6];if(rec<8||off+rec>BLOCK_SIZE||len>rec-8)return -1;
-            if(ino&&len&&!(len==1&&data[off+8]=='.')&&!(len==2&&data[off+8]=='.'&&data[off+9]=='.')){if((size_t)count<capacity){size_t n=len<63?len:63;copy((uint8_t*)entries[count].name,data+off+8,n);entries[count].name[n]=0;entries[count].directory=data[off+7]==2;}count++;}off+=rec;}
+            if(ino&&len&&!(len==1&&data[off+8]=='.')&&!(len==2&&data[off+8]=='.'&&data[off+9]=='.')){if((size_t)count<capacity){size_t n=len<EXT4_NAME_MAX?len:EXT4_NAME_MAX;copy((uint8_t*)entries[count].name,data+off+8,n);entries[count].name[n]=0;entries[count].directory=data[off+7]==2;}count++;}off+=rec;}
     }
     return count;
 }
@@ -634,8 +658,8 @@ static int ext4_chdir_impl(const char *path){
     while(*path){
         while(*path=='/')path++;
         if(!*path)break;
-        char component[64];size_t n=0;
-        while(path[n]&&path[n]!='/'){if(n==63)return 0;component[n]=path[n];n++;}
+        char component[EXT4_NAME_MAX+1];size_t n=0;
+        while(path[n]&&path[n]!='/'){if(n==EXT4_NAME_MAX)return 0;component[n]=path[n];n++;}
         component[n]=0;path+=n;
         if(same(component,"."))continue;
         if(same(component,"..")){if(cwd_depth){cwd_depth--;cwd_inode=cwd_stack[cwd_depth];}continue;}
@@ -675,7 +699,7 @@ static int path_append(char *path,size_t capacity,const char *component){
 }
 static int ext4_resolve_path_impl(const char *path,char *resolved,size_t capacity,int allow_missing_leaf){
     if(!mounted||!path||!*path||!capacity)return 0;
-    char old_directory[256],pending[512];if(!ext4_pwd_impl(old_directory,sizeof(old_directory)))return 0;
+    char old_directory[512],pending[512];if(!ext4_pwd_impl(old_directory,sizeof(old_directory)))return 0;
     size_t input_length=0;while(path[input_length]&&input_length<sizeof(pending)-1)input_length++;
     if(path[input_length])return 0;
     copy((uint8_t*)pending,(const uint8_t*)path,input_length+1);
@@ -688,8 +712,8 @@ static int ext4_resolve_path_impl(const char *path,char *resolved,size_t capacit
     while(1){
         while(*pending=='/')for(size_t i=0;pending[i];i++)pending[i]=pending[i+1];
         if(!*pending){ok=1;break;}
-        char component[64],remainder[512];size_t n=0;
-        while(pending[n]&&pending[n]!='/'){if(n>=63)goto done;component[n]=pending[n];n++;}
+        char component[EXT4_NAME_MAX+1],remainder[512];size_t n=0;
+        while(pending[n]&&pending[n]!='/'){if(n>=EXT4_NAME_MAX)goto done;component[n]=pending[n];n++;}
         component[n]=0;size_t rest=0;while(pending[n]=='/')n++;
         while(pending[n+rest]){if(rest>=sizeof(remainder)-1)goto done;remainder[rest]=pending[n+rest];rest++;}
         remainder[rest]=0;
@@ -741,7 +765,7 @@ static int canonical_parent_leaf(const char *path,int allow_missing,
     return 1;
 }
 static int ext4_link_impl(const char *existing_path,const char *new_path){
-    char original[256],source_parent[512],destination_parent[512],source_leaf[64],destination_leaf[64];
+    char original[512],source_parent[512],destination_parent[512],source_leaf[EXT4_NAME_MAX+1],destination_leaf[EXT4_NAME_MAX+1];
     uint32_t ino;uint8_t type,raw[128];
     if(!ext4_pwd_impl(original,sizeof(original))||
        !canonical_parent_leaf(existing_path,0,source_parent,sizeof(source_parent),source_leaf,sizeof(source_leaf))||
@@ -762,7 +786,7 @@ int ext4_resolve_path(const char *path,char *resolved,size_t capacity,int allow_
     fs_lock_enter();int ok=ext4_resolve_path_impl(path,resolved,capacity,allow_missing_leaf);fs_lock_leave();return ok;
 }
 static int ext4_inode_number_impl(const char *path,uint32_t *result){
-    char original[256],parent[512],leaf[64];uint32_t ino;uint8_t type;
+    char original[512],parent[512],leaf[EXT4_NAME_MAX+1];uint32_t ino;uint8_t type;
     if(!result||!ext4_pwd_impl(original,sizeof(original)))return 0;
     char canonical[512];
     if(!ext4_resolve_path_impl(path,canonical,sizeof(canonical),0))return 0;
@@ -786,13 +810,13 @@ int ext4_inode_size(uint32_t ino,uint32_t *size){
 }
 static int ext4_readlink_impl(const char *path,char *target,size_t capacity){
     if(!path||!*path||!target||!capacity)return 0;
-    char old_directory[256],input[512],parent_input[512],parent[512],leaf[64];
+    char old_directory[512],input[512],parent_input[512],parent[512],leaf[EXT4_NAME_MAX+1];
     if(!ext4_pwd_impl(old_directory,sizeof(old_directory)))return 0;
     size_t length=0;while(path[length]&&length<sizeof(input)-1)length++;if(path[length])return 0;
     copy((uint8_t*)input,(const uint8_t*)path,length+1);
     char *slash=0;for(size_t i=0;i<length;i++)if(input[i]=='/')slash=&input[i];
     char *name=slash?slash+1:input;size_t name_length=0;while(name[name_length])name_length++;
-    if(!name_length||name_length>63)return 0;
+    if(!name_length||name_length>EXT4_NAME_MAX)return 0;
     copy((uint8_t*)leaf,(const uint8_t*)name,name_length+1);
     if(slash){size_t parent_length=slash==input?1:(size_t)(slash-input);if(slash==input){parent_input[0]='/';parent_input[1]=0;}else{copy((uint8_t*)parent_input,(const uint8_t*)input,parent_length);parent_input[parent_length]=0;}}
     else {size_t old_length=0;while(old_directory[old_length])old_length++;copy((uint8_t*)parent_input,(const uint8_t*)old_directory,old_length+1);}
@@ -894,7 +918,7 @@ static int ext4_write_finish_impl(uint32_t size){
     active_inode=0;zero(active_inode_data,sizeof(active_inode_data));return ok;
 }
 static int ext4_write_impl(const char *name,const uint8_t *data,size_t size,uint16_t mode){
-    if(size>MAX_BLOCKS*BLOCK_SIZE||!ext4_write_begin_impl(name,mode))return 0;
+    if((uint64_t)size>(uint64_t)MAX_BLOCKS*BLOCK_SIZE||!ext4_write_begin_impl(name,mode))return 0;
     uint32_t blocks=(size+BLOCK_SIZE-1)/BLOCK_SIZE;
     for(uint32_t i=0;i<blocks;i++){
         size_t n=size-(size_t)i*BLOCK_SIZE;if(n>BLOCK_SIZE)n=BLOCK_SIZE;
@@ -951,7 +975,7 @@ int ext4_pwd(char *buffer,size_t capacity){fs_lock_enter();int ok=ext4_pwd_impl(
 
 int ext4_read_start(const char *name,uint32_t *size){
     fs_lock_enter();
-    char canonical[512],old_directory[256],basename[64];
+    char canonical[512],old_directory[512],basename[EXT4_NAME_MAX+1];
     if(!ext4_pwd_impl(old_directory,sizeof(old_directory))||
        !ext4_resolve_path_impl(name,canonical,sizeof(canonical),0)){
         fs_lock_leave();return 0;
@@ -959,7 +983,7 @@ int ext4_read_start(const char *name,uint32_t *size){
     char *slash=0;for(size_t i=0;canonical[i];i++)if(canonical[i]=='/')slash=&canonical[i];
     char *leaf=slash?slash+1:canonical;
     size_t length=0;while(leaf[length])length++;
-    if(!length||length>63){fs_lock_leave();return 0;}
+    if(!length||length>EXT4_NAME_MAX){fs_lock_leave();return 0;}
     for(size_t i=0;i<=length;i++)basename[i]=leaf[i];
     if(slash){if(slash==canonical)slash[1]=0;else *slash=0;if(!ext4_chdir_impl(canonical)){ext4_chdir_impl(old_directory);fs_lock_leave();return 0;}}
     int ok=ext4_read_start_impl(basename,size);
@@ -968,6 +992,21 @@ int ext4_read_start(const char *name,uint32_t *size){
     return 1;
 }
 int ext4_read_block(uint32_t index,uint8_t *data){return ext4_read_block_impl(index,data);}
+/* Lets a task waiting for the fs lock run in the middle of a long read or
+ * write stream. The streams live in globals, so they are set aside while the
+ * other task works (it cannot leave one open: it would hold the lock). */
+void ext4_yield(void){
+    if(!fs_lock_waiters()||fs_lock_owner()!=task_current_id())return;
+    uint32_t saved_read=read_inode,saved_active=active_inode;
+    uint8_t read_data[sizeof(read_inode_data)],active_data[sizeof(active_inode_data)];
+    copy(read_data,read_inode_data,sizeof(read_data));
+    copy(active_data,active_inode_data,sizeof(active_data));
+    read_inode=active_inode=0;
+    fs_lock_pass();
+    read_inode=saved_read;active_inode=saved_active;
+    copy(read_inode_data,read_data,sizeof(read_data));
+    copy(active_inode_data,active_data,sizeof(active_data));
+}
 /* Só quem abriu a leitura (e por isso segura o fs lock) a encerra: chamadas
  * depois de um ext4_read_start() que falhou não podem zerar a leitura de outra
  * tarefa. O mesmo vale para ext4_write_finish(). */

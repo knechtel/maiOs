@@ -46,6 +46,11 @@ void kernel_lock_reacquire(uint32_t depth);
  * mesma profundidade ao acordar. Preserva o IF de quem chama. */
 void kernel_lock_wait_interrupt(void);
 
+/* Se outra CPU espera o lock, entrega-o a ela e entra de novo no fim da fila
+ * (mesma profundidade). Para laços longos de kernel numa tarefa de fundo,
+ * em pontos onde nada está pela metade. */
+void kernel_lock_yield_if_contended(void);
+
 /* Pede um IPI de reescalonamento para `cpu` na próxima vez que o lock ficar
  * livre (o handler do IPI achou o lock ocupado). */
 void kernel_lock_kick_when_free(unsigned int cpu);

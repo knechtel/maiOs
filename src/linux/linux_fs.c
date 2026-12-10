@@ -36,6 +36,13 @@
  * with UINT8_MAX reserved for /dev/null). Firefox and its child processes
  * together keep far more than one process's 32 descriptors open. */
 #define FILE_OBJECT_COUNT 192u
+/* Caminhos de até 511 bytes, como o ext4 aceita (o Linux vai a 4095). Com 128,
+ * o gem install rails falhava com ENAMETOOLONG nos arquivos dos gems. */
+#define LINUX_PATH_MAX 512u
+/* Entradas por diretório que o getdents enxerga, e o maior registro dirent64
+ * (cabeçalho de 19 bytes + nome de 255 + NUL, alinhado a 8). */
+#define GETDENTS_ENTRIES 1024u
+#define DIRENT_RECORD_MAX 280u
 #define FD_DEVNULL UINT8_MAX
 #define FILE_PAGE_COUNT 65536u
 #define FILE_MAX_SIZE (FILE_PAGE_COUNT * 4096u)
@@ -66,7 +73,7 @@ typedef struct {
     uint32_t tmpfs; /* tmpfs node handle; data lives in the node, not in pages[] */
     /* Two-level page table, allocated on demand: index page -> data pages. */
     uint64_t index_pages[FILE_INDEX_PAGES];
-    char path[128];
+    char path[LINUX_PATH_MAX];
 } linux_file_t;
 
 typedef struct {
@@ -165,7 +172,7 @@ static int copy_user_string(uint64_t source, char *destination, size_t capacity)
 
 static int split_parent(const char *path, char *parent, char *leaf)
 {
-    char work[128];
+    char work[LINUX_PATH_MAX];
     size_t length = 0;
     while (path[length] && length < sizeof(work) - 1) { work[length] = path[length]; ++length; }
     if (!length || path[length]) return 0;
@@ -175,7 +182,7 @@ static int split_parent(const char *path, char *parent, char *leaf)
     char *name = slash ? slash + 1 : work;
     size_t name_length = 0;
     while (name[name_length]) ++name_length;
-    if (!name_length || name_length > 63 || (name_length == 1 && name[0] == '.') ||
+    if (!name_length || name_length > EXT4_NAME_MAX || (name_length == 1 && name[0] == '.') ||
         (name_length == 2 && name[0] == '.' && name[1] == '.')) return 0;
     for (size_t i = 0; i <= name_length; ++i) leaf[i] = name[i];
     if (slash) {
@@ -184,18 +191,18 @@ static int split_parent(const char *path, char *parent, char *leaf)
         else for (size_t i = 0; i < parent_length; ++i) parent[i] = work[i];
         parent[parent_length] = 0;
     } else {
-        if (!ext4_pwd(parent, 128)) return 0;
+        if (!ext4_pwd(parent, LINUX_PATH_MAX)) return 0;
     }
     return 1;
 }
 
 static int path_enter(const char *path, char *old_directory, char *basename)
 {
-    if (!path || !*path || !ext4_pwd(old_directory, 256)) return 0;
+    if (!path || !*path || !ext4_pwd(old_directory, LINUX_PATH_MAX)) return 0;
     size_t length = 0;
-    while (path[length] && length < 127) ++length;
+    while (path[length] && length < LINUX_PATH_MAX - 1) ++length;
     if (!length || path[length]) return 0;
-    char work[128];
+    char work[LINUX_PATH_MAX];
     for (size_t i = 0; i <= length; ++i) work[i] = path[i];
     char *slash = 0;
     for (size_t i = 0; i < length; ++i) if (work[i] == '/') slash = &work[i];
@@ -204,7 +211,7 @@ static int path_enter(const char *path, char *old_directory, char *basename)
         (*leaf == '.' && leaf[1] == '.' && !leaf[2])) return 0;
     size_t leaf_length = 0;
     while (leaf[leaf_length]) ++leaf_length;
-    if (leaf_length > 63) return 0;
+    if (leaf_length > EXT4_NAME_MAX) return 0;
     for (size_t i = 0; i <= leaf_length; ++i) basename[i] = leaf[i];
     if (slash) {
         if (slash == work) slash[1] = 0;
@@ -419,7 +426,7 @@ static void mark_dirty(linux_file_t *file, uint32_t start, uint32_t end)
 static int flush_file(linux_file_t *file)
 {
     if (!file->used || !file->modified || file->tmpfs) return 1;
-    char old_directory[256], basename[64];
+    char old_directory[LINUX_PATH_MAX], basename[EXT4_NAME_MAX + 1];
     if (!path_enter(file->path, old_directory, basename)) return 0;
     if (!ext4_write_begin(basename)) { path_leave(old_directory); return 0; }
     uint8_t block[FILE_BLOCK_SIZE];
@@ -663,9 +670,9 @@ static int64_t open_tmpfs(unsigned int group, const char *canonical, uint64_t fl
 
 /* Returns 1 and the canonical path when user_path is inside /tmp, 0 for ext4
  * paths, or a negative errno. */
-static int tmpfs_user_path(uint64_t user_path, char canonical[128])
+static int tmpfs_user_path(uint64_t user_path, char canonical[LINUX_PATH_MAX])
 {
-    char path[128];
+    char path[LINUX_PATH_MAX];
     int copied = copy_user_string(user_path, path, sizeof(path));
     if (copied) return copied;
     return tmpfs_canonical(path, canonical);
@@ -680,7 +687,7 @@ static int64_t linux_fs_openat_unlocked(uint64_t dirfd, uint64_t user_path, uint
 {
     (void)mode;
     if ((int32_t)dirfd != -100) return -LINUX_EBADF;
-    char path[128];
+    char path[LINUX_PATH_MAX];
     int copied = copy_user_string(user_path, path, sizeof(path));
     if (copied) return copied;
     if (strcmp(path, "/proc/self/maps") == 0) return open_stack_map(flags);
@@ -712,13 +719,13 @@ static int64_t linux_fs_openat_unlocked(uint64_t dirfd, uint64_t user_path, uint
     }
     int64_t pty_fd = linux_pty_open_path(path, flags);
     if (pty_fd != -38) return pty_fd;
-    char canonical[128];
+    char canonical[LINUX_PATH_MAX];
     int temporary = tmpfs_canonical(path, canonical);
     if (temporary < 0) return temporary;
     if (temporary) return open_tmpfs(group, canonical, flags);
     if (!ext4_resolve_path(path, canonical, sizeof(canonical), (flags & O_CREAT) != 0))
         return -LINUX_ENOENT;
-    char prior_directory[256];
+    char prior_directory[LINUX_PATH_MAX];
     if (!ext4_pwd(prior_directory, sizeof(prior_directory))) return -LINUX_EIO;
     if (ext4_chdir(canonical)) {
         if (flags & (O_CREAT | O_TRUNC)) { (void)ext4_chdir(prior_directory); return -LINUX_EISDIR; }
@@ -740,9 +747,9 @@ static int64_t linux_fs_openat_unlocked(uint64_t dirfd, uint64_t user_path, uint
     }
     (void)ext4_chdir(prior_directory);
     if (flags & O_DIRECTORY) return -LINUX_ENOTDIR;
-    char original_directory[256], basename[64];
+    char original_directory[LINUX_PATH_MAX], basename[EXT4_NAME_MAX + 1];
     if (!path_enter(canonical, original_directory, basename)) return -LINUX_ENOENT;
-    char absolute[128];
+    char absolute[LINUX_PATH_MAX];
     size_t canonical_length = 0;
     while (canonical[canonical_length] && canonical_length < sizeof(absolute) - 1) {
         absolute[canonical_length] = canonical[canonical_length];
@@ -1008,7 +1015,7 @@ static int64_t linux_fs_statfs_unlocked(uint64_t target, int is_fd, uint64_t use
         linux_file_t *file = target >= 3 ? get_file(target) : 0;
         temporary = file && file->tmpfs;
     } else {
-        char canonical[128];
+        char canonical[LINUX_PATH_MAX];
         temporary = tmpfs_user_path(target, canonical);
         if (temporary < 0) return temporary;
     }
@@ -1104,18 +1111,20 @@ static int64_t linux_fs_getdents64_unlocked(uint64_t fd, uint64_t user_buffer, u
     if (!file) return -LINUX_EBADF;
     if (!file->directory) return -LINUX_ENOTDIR;
     if (file->tmpfs) return getdents_tmpfs(file, user_buffer, count);
-    char old_directory[256];
+    char old_directory[LINUX_PATH_MAX];
     if (!ext4_pwd(old_directory, sizeof(old_directory))) return -LINUX_EIO;
     if (!ext4_chdir(file->path)) return -LINUX_ENOENT;
-    ext4_entry_t entries[128];
+    /* Estática: com nomes de 256 bytes, a lista não cabe na pilha de 64 KiB
+     * da thread Linux. Só é usada com o fs lock, como esta função. */
+    static ext4_entry_t entries[GETDENTS_ENTRIES];
     int entry_count = ext4_list(entries, sizeof(entries) / sizeof(entries[0]));
     (void)ext4_chdir(old_directory);
     if (entry_count < 0) return -LINUX_EIO;
     if (file->position >= (uint32_t)entry_count) return 0;
-    if (file->position >= 128) return -75;
-    uint8_t record[128];
+    if (file->position >= GETDENTS_ENTRIES) return -75;
+    uint8_t record[DIRENT_RECORD_MAX];
     uint64_t written = 0;
-    while (file->position < (uint32_t)entry_count && file->position < 128) {
+    while (file->position < (uint32_t)entry_count && file->position < GETDENTS_ENTRIES) {
         ext4_entry_t *entry = &entries[file->position];
         size_t name_length = 0; while (entry->name[name_length]) ++name_length;
         size_t record_length = (size_t)((offsetof(linux_dirent64_t, name) + name_length + 1 + 7) & ~7u);
@@ -1176,8 +1185,26 @@ static int64_t linux_fs_access_unlocked(uint64_t user_path)
 static int64_t linux_fs_fcntl_unlocked(uint64_t fd, uint64_t command, uint64_t argument)
 {
     linux_file_t *file = get_file(fd);
-    if (!file) return fd < 3 ? 0 : -LINUX_EBADF;
     unsigned int group = files_group();
+    if (!file && is_devnull(group, fd)) {
+        /* /dev/null: Ruby checks every new descriptor with F_GETFL and
+         * aborts ("rb_update_max_fd: invalid fd") on EBADF. */
+        if (command == 1) return group < MAIOS_TASK_LIMIT && fd < FD_LIMIT ? file_cloexec[group][fd] : 0;
+        if (command == 2) {
+            if (group < MAIOS_TASK_LIMIT && fd < FD_LIMIT) file_cloexec[group][fd] = (argument & 1u) != 0;
+            return 0;
+        }
+        if (command == 3) return O_RDWR; /* F_GETFL */
+        if (command == 4 || command == 6 || command == 7 || command == 37 || command == 38) return 0;
+        if (command == 5 || command == 36) {
+            int16_t unlocked = 2;
+            return memory_copy_to_user(argument, &unlocked, sizeof(unlocked)) ? 0 : -LINUX_EFAULT;
+        }
+        return -LINUX_EINVAL;
+    }
+    /* The console behind 0-2 is a terminal opened read-write, like a tty:
+     * Ruby's IO.open(1, "w") refuses a descriptor reported as read-only. */
+    if (!file) return fd >= 3 ? -LINUX_EBADF : command == 3 ? (int64_t)O_RDWR : 0;
     if (command == 1) /* F_GETFD */
         return group < MAIOS_TASK_LIMIT && fd < FD_LIMIT ? file_cloexec[group][fd] : 0;
     if (command == 2) { /* F_SETFD */
@@ -1247,21 +1274,21 @@ static int64_t linux_fs_ftruncate_unlocked(uint64_t fd, int64_t length)
 static int resolve_parent(uint64_t user_path, char *old_directory,
                           char *resolved_parent, char *leaf)
 {
-    char input[128], parent[128];
+    char input[LINUX_PATH_MAX], parent[LINUX_PATH_MAX];
     int copied = copy_user_string(user_path, input, sizeof(input));
     if (copied || !split_parent(input, parent, leaf) ||
-        !ext4_pwd(old_directory, 256) ||
-        !ext4_resolve_path(parent, resolved_parent, 128, 0)) return 0;
+        !ext4_pwd(old_directory, LINUX_PATH_MAX) ||
+        !ext4_resolve_path(parent, resolved_parent, LINUX_PATH_MAX, 0)) return 0;
     return 1;
 }
 
 static int64_t linux_fs_unlink_unlocked(uint64_t user_path, int directory)
 {
-    char canonical[128];
+    char canonical[LINUX_PATH_MAX];
     int temporary = tmpfs_user_path(user_path, canonical);
     if (temporary < 0) return temporary;
     if (temporary) return tmpfs_unlink(canonical, directory);
-    char old_directory[256], parent[128], leaf[64];
+    char old_directory[LINUX_PATH_MAX], parent[LINUX_PATH_MAX], leaf[EXT4_NAME_MAX + 1];
     if (!resolve_parent(user_path, old_directory, parent, leaf)) return -LINUX_ENOENT;
     if (!ext4_chdir(parent)) { ext4_chdir(old_directory); return -LINUX_ENOENT; }
     if (!directory) { /* the inode may be reused: drop cached contents */
@@ -1283,11 +1310,11 @@ static int64_t linux_fs_unlink_unlocked(uint64_t user_path, int directory)
 
 static int64_t linux_fs_mkdir_unlocked(uint64_t user_path)
 {
-    char canonical[128];
+    char canonical[LINUX_PATH_MAX];
     int temporary = tmpfs_user_path(user_path, canonical);
     if (temporary < 0) return temporary;
     if (temporary) { int64_t node = tmpfs_create(canonical, 1, 0); return node < 0 ? node : 0; }
-    char old_directory[256], parent[128], leaf[64];
+    char old_directory[LINUX_PATH_MAX], parent[LINUX_PATH_MAX], leaf[EXT4_NAME_MAX + 1];
     if (!resolve_parent(user_path, old_directory, parent, leaf)) return -LINUX_ENOENT;
     if (!ext4_chdir(parent)) { ext4_chdir(old_directory); return -LINUX_ENOENT; }
     int exists = ext4_entry_exists(leaf);
@@ -1298,10 +1325,10 @@ static int64_t linux_fs_mkdir_unlocked(uint64_t user_path)
 
 static int64_t linux_fs_symlink_unlocked(uint64_t user_target, uint64_t user_path)
 {
-    char target[128], old_directory[256], parent[128], leaf[64];
+    char target[LINUX_PATH_MAX], old_directory[LINUX_PATH_MAX], parent[LINUX_PATH_MAX], leaf[EXT4_NAME_MAX + 1];
     int copied = copy_user_string(user_target, target, sizeof(target));
     if (copied) return copied;
-    char canonical[128];
+    char canonical[LINUX_PATH_MAX];
     int temporary = tmpfs_user_path(user_path, canonical);
     if (temporary < 0) return temporary;
     if (temporary) { int64_t node = tmpfs_create(canonical, 0, target); return node < 0 ? node : 0; }
@@ -1315,9 +1342,9 @@ static int64_t linux_fs_symlink_unlocked(uint64_t user_target, uint64_t user_pat
 
 static int64_t linux_fs_rename_unlocked(uint64_t old_user_path, uint64_t new_user_path)
 {
-    char old_directory[256], old_parent[128], old_leaf[64];
-    char new_parent[128], new_leaf[64];
-    char old_canonical[128], new_canonical[128];
+    char old_directory[LINUX_PATH_MAX], old_parent[LINUX_PATH_MAX], old_leaf[EXT4_NAME_MAX + 1];
+    char new_parent[LINUX_PATH_MAX], new_leaf[EXT4_NAME_MAX + 1];
+    char old_canonical[LINUX_PATH_MAX], new_canonical[LINUX_PATH_MAX];
     int old_temporary = tmpfs_user_path(old_user_path, old_canonical);
     if (old_temporary < 0) return old_temporary;
     int new_temporary = tmpfs_user_path(new_user_path, new_canonical);
@@ -1338,7 +1365,7 @@ static int64_t linux_fs_rename_unlocked(uint64_t old_user_path, uint64_t new_use
 
 static int64_t linux_fs_readlink_unlocked(uint64_t user_path, uint64_t user_buffer, uint64_t count)
 {
-    char path[128], target[512];
+    char path[LINUX_PATH_MAX], target[512];
     int copied = copy_user_string(user_path, path, sizeof(path));
     if (copied) return copied;
     static const char self_exe[] = "/proc/self/exe";
@@ -1358,7 +1385,7 @@ static int64_t linux_fs_readlink_unlocked(uint64_t user_path, uint64_t user_buff
         return memory_copy_to_user(user_buffer, process_executable_path, length)
             ? (int64_t)length : -LINUX_EFAULT;
     }
-    char canonical[128];
+    char canonical[LINUX_PATH_MAX];
     int temporary = tmpfs_canonical(path, canonical);
     if (temporary < 0) return temporary;
     if (temporary) {
@@ -1427,10 +1454,10 @@ static int64_t linux_fs_map_file_unlocked(uint64_t fd, uint64_t file_offset,
 
 static int64_t linux_fs_chdir_unlocked(uint64_t user_path)
 {
-    char path[128];
+    char path[LINUX_PATH_MAX];
     int result = copy_user_string(user_path, path, sizeof(path));
     if (result) return result;
-    char canonical[128];
+    char canonical[LINUX_PATH_MAX];
     int temporary = tmpfs_canonical(path, canonical);
     if (temporary < 0) return temporary;
     /* The working directory lives in the ext4 driver, which cannot point into
@@ -1441,7 +1468,7 @@ static int64_t linux_fs_chdir_unlocked(uint64_t user_path)
 
 static int64_t linux_fs_getcwd_unlocked(uint64_t user_buffer, uint64_t size)
 {
-    char path[256];
+    char path[LINUX_PATH_MAX];
     if (!ext4_pwd(path, sizeof(path))) return -LINUX_EIO;
     size_t length = 0;
     while (path[length]) ++length;

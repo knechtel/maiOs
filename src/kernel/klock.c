@@ -76,6 +76,20 @@ static void lock_drop(void)
     }
 }
 
+void kernel_lock_yield_if_contended(void)
+{
+    uint64_t flags = irq_save();
+    if (kernel_lock_held() &&
+        __atomic_load_n(&kernel_lock.next, __ATOMIC_RELAXED) - kernel_lock.serving > 1u) {
+        uint32_t depth = kernel_lock.depth;
+        lock_drop();
+        /* A new ticket: every CPU already in line goes first. */
+        lock_take(cpu_current_index());
+        kernel_lock.depth = depth;
+    }
+    irq_restore(flags);
+}
+
 void kernel_lock_kick_when_free(unsigned int cpu)
 {
     if (cpu < 64) __atomic_or_fetch(&resched_waiting, 1ull << cpu, __ATOMIC_ACQ_REL);
