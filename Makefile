@@ -90,7 +90,7 @@ QEMU_DISPLAY_FLAGS ?= -display gtk,zoom-to-fit=on
 # INIT/SIPI. Use QEMU_SMP=1 para testar o caminho de uma CPU só.
 QEMU_SMP ?= 4
 
-.PHONY: all run run-grub run-pvh grub-iso clean micropython-force install-python-stdlib firefox-package firefox-stage gcc-package gcc-stage disk
+.PHONY: all run run-grub run-pvh grub-iso clean micropython-force install-python-stdlib firefox-package firefox-stage gcc-package gcc-stage gcc-install disk
 
 all: $(KERNEL_IMAGE)
 
@@ -284,6 +284,10 @@ gcc-stage: $(GCC_PIE_PACKAGE) $(MAIOS_DISK)
 	@if pgrep -af '^qemu-system-x86_64' >/dev/null; then echo "Feche o QEMU antes de executar make gcc-stage."; exit 1; fi
 	debugfs -w -R "rm /root/$(GCC_PIE_NAME)" $(MAIOS_DISK) >/dev/null 2>&1 || true
 	debugfs -w -R "write $(GCC_PIE_PACKAGE) /root/$(GCC_PIE_NAME)" $(MAIOS_DISK)
+
+# Grava o gcc PIE direto no disco (sem pacman -U dentro do maiOS).
+gcc-install: $(GCC_PIE_PACKAGE) $(MAIOS_DISK)
+	tools/gcc/install-disk.sh $(GCC_PIE_PACKAGE) $(MAIOS_DISK)
 
 run: run-grub
 

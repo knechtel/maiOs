@@ -143,7 +143,10 @@ O maiOS só carrega programas PIE: o kernel ocupa os endereços baixos onde
 executáveis não-PIE (como o `gcc` do Arch, em `0x400000`) precisam ficar, e o
 loader os recusa com uma mensagem. Para ter gcc e g++, `make gcc-package` compila
 o mesmo gcc do Arch com `--enable-host-pie` (`tools/gcc/build-pie.sh`, uns 15
-minutos) e `make gcc-stage` copia o pacote para `/root` do disco; no maiOS:
+minutos). Com o QEMU fechado, `make gcc-install` grava o gcc PIE direto no
+disco (substitui o gcc do Arch, se já instalado, e guarda uma cópia do disco em
+`ext4-5g.img.antes-gcc`). Outra opção é `make gcc-stage`, que copia o pacote
+para `/root` do disco, e instalar no maiOS:
 
 ```
 pacman -S binutils libisl libmpc
