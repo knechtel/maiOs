@@ -122,6 +122,11 @@ static gui_terminal_t gui_terminals[GUI_TERMINALS];
 static int gui_terminal_current = -1; /* slot whose state is in the globals */
 static char gui_command[INPUT_SIZE];
 static size_t gui_command_length;
+/* Histórico do terminal gráfico (compartilhado entre as janelas): seta para
+ * cima volta ao comando anterior, seta para baixo avança até a linha vazia. */
+#define GUI_HISTORY 32u
+static char gui_history[GUI_HISTORY][INPUT_SIZE];
+static size_t gui_history_count, gui_history_position;
 static int gui_terminal_slot(int window)
 {
  for (int i = 0; i < GUI_TERMINALS; ++i) if (gui_terminal_ids[i] == window) return i;
@@ -1152,6 +1157,27 @@ static void gui_console_char(char c){put_char(c);}
 static void gui_terminal_prompt(void){
  gui_terminal_started=1;
  print("MAIOS:/# ");
+}
+/* Guarda o comando digitado (sem repetir o último) e volta ao fim do histórico. */
+static void gui_history_add(void){
+ if(gui_command_length&&(!gui_history_count||!streq(gui_command,gui_history[(gui_history_count-1)%GUI_HISTORY]))){
+  char *slot=gui_history[gui_history_count%GUI_HISTORY];
+  for(size_t i=0;i<=gui_command_length;++i)slot[i]=gui_command[i];
+  ++gui_history_count;
+ }
+ gui_history_position=gui_history_count;
+}
+/* Troca a linha digitada pelo comando anterior (-1) ou seguinte (+1). */
+static void gui_history_move(int direction){
+ size_t oldest=gui_history_count>GUI_HISTORY?gui_history_count-GUI_HISTORY:0;
+ if(direction<0){if(gui_history_position<=oldest)return;--gui_history_position;}
+ else{if(gui_history_position>=gui_history_count)return;++gui_history_position;}
+ while(gui_command_length){--gui_command_length;put_char('\b');}
+ if(gui_history_position==gui_history_count)return;
+ const char *entry=gui_history[gui_history_position%GUI_HISTORY];
+ while(entry[gui_command_length]&&gui_command_length<sizeof(gui_command)-1){
+  gui_command[gui_command_length]=entry[gui_command_length];put_char(entry[gui_command_length]);++gui_command_length;
+ }
 }
 /* First time the window opens: empty screen and a prompt. */
 static void gui_terminal_begin(void){
@@ -2733,6 +2759,7 @@ static void win_desktop(void){
    else if(gui_terminal_active){
     if(key=='\n'){
      put_char('\n');gui_command[gui_command_length]=0;
+     gui_history_add();
      if(streq(gui_command,"edit")||starts_with(gui_command,"edit ")){
       const char *arg=gui_command+4;while(*arg==' ')++arg;
       char resolved[512],previous[512],name[64];int ok=0;
@@ -2765,6 +2792,7 @@ static void win_desktop(void){
      gui_command_length=first<gui_command_length?autocomplete_argument(gui_command,gui_command_length):autocomplete_command(gui_command,gui_command_length);
     }
     else if(key=='\b'&&gui_command_length){--gui_command_length;put_char('\b');}
+    else if((uint8_t)key==0x80||(uint8_t)key==0x81)gui_history_move((uint8_t)key==0x80?-1:1);
     else if((uint8_t)key>=0x20&&(uint8_t)key<0x7f&&gui_command_length<sizeof(gui_command)-1){gui_command[gui_command_length++]=key;put_char(key);}
    }else if(key=='\n'&&!menu){
     menu=1;gui_menu_open();
@@ -2785,6 +2813,7 @@ static void win_desktop(void){
  }
  if(!local_session_active){
   terminal_auth_clear(gui_command,sizeof(gui_command));
+  terminal_auth_clear(gui_history,sizeof(gui_history));gui_history_count=gui_history_position=0;
   terminal_auth_clear(gui_editor_text,sizeof(gui_editor_text));
   terminal_auth_clear(gui_browser_url,sizeof(gui_browser_url));
   terminal_auth_clear(gui_browser_response,sizeof(gui_browser_response));
