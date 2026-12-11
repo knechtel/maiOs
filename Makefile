@@ -43,6 +43,12 @@ CPYTHON_HOST_BUILD = build/cpython-freeze-host
 CPYTHON_HOST_STAMP = $(CPYTHON_HOST_BUILD)/.configured
 CPYTHON_FREEZER = $(abspath $(CPYTHON_HOST_BUILD)/Programs/_freeze_module)
 CPYTHON_RUNTIME_SOURCES = $(wildcard $(CPYTHON_PORT)/runtime/*.c) $(wildcard third_party/micropython/lib/libm_dbl/*.c)
+# Objetos do CPython que usam include/ext4.h. O make do CPython não sabe desse
+# cabeçalho: sem recompilá-los quando ele muda, o kernel e o CPython discordam
+# do tamanho de ext4_entry_t e listar um diretório corrompe a pilha.
+CPYTHON_EXT4_OBJECTS = $(CPYTHON_BUILD)/ports/maios/maiosposix.o $(CPYTHON_BUILD)/ports/maios/maiosfs.o \
+	$(CPYTHON_BUILD)/ports/maios/webserver.o $(CPYTHON_BUILD)/ports/maios/maios_signal.o \
+	$(CPYTHON_BUILD)/ports/maios/maios_time.o third_party/sqlite/maios_vfs.o third_party/sqlite/sqlite3_maios.o
 CPYTHON_LIBGCC = $(shell $(CC) -m64 -print-libgcc-file-name)
 CPYTHON_KERNEL_OBJECT = $(OBJ_DIR)/kernel/kernel.o
 PYTHON_STDLIB_ZIP = build/python311.zip
@@ -196,7 +202,8 @@ $(CPYTHON_HOST_STAMP): third_party/cpython/Include/patchlevel.h third_party/cpyt
 $(CPYTHON_FREEZER): $(CPYTHON_HOST_STAMP)
 	$(MAKE) -C $(CPYTHON_HOST_BUILD) -j2 Programs/_freeze_module
 
-$(CPYTHON_ARCHIVE): $(CPYTHON_STAMP) $(CPYTHON_FREEZER) third_party/cpython/Include/patchlevel.h third_party/cpython/Include/pyport.h third_party/cpython/Python/pylifecycle.c third_party/cpython/Python/frozen.c third_party/cpython/Objects/typeobject.c third_party/cpython/Lib/json/__init__.py third_party/cpython/Lib/json/decoder.py third_party/cpython/Lib/json/encoder.py third_party/cpython/Lib/json/scanner.py third_party/cpython/Lib/re/__init__.py third_party/cpython/Lib/re/_compiler.py third_party/cpython/Lib/re/_parser.py third_party/cpython/Lib/re/_constants.py third_party/cpython/Lib/enum.py third_party/cpython/Lib/copyreg.py third_party/cpython/Lib/select.py third_party/cpython/Lib/subprocess.py third_party/cpython/Modules/_json.c third_party/cpython/Modules/arraymodule.c third_party/cpython/Modules/clinic/arraymodule.c.h $(CPYTHON_PORT)/Modules.Setup.local.example $(CPYTHON_PORT)/maios_signal.c $(CPYTHON_PORT)/webserver.c $(CPYTHON_PORT)/maiosposix.c $(CPYTHON_PORT)/maiosfs.c $(CPYTHON_PORT)/maios_time.c third_party/sqlite/sqlite3_maios.c third_party/sqlite/sqlite3.c third_party/sqlite/sqlite3.h third_party/sqlite/maios_vfs.c
+$(CPYTHON_ARCHIVE): $(CPYTHON_STAMP) $(CPYTHON_FREEZER) third_party/cpython/Include/patchlevel.h third_party/cpython/Include/pyport.h third_party/cpython/Python/pylifecycle.c third_party/cpython/Python/frozen.c third_party/cpython/Objects/typeobject.c third_party/cpython/Lib/json/__init__.py third_party/cpython/Lib/json/decoder.py third_party/cpython/Lib/json/encoder.py third_party/cpython/Lib/json/scanner.py third_party/cpython/Lib/re/__init__.py third_party/cpython/Lib/re/_compiler.py third_party/cpython/Lib/re/_parser.py third_party/cpython/Lib/re/_constants.py third_party/cpython/Lib/enum.py third_party/cpython/Lib/copyreg.py third_party/cpython/Lib/select.py third_party/cpython/Lib/subprocess.py third_party/cpython/Modules/_json.c third_party/cpython/Modules/arraymodule.c third_party/cpython/Modules/clinic/arraymodule.c.h $(CPYTHON_PORT)/Modules.Setup.local.example $(CPYTHON_PORT)/maios_signal.c $(CPYTHON_PORT)/webserver.c $(CPYTHON_PORT)/maiosposix.c $(CPYTHON_PORT)/maiosfs.c $(CPYTHON_PORT)/maios_time.c third_party/sqlite/sqlite3_maios.c third_party/sqlite/sqlite3.c third_party/sqlite/sqlite3.h third_party/sqlite/maios_vfs.c include/ext4.h
+	rm -f $(CPYTHON_EXT4_OBJECTS)
 	cp $(CPYTHON_PORT)/Modules.Setup.local.example $(CPYTHON_BUILD)/Modules/Setup.local
 	printf '%s\n' '_sqlite3 _sqlite/blob.c _sqlite/connection.c _sqlite/cursor.c _sqlite/microprotocols.c _sqlite/module.c _sqlite/prepare_protocol.c _sqlite/row.c _sqlite/statement.c _sqlite/util.c ../../../third_party/sqlite/sqlite3_maios.c ../../../third_party/sqlite/maios_vfs.c' >> $(CPYTHON_BUILD)/Modules/Setup.local
 	$(MAKE) -C $(CPYTHON_PORT) core BUILD_DIR='$(abspath $(CPYTHON_BUILD))' FREEZE_MODULE='$(CPYTHON_FREEZER)'
@@ -204,10 +211,12 @@ $(CPYTHON_ARCHIVE): $(CPYTHON_STAMP) $(CPYTHON_FREEZER) third_party/cpython/Incl
 $(PYTHON_STDLIB_ZIP): tools/package_python_stdlib.py third_party/cpython/Include/patchlevel.h third_party/cpython/Lib/hashlib.py third_party/cpython/Lib/select.py third_party/cpython/Lib/subprocess.py third_party/cpython/Lib/maios_wsgi.py third_party/cpython/ports/maios/stdlib/maios_django_admin.py third_party/cpython/ports/maios/stdlib/socket.py third_party/cpython/ports/maios/stdlib/zlib.py third_party/cpython/ports/maios/stdlib/_sysconfigdata__maios_.py $(PYTHON_WHEELS)
 	$(PYTHON311) tools/package_python_stdlib.py third_party/cpython/Lib $@ $(PYTHON_WHEELS) --overlay third_party/cpython/ports/maios/stdlib
 
-$(CPYTHON_RUNTIME): $(CPYTHON_STAMP) $(CPYTHON_PORT)/Makefile $(CPYTHON_RUNTIME_SOURCES)
+$(CPYTHON_RUNTIME): $(CPYTHON_STAMP) $(CPYTHON_PORT)/Makefile $(CPYTHON_RUNTIME_SOURCES) include/ext4.h
+	rm -f $(CPYTHON_BUILD)/runtime_fs.o
 	$(MAKE) -C $(CPYTHON_PORT) runtime CC='$(CPYTHON_CC)' CFLAGS='$(CPYTHON_CFLAGS)' SYSROOT='$(CPYTHON_SYSROOT)' BUILD_DIR='$(abspath $(CPYTHON_BUILD))'
 
-$(CPYTHON_ADAPTER): $(CPYTHON_STAMP) $(CPYTHON_PORT)/cpython_port.c $(CPYTHON_PORT)/cpython_port.h
+$(CPYTHON_ADAPTER): $(CPYTHON_STAMP) $(CPYTHON_PORT)/cpython_port.c $(CPYTHON_PORT)/cpython_port.h include/ext4.h
+	rm -f $@
 	$(MAKE) -C $(CPYTHON_PORT) adapter CC='$(CPYTHON_CC)' CFLAGS='$(CPYTHON_CFLAGS)' SYSROOT='$(CPYTHON_SYSROOT)' BUILD_DIR='$(abspath $(CPYTHON_BUILD))'
 
 $(MICROPYTHON_LIBRARY): micropython-force
