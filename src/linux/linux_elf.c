@@ -634,6 +634,9 @@ static int64_t linux_elf_execve_unlocked(uint64_t user_path, uint64_t user_argv,
     user_stack = (user_stack - word_count * sizeof(uint64_t)) & ~0xfull;
     if (!memory_load_to_user(user_stack, words, word_count * sizeof(uint64_t))) goto exec_failed;
 
+    /* Daqui em diante o execve não falha mais. */
+    memory_switch_address_space(original_space);
+    linux_process_exec_stop_threads();
     memory_switch_address_space(staged_space);
     task_set_current_address_space(staged_space);
     linux_process_set_address_space(staged_space);

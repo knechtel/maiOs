@@ -684,8 +684,11 @@ void linux_process_reset(void)
 void linux_process_set_address_space(uint64_t address_space)
 {
     unsigned int id = task_current_id();
-    if (id < MAIOS_TASK_LIMIT && linux_processes[id].used)
-        linux_processes[id].address_space = address_space;
+    if (id >= MAIOS_TASK_LIMIT) return;
+    /* O espaço é do processo: quem chama pode ser uma thread, não o líder. */
+    unsigned int leader = linux_process_pids[id] ? linux_process_pids[id] - 1 : id;
+    if (linux_processes[leader].used)
+        linux_processes[leader].address_space = address_space;
 }
 
 static int64_t linux_fork_process(uint64_t *saved_registers, uint64_t child_stack,
@@ -892,6 +895,31 @@ static void linux_stop_task(unsigned int id, int waitable)
         linux_process_pids[id] = 0;
     }
     task_mark_exited(id, waitable);
+}
+
+/* execve: só a thread que chamou sobrevive. As irmãs ainda usam o espaço
+ * antigo, que vai ser destruído; se continuassem, rodariam sobre tabelas de
+ * página já liberadas. Chamar com o fs lock (ver linux_process_exit), em seção
+ * crítica e ainda no espaço antigo, onde estão os clear_tid. */
+void linux_process_exec_stop_threads(void)
+{
+    unsigned int id = task_current_id();
+    linux_thread_clear_tid[id] = 0;
+    unsigned int pid = linux_process_pids[id];
+    if (!pid) return;
+    unsigned int leader = pid - 1;
+    linux_process_t *process = &linux_processes[leader];
+    for (unsigned int i = 1; i < MAIOS_TASK_LIMIT; ++i) {
+        if (i == id || linux_process_pids[i] != pid) continue;
+        if (i == leader && process->used) {
+            /* O slot do líder guarda o pid até o pai fazer wait. */
+            if (process->leader_exited) continue;
+            process->leader_exited = 1;
+            linux_stop_task(i, 1);
+        } else {
+            linux_stop_task(i, 0);
+        }
+    }
 }
 
 static void linux_process_exit(uint32_t wait_status, int group_exit)

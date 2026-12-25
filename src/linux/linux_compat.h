@@ -17,6 +17,7 @@ void linux_set_kernel_stack(uint64_t stack_top);
 void linux_set_program_break(uint64_t address);
 void linux_process_reset(void);
 void linux_process_set_address_space(uint64_t address_space);
+void linux_process_exec_stop_threads(void);
 void linux_exec_set_state(uint64_t user_stack);
 void linux_report_user_exception(uint64_t vector, uint64_t error, uint64_t rip,
                                  uint64_t address, uint64_t user_r13,
