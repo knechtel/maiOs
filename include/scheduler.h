@@ -35,6 +35,13 @@ int task_block_on_if_unchanged(uint64_t key, volatile uint64_t *generation,
 int task_block_on_if_u32_unchanged(uint64_t key, volatile uint32_t *value,
                                    uint32_t expected_value, uint64_t deadline);
 unsigned int task_wake_key(uint64_t key, unsigned int maximum);
+/* Marca as próximas esperas da tarefa atual como interrompíveis por sinal.
+ * Quem marca confere linux_signal_interrupted() antes de dormir e ao acordar,
+ * e desmarca em seguida: esperas do disco e de locks não podem ser cortadas. */
+void task_set_interruptible(int interruptible);
+/* Um sinal chegou para a tarefa: acorda-a de uma espera interrompível ou, se
+ * ela roda em outra CPU, faz essa CPU passar já pelo escalonador. */
+void task_interrupt(unsigned int id);
 void task_mark_exited(unsigned int id, int waitable);
 void task_reap(unsigned int id);
 void task_kill_linux_threads(void);

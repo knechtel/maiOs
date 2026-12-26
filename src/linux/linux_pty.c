@@ -1,6 +1,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "linux_pty.h"
+#include "linux_signal.h"
 #include "linux_socket.h"
 #include "linux_memfd.h"
 #include "memory.h"
@@ -23,6 +24,9 @@
 #define EIO 5
 #define OPOST 0x1u
 #define ONLCR 0x4u
+#define ISIG 0x1u
+#define ECHO 0x8u
+#define NOFLSH 0x80u
 
 enum { PTY_NONE, PTY_MASTER, PTY_SLAVE };
 typedef struct {
@@ -307,6 +311,46 @@ int64_t linux_pty_read(uint64_t fd, uint64_t buffer, uint64_t count)
     return done;
 }
 
+/* Processos do terminal: têm a ponta escrava aberta e não a mestre (que é do
+ * servidor, como o dropbear). Sem sessões nem grupos, todos estão em
+ * primeiro plano. */
+static void signal_foreground(uint32_t number)
+{
+    static uint8_t seen[MAIOS_TASK_LIMIT];
+    const linux_siginfo_t info = { .code = 0x80 }; /* SI_KERNEL */
+    for (unsigned int i = 0; i < MAIOS_TASK_LIMIT; ++i) seen[i] = 0;
+    for (unsigned int task = 0; task < MAIOS_TASK_LIMIT; ++task) {
+        uint32_t pid = linux_task_pid(task);
+        unsigned int group = task_linux_files_group(task);
+        if (!pid || seen[pid - 1u] || group >= MAIOS_TASK_LIMIT) continue;
+        int master = 0, slave = 0;
+        for (unsigned int fd = 0; fd < PTY_FD_MAX; ++fd) {
+            master |= task_fd_pty[group][fd] == PTY_MASTER;
+            slave |= task_fd_pty[group][fd] == PTY_SLAVE;
+        }
+        if (!slave || master) continue;
+        seen[pid - 1u] = 1;
+        (void)linux_signal_send_process(pid, number, &info);
+    }
+}
+
+/* Ctrl+C, Ctrl+\\ e Ctrl+Z (cc[VINTR], cc[VQUIT], cc[VSUSP]) com ISIG ligado. */
+static int terminal_signal(uint8_t value)
+{
+    if (!(termios_state.lflag & ISIG) || !value) return 0;
+    uint32_t number = value == termios_state.cc[0] ? LINUX_SIGINT :
+                      value == termios_state.cc[1] ? LINUX_SIGQUIT :
+                      value == termios_state.cc[10] ? LINUX_SIGTSTP : 0;
+    if (!number) return 0;
+    if (!(termios_state.lflag & NOFLSH)) master_to_slave = (pty_ring_t){0};
+    if (termios_state.lflag & ECHO) {
+        (void)output_push('^');
+        (void)output_push((uint8_t)(value + '@'));
+    }
+    signal_foreground(number);
+    return 1;
+}
+
 int64_t linux_pty_write(uint64_t fd, uint64_t buffer, uint64_t count)
 {
     uint8_t endpoint = endpoint_for_fd(fd);
@@ -322,6 +366,7 @@ int64_t linux_pty_write(uint64_t fd, uint64_t buffer, uint64_t count)
         if (!memory_copy_from_user(&value, buffer + done, 1)) return done ? (int64_t)done : -EFAULT;
         if (endpoint == PTY_MASTER) {
             if ((termios_state.iflag & 0x100u) && value == '\r') value = '\n';
+            if (terminal_signal(value)) { ++done; continue; }
             if (!buffer_push(ring, value)) break;
             if ((termios_state.lflag & 0x8u) && value != termios_state.cc[4])
                 (void)output_push(value);

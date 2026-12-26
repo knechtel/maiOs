@@ -19,6 +19,24 @@ static long syscall3(long number, long first, long second, long third)
     return result;
 }
 
+/* Ctrl+C does not end the shell: the handler only interrupts the read, which
+ * then returns EINTR and the loop shows a new prompt. */
+static void interrupted(int number) { (void)number; }
+void signal_restorer(void);
+__asm__(".text\n.globl signal_restorer\nsignal_restorer: movl $15, %eax\nsyscall\n");
+
+static void catch_interrupt(unsigned int number)
+{
+    struct { void (*handler)(int); unsigned long flags; void (*restorer)(void); unsigned long mask; }
+        action = { interrupted, 0x04000000ul /* SA_RESTORER */, signal_restorer, 0 };
+    register long size __asm__("r10") = 8;
+    long result;
+    __asm__ volatile ("syscall" : "=a"(result)
+                      : "a"(13L), "D"((long)number), "S"(&action), "d"(0L), "r"(size)
+                      : "rcx", "r11", "memory");
+    (void)result;
+}
+
 static size_t length(const char *text)
 {
     size_t size = 0;
@@ -104,6 +122,8 @@ static void list_directory(const char *path)
 
 void _start(void)
 {
+    catch_interrupt(2); /* SIGINT */
+    catch_interrupt(3); /* SIGQUIT */
     write_text("maiOs SSH shell (experimental)\n");
     for (;;) {
         write_text(prompt);
@@ -111,7 +131,8 @@ void _start(void)
         do {
             count = syscall3(0, 0, (long)line, sizeof(line) - 1);
             if (count == -11) (void)syscall3(24, 0, 0, 0); /* EAGAIN */
-        } while (count == -11 || count == -4); /* EAGAIN or EINTR */
+        } while (count == -11);
+        if (count == -4) { write_text(newline); continue; } /* Ctrl+C */
         if (count <= 0) break;
         line[count] = 0;
         while (count > 0 && (line[count - 1] == '\n' || line[count - 1] == '\r'))

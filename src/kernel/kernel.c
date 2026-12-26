@@ -208,6 +208,7 @@ static size_t autocomplete_argument(char *input, size_t length);
 static volatile uint8_t keyboard_ctrl_down;
 static volatile uint8_t keyboard_interrupt;
 static volatile uint8_t linux_process_active;
+static int keyboard_unread_waiting(void);
 
 /* pacman in the desktop runs in its own task (a "job") so the desktop keeps
  * working. Its output goes to a buffer that the desktop copies into the
@@ -2713,7 +2714,7 @@ static void win_desktop(void){
    if(!gui_dragging_window)gui_dock_refresh(menu,window);
   }
   if ((scheduler_ticks() % 100) == 0) { gui_cursor_restore(); gui_clock_draw(); gui_cursor_draw(); }
-  if(!gui_netsurf_active&&(inb(0x64)&1)&&!(inb(0x64)&0x20)){
+  if(!gui_netsurf_active&&(keyboard_unread_waiting()||((inb(0x64)&1)&&!(inb(0x64)&0x20)))){
    char key=read_key();
    if(!key)continue;
    if((uint8_t)key==0x8b && window==4){gui_editor_maximized=!gui_editor_maximized;gui_cursor_restore();gui_draw(menu,window);}
@@ -3554,6 +3555,7 @@ static void run_linux_file(char *command_arguments, const char *missing_message)
               "so carrega programas PIE. Para compilar C, use o clang (pacman -S clang).\n");
     else if (status < 0) print("ELF invalido, interpretador ausente ou recurso incompativel.\n");
     else if (status || (!full_screen && !quiet)) {
+        if (cursor_x) put_char('\n'); /* after "^C" or an unfinished line */
         print("Processo encerrado com codigo "); print_u32((uint32_t)status); put_char('\n');
     }
 }
@@ -5295,6 +5297,22 @@ static unsigned char dead_key_compose(int dead, unsigned char base)
 /* Character that read_key_mode still owes after an uncombined dead key. */
 static int keyboard_pending_key = -1;
 
+/* Typed while a Linux program ran and never read by it: the next reader (the
+ * maiOS shell) gets these keys first. */
+static uint8_t keyboard_unread[256];
+static size_t keyboard_unread_offset, keyboard_unread_length;
+
+void maios_linux_console_unread(const uint8_t *text, size_t length)
+{
+    if (keyboard_unread_offset == keyboard_unread_length)
+        keyboard_unread_offset = keyboard_unread_length = 0;
+    for (size_t i = 0; i < length && keyboard_unread_length < sizeof(keyboard_unread); ++i)
+        if (text[i] == '\n' || text[i] == '\b' || (text[i] >= 0x20 && text[i] < 0x7f))
+            keyboard_unread[keyboard_unread_length++] = text[i];
+}
+
+static int keyboard_unread_waiting(void) { return keyboard_unread_offset < keyboard_unread_length; }
+
 static char read_key_mode(int wait)
 {
     static uint8_t left_shift, right_shift, left_control, right_control, left_alt, altgr, caps_lock, extended;
@@ -5305,6 +5323,7 @@ static char read_key_mode(int wait)
         keyboard_pending_key = -1;
         return pending;
     }
+    if (keyboard_unread_waiting()) return (char)keyboard_unread[keyboard_unread_offset++];
     for (;;) {
         if (wait && !gui_desktop_active && gui_mouse_available) (void)gui_mouse_poll();
         if (gui_desktop_active && (inb(0x64) & 0x21) == 0x21) return 0;
@@ -5527,10 +5546,41 @@ void maios_linux_console_reset(void)
     update_hardware_cursor();
 }
 
+/* Reads the keyboard for a running Linux program even when it is not reading
+ * (computing, sleeping, waiting for a child), so that Ctrl+C reaches it. Idle
+ * while there is no program or while a graphical one owns the keyboard. */
+#define CONSOLE_WATCH_KEY 0x434f4e5700000001ull /* "CONW" */
+static volatile uint32_t console_watch_generation;
+
+static void console_watcher(void *argument)
+{
+    (void)argument;
+    for (;;) {
+        uint32_t seen = console_watch_generation;
+        uint64_t deadline = UINT64_MAX;
+        if (linux_process_active) {
+            deadline = scheduler_ticks() + (gui_netsurf_active ? 10u : 1u);
+            if (!gui_netsurf_active) {
+                scheduler_critical_enter();
+                linux_tty_poll();
+                scheduler_critical_leave();
+            }
+        }
+        (void)task_block_on_if_u32_unchanged(CONSOLE_WATCH_KEY, &console_watch_generation,
+                                             seen, deadline);
+    }
+}
+
 void maios_linux_console_process_active(int active)
 {
+    static uint8_t watcher_started;
     if (maios_background_ssh_context()) return;
     linux_process_active = active != 0;
+    if (active) {
+        if (!watcher_started) watcher_started = task_create(console_watcher, 0) >= 0;
+        ++console_watch_generation;
+        (void)task_wake_key(CONSOLE_WATCH_KEY, 1);
+    }
     if (active && linux_full_screen_pending) {
         static const char enter[] = "\033[?1049h\033[H\033[2J";
         linux_full_screen_pending = 0;
@@ -5550,7 +5600,7 @@ static int console_next_key(int wait)
 {
     if (console_key >= 0) { int key = console_key; console_key = -1; return key; }
     for (;;) {
-        if (!wait && keyboard_pending_key < 0 &&
+        if (!wait && keyboard_pending_key < 0 && !keyboard_unread_waiting() &&
             !(serial_console_ready && (inb(0x3FD) & 1u)) && !(inb(0x64) & 1u))
             return -1;
         unsigned char key = (unsigned char)read_key_mode(wait);
@@ -5599,7 +5649,9 @@ int maios_linux_console_read_char(void)
         }
         return 0x1b;
     }
-    if (linux_console_echo && (key < 0x80 || key >= 0xA0) && key != 4) put_char((char)key);
+    /* Control characters are not echoed raw; the tty echoes ^C and the like. */
+    if (linux_console_echo && ((key >= 0x20 && key < 0x80) || key >= 0xA0 ||
+                               key == '\n' || key == '\b' || key == '\t')) put_char((char)key);
     if (key >= 0xA0) { /* Latin-1 from the keyboard: programs read UTF-8 */
         console_sequence[0] = (char)(0x80 | (key & 0x3F));
         console_sequence_length = 1;

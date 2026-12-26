@@ -304,6 +304,27 @@ scheduler_interrupt_common:
     andq $-16, %rsp
     call scheduler_switch_finish
     movq %rbx, %rsp
+    /* De volta ao modo usuário com um sinal pendente: entrega-o agora, também
+       para um programa que nunca faz syscalls. */
+    testb $3, 128(%rsp)
+    jz .Lscheduler_return
+    andq $-16, %rsp
+    call linux_signal_work
+    testl %eax, %eax
+    movq %rbx, %rsp
+    jz .Lscheduler_return
+    swapgs
+    andq $-16, %rsp
+    subq $512, %rsp
+    fxsave (%rsp)
+    movq %rbx, %rdi
+    movq %rsp, %rsi
+    call linux_interrupt_signals
+    cli
+    fxrstor (%rsp)
+    movq %rbx, %rsp
+    swapgs
+.Lscheduler_return:
     popq %r15
     popq %r14
     popq %r13
@@ -387,23 +408,45 @@ linux_exception_common:
     popq %rax
     je .Ltry_cow_fault
 .Linspect_user_exception:
-    movq 0(%rsp), %rdi              /* vector */
-    movq 8(%rsp), %rsi              /* error code */
-    movq 16(%rsp), %rdx             /* faulting RIP */
-    xorq %rcx, %rcx
-    cmpq $14, %rdi
-    jne .Lreport_user_exception
-    movq %cr2, %rcx
-.Lreport_user_exception:
-.Lreport_user_fault:
-    movq %r13, %r8                  /* diagnostic: user R13 */
-    movq %r15, %r9                  /* diagnostic: user R15 */
+    /* Guarda vetor, erro e CR2 na área da tarefa e monta o mesmo quadro das
+       interrupções (15 registradores + iretq), que a entrega do sinal altera. */
+    pushq %rax
+    movq 8(%rsp), %rax
+    movq %rax, %gs:576
+    movq 16(%rsp), %rax
+    movq %rax, %gs:584
+    movq %cr2, %rax
+    movq %rax, %gs:592
+    popq %rax
+    addq $16, %rsp
+    pushq %rax
+    pushq %rbx
+    pushq %rcx
+    pushq %rdx
+    pushq %rbp
+    pushq %rsi
+    pushq %rdi
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rsp, %rbx
     andq $-16, %rsp
-    call linux_report_user_exception
+    subq $512, %rsp
+    fxsave (%rsp)
+    cld
+    movq %rbx, %rdi
+    movq %rsp, %rsi
+    call linux_user_exception
     cli
-.Luser_exception_halt:
-    hlt
-    jmp .Luser_exception_halt
+    fxrstor (%rsp)
+    movq %rbx, %rsp
+    swapgs
+    jmp .Lscheduler_return
 .Ltry_cow_fault:
     pushq %rax
     pushq %rcx
@@ -498,6 +541,9 @@ linux_syscall_entry:
     movabsq $0x8000000000000000, %rcx
     cmpq %rcx, %rax
     je .Llinux_syscall_exit
+    incq %rcx
+    cmpq %rcx, %rax
+    je .Llinux_syscall_iret
     movq %rax, 112(%rsp)
     popq %r15
     popq %r14
@@ -517,6 +563,33 @@ linux_syscall_entry:
     movq %gs:0, %rsp
     swapgs
     sysretq
+/* Entrada num handler de sinal ou rt_sigreturn: volta com iretq, que restaura
+   também rcx e r11, e com o estado de FPU guardado na área da tarefa. Os
+   registradores descem 40 bytes para dar lugar ao quadro do iretq. */
+.Llinux_syscall_iret:
+    cli
+    cld
+    fxrstor %gs:64
+    movq %rsp, %rsi
+    subq $40, %rsp
+    movq %rsp, %rdi
+    movl $15, %ecx
+    rep movsq
+    movq %gs:40, %rax
+    movq %rax, 120(%rsp)
+    movq $0x33, 128(%rsp)
+    movq %gs:48, %rax
+    movq %rax, 136(%rsp)
+    movq %gs:0, %rax
+    movq %rax, 144(%rsp)
+    movq $0x2b, 152(%rsp)
+    swapgs
+    jmp .Lscheduler_return
+/* O processo raiz morreu por um sinal fora de uma syscall: o quadro de
+   interrupção foi desviado para cá, em ring 0 e com IF=0. */
+.global linux_signal_exit_stub
+linux_signal_exit_stub:
+    swapgs
 .Llinux_syscall_exit:
     movq %gs:24, %rax
     movq %gs:32, %r11

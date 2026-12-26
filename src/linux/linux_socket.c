@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "linux_socket.h"
+#include "linux_signal.h"
 #include "linux_memfd.h"
 #include "memory.h"
 #include "net.h"
@@ -399,6 +400,12 @@ uint32_t linux_socket_poll(uint64_t fd)
     return events;
 }
 
+int linux_socket_poll_supported(uint64_t fd)
+{
+    linux_socket_t *socket = socket_get(fd);
+    return socket && (socket->is_local || socket->net_tcp || socket->net_udp);
+}
+
 int linux_socket_read_ready(uint64_t fd)
 {
     linux_socket_t *socket = socket_get(fd);
@@ -529,6 +536,7 @@ static int64_t inet_receive(linux_socket_t *socket, uint64_t buffer, uint64_t co
             return result;
         }
         if (result != -EAGAIN || nonblock) return result;
+        if (linux_signal_interrupted()) return -LINUX_ERESTARTSYS;
         io_event_wait(seen, scheduler_ticks() + 1u);
     }
 }
@@ -556,6 +564,7 @@ static int64_t inet_send(linux_socket_t *socket, uint64_t buffer, uint64_t count
         if (sent > 0) { done += (uint64_t)sent; continue; }
         if (sent != -EAGAIN || done) return done ? (int64_t)done : sent;
         if (nonblock) return -EAGAIN;
+        if (linux_signal_interrupted()) return -LINUX_ERESTARTSYS;
         uint32_t seen = io_event_generation();
         netsock_service();
         io_event_wait(seen, scheduler_ticks() + 1u);
@@ -597,6 +606,7 @@ int64_t linux_socket_read(uint64_t fd, uint64_t buffer, uint64_t count)
                 trace_local_eagain("recv local socket");
                 return -EAGAIN;
             }
+            if (linux_signal_interrupted()) return -LINUX_ERESTARTSYS;
             (void)io_event_wait(seen, scheduler_ticks() + 1u);
         }
         if (!socket->local_size) return 0;
@@ -714,6 +724,7 @@ static int64_t udp_message(linux_socket_t *socket, uint64_t user_message,
         result = netsock_udp_recv(socket->net_udp - 1, data, sizeof(data), &source, &port,
                                   (flags & MSG_PEEK) != 0);
         if (result != -EAGAIN || socket->nonblock || (flags & MSG_DONTWAIT)) break;
+        if (linux_signal_interrupted()) return -LINUX_ERESTARTSYS;
         io_event_wait(seen, scheduler_ticks() + 1u);
     }
     if (result < 0) return result;
@@ -986,6 +997,7 @@ int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
                     trace_local_eagain("accept local socket");
                     return -EAGAIN;
                 }
+                if (linux_signal_interrupted()) return -LINUX_ERESTARTSYS;
                 io_event_wait(seen, scheduler_ticks() + 1u);
             }
             unsigned int peer = server->local_pending[server->local_pending_head];
@@ -1094,6 +1106,7 @@ int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
             uint32_t seen = io_event_generation();
             netsock_service();
             if (netsock_tcp_state(handle) != NETSOCK_CONNECTING) break;
+            if (linux_signal_interrupted()) return -LINUX_EINTR;
             io_event_wait(seen, scheduler_ticks() + 1u);
         }
         if (netsock_tcp_state(handle) == NETSOCK_CONNECTED) return 0;

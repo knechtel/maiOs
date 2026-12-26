@@ -19,9 +19,13 @@ void linux_process_reset(void);
 void linux_process_set_address_space(uint64_t address_space);
 void linux_process_exec_stop_threads(void);
 void linux_exec_set_state(uint64_t user_stack);
-void linux_report_user_exception(uint64_t vector, uint64_t error, uint64_t rip,
-                                 uint64_t address, uint64_t user_r13,
-                                 uint64_t user_r15);
+/* Chamados por boot.s ao voltar ao modo usuário: quadro de interrupção (15
+ * registradores + iretq) e o estado de FPU salvo com fxsave. */
+void linux_user_exception(uint64_t *frame, uint8_t *fpu);
+void linux_interrupt_signals(uint64_t *frame, uint8_t *fpu);
+/* Lê o teclado para o terminal dos programas Linux e transforma Ctrl+C,
+ * Ctrl+\ e Ctrl+Z em sinais. Em seção crítica ou numa syscall. */
+void linux_tty_poll(void);
 /* Fills buffer with random bytes: RDRAND when the CPU has it, otherwise a
  * TSC-seeded generator (not cryptographic, but never fails). */
 void linux_random_bytes(uint8_t *buffer, size_t length);

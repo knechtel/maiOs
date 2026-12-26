@@ -140,11 +140,20 @@ static void linux_fs_set_executable_path_unlocked(const char *path)
     if (group >= MAIOS_TASK_LIMIT) return;
     char *destination = executable_paths[group];
     size_t i = 0;
-    if (path)
-        while (path[i] && i + 1 < sizeof(executable_paths[0])) {
-            destination[i] = path[i];
-            ++i;
+    if (path && *path) {
+        /* /proc/self/exe é sempre absoluto; a glibc aborta se não for. */
+        if (*path != '/') {
+            char directory[LINUX_PATH_MAX];
+            if (ext4_pwd(directory, sizeof(directory)))
+                while (directory[i] && i + 2 < sizeof(executable_paths[0])) {
+                    destination[i] = directory[i];
+                    ++i;
+                }
+            if (!i || destination[i - 1] != '/') destination[i++] = '/';
+            while (path[0] == '.' && path[1] == '/') path += 2;
         }
+        while (*path && i + 1 < sizeof(executable_paths[0])) destination[i++] = *path++;
+    }
     destination[i] = 0;
 }
 

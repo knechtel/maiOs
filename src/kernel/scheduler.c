@@ -24,6 +24,7 @@ typedef struct {
     void *argument;
     uint8_t state;
     uint8_t linux_user;
+    uint8_t interruptible; /* a espera atual pode ser cortada por um sinal */
     uint64_t wait_key, fs_base, gs_base, kernel_gs_base, kernel_stack_top, address_space;
     uint64_t wait_deadline;
     uint32_t lock_depth;   /* profundidade do kernel lock ao sair da CPU */
@@ -231,6 +232,7 @@ int task_create(task_entry_t entry, void *argument)
             task->entry = entry;
             task->argument = argument;
             task->linux_user = 0;
+            task->interruptible = 0;
             task->wait_key = 0;
             task->wait_deadline = 0;
             task->lock_depth = 1; /* tarefa de kernel: nasce com o kernel lock */
@@ -271,6 +273,7 @@ int task_create_linux_user(const uint64_t registers[15], uint64_t rip,
         for (unsigned int n = 15; n > 0; --n) *--sp = registers[n - 1];
         task->stack = sp;
         task->linux_user = 1;
+        task->interruptible = 0;
         task->wait_key = 0;
         task->wait_deadline = 0;
         task->lock_depth = 0;
@@ -467,6 +470,29 @@ unsigned int task_wake_key(uint64_t key, unsigned int maximum)
     return woke;
 }
 
+void task_set_interruptible(int interruptible)
+{
+    uint64_t flags = irq_save();
+    tasks[current_task].interruptible = interruptible != 0;
+    irq_restore(flags);
+}
+
+void task_interrupt(unsigned int id)
+{
+    if (id >= MAIOS_TASK_LIMIT) return;
+    uint64_t flags = kernel_lock_irqsave();
+    task_t *task = &tasks[id];
+    if (task->state == TASK_BLOCKED && task->interruptible) {
+        /* A chave e o prazo ficam: quem dormia vê uma retomada espúria, não um
+         * evento nem um timeout (ver task_block_on_if_u32_unchanged). */
+        task->state = TASK_READY;
+        kick_idle_cpu();
+    } else if (task->on_cpu) {
+        kick_cpu_running(id);
+    }
+    kernel_lock_irqrestore(flags);
+}
+
 void task_mark_exited(unsigned int id, int waitable)
 {
     if (id == TASK_MAIN || id >= MAIOS_TASK_LIMIT) return;
@@ -650,7 +676,9 @@ void io_event_stats(uint64_t *woken, uint64_t *timed_out)
 int io_event_wait(uint32_t seen, uint64_t deadline)
 {
     __atomic_add_fetch(&io_waiters, 1, __ATOMIC_ACQ_REL);
+    task_set_interruptible(1);
     int result = task_block_on_if_u32_unchanged(IO_EVENT_KEY, &io_generation, seen, deadline);
+    task_set_interruptible(0);
     __atomic_sub_fetch(&io_waiters, 1, __ATOMIC_ACQ_REL);
     if (result > 0) ++io_stat_woken;
     else if (result < 0) ++io_stat_timeout;

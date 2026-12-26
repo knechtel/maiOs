@@ -99,7 +99,7 @@ QEMU_DISPLAY_FLAGS ?= -display gtk,zoom-to-fit=on
 # INIT/SIPI. Use QEMU_SMP=1 para testar o caminho de uma CPU só.
 QEMU_SMP ?= 4
 
-.PHONY: all run run-grub run-pvh grub-iso clean micropython-force install-python-stdlib firefox-package firefox-stage gcc-package gcc-stage gcc-install disk test boot-test
+.PHONY: all run run-grub run-pvh grub-iso clean micropython-force install-python-stdlib firefox-package firefox-stage gcc-package gcc-stage gcc-install disk test boot-test guest-test
 
 all: $(KERNEL_IMAGE)
 
@@ -119,7 +119,7 @@ KERNEL_OBJECTS = \
     $(CPYTHON_KERNEL_OBJECT) \
     $(OBJ_DIR)/linux/linux_compat.o $(OBJ_DIR)/linux/linux_socket.o $(OBJ_DIR)/linux/linux_pty.o \
     $(OBJ_DIR)/linux/linux_memfd.o $(OBJ_DIR)/linux/linux_tmpfs.o $(OBJ_DIR)/linux/linux_elf.o \
-    $(OBJ_DIR)/linux/linux_fs.o \
+    $(OBJ_DIR)/linux/linux_fs.o $(OBJ_DIR)/linux/linux_signal.o \
     $(OBJ_DIR)/packages/archpkg.o $(OBJ_DIR)/packages/archrepo.o $(OBJ_DIR)/packages/pacman.o \
     $(OBJ_DIR)/packages/gitpack.o $(OBJ_DIR)/packages/syncdb.o \
     $(OBJ_DIR)/ui/terminal_auth.o $(OBJ_DIR)/ui/login_screen.o $(OBJ_DIR)/ui/desktop_theme.o \
@@ -340,6 +340,14 @@ test: $(HOST_TESTS)
 # Sobe a ISO no QEMU com um disco vazio e confere a serial.
 boot-test: grub-iso
 	tools/tests/boot_test.sh $(GRUB_ISO)
+
+# Roda tools/tests/guest/signals.c dentro do maiOS e testa o Ctrl+C pela serial.
+build/tests/guest-signals: tools/tests/guest/signals.c
+	@mkdir -p $(dir $@)
+	$(CC) -O1 -Wall -Wextra -Wno-infinite-recursion -static-pie -fPIE $< -o $@
+
+guest-test: grub-iso build/tests/guest-signals
+	python3 tools/tests/guest_test.py $(GRUB_ISO) build/tests/guest-signals
 
 clean:
 	rm -rf $(OBJ_DIR) build/bearssl

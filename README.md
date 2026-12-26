@@ -185,7 +185,7 @@ tabelas de páginas de 2 MiB. `run EXECUTAVEL [ARGS...]` carrega ELF64 x86_64
 do ext4 em ring 3; o carregador também lê `PT_INTERP` e inicia o interpretador
 dinâmico em um mapa de usuário que cobre os endereços x86_64 usuais. A camada
 de syscalls inclui memória (`brk`, `mmap` anônimo e de arquivo, `mprotect`,
-`munmap`), TLS, chamadas de arquivo ext4, sinais básicos e console com termios,
+`munmap`), TLS, chamadas de arquivo ext4, sinais e console com termios,
 setas e um subconjunto ANSI. O Vim 9.2 do Arch foi testado no console serial
 do QEMU, incluindo a gravação de um arquivo. A ABI Linux continua incompleta.
 Para programas Linux, `/tmp` é um tmpfs em memória (até 512 MiB): arquivos ali
@@ -440,6 +440,29 @@ pwd
 cd ..
 ```
 
+## Sinais
+
+Programas Linux recebem sinais como no Linux: `sigaction` com handler,
+máscara, pilha alternativa e `SA_RESTART`, `kill`, `tgkill`, `sigqueue`,
+`sigsuspend`, `sigtimedwait`, `alarm` e `setitimer(ITIMER_REAL)`. O fim de um
+filho gera `SIGCHLD`, escrever em um pipe sem leitor gera `SIGPIPE`, e uma falha
+de memória gera `SIGSEGV` em vez de parar a CPU. Quem envia só enfileira o sinal
+e acorda o destino; a entrega ocorre quando a thread volta ao modo usuário, no
+fim da chamada de sistema ou no tick do escalonador
+(`src/linux/linux_signal.c`). `nanosleep`, `select` e `pselect6` agora esperam de
+verdade e são interrompidos por sinais.
+
+No console e no terminal do desktop, Ctrl+C envia `SIGINT` e Ctrl+\ envia
+`SIGQUIT` ao programa em execução, a não ser que ele desligue `ISIG` no termios
+(como fazem o Vim e o nano). Um programa morto por sinal termina com o código
+128 + número do sinal: 130 para Ctrl+C.
+
+Limites atuais: não há sessões nem grupos de processos, então o Ctrl+C vai para
+todos os processos do programa em execução, `kill` com pid 0 ou negativo falha
+com `ESRCH` e o bash avisa que está sem controle de jobs. Também não há parada
+de processos (`SIGSTOP`, Ctrl+Z), nem `ITIMER_VIRTUAL` e `ITIMER_PROF`. O
+`accept` do servidor SSH, na pilha TCP antiga, não é interrompido por sinais.
+
 ## Organização do código
 
 Os módulos C agrupados em `src/` seguem o subsistema responsável por eles.
@@ -472,9 +495,10 @@ os kernels `build/kernel-cpython.elf` e `build/kernel-pvh.elf` e a ISO `build/ma
 ```sh
 make test       # testes em C e Python que rodam no hospedeiro
 make boot-test  # gera a ISO, sobe no QEMU com um disco vazio e confere a serial
+make guest-test # roda os testes de sinais e de Ctrl+C dentro do maiOS, no QEMU
 ```
 
-O GitHub Actions (`.github/workflows/ci.yml`) roda os dois a cada push na
+O GitHub Actions (`.github/workflows/ci.yml`) roda os três a cada push na
 `main` e em cada pull request.
 
 ## Compilar e executar

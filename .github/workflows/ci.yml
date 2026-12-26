@@ -45,3 +45,5 @@ jobs:
         run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; fi
       - name: Boot no QEMU
         run: make boot-test
+      - name: Sinais dentro do maiOS
+        run: make guest-test
