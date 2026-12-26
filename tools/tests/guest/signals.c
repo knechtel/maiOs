@@ -17,6 +17,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/select.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -694,6 +695,80 @@ static void test_exec(void)
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+/* Scripts "#!" pelo execve. O interpretador é este programa no modo "args", que
+ * confere o argv recebido com o esperado (um item por linha em EXPECT). */
+static char interpreter[256];
+static void write_script(const char *path, const char *line, const char *program)
+{
+    FILE *file = fopen(path, "w");
+    CHECK(file != NULL);
+    if (!file) return;
+    fprintf(file, line, program);
+    CHECK(fclose(file) == 0);
+    CHECK(chmod(path, 0755) == 0);
+}
+static int run_script(const char *path, const char *expect, char *const argv[])
+{
+    fflush(stdout);
+    pid_t child = fork();
+    if (!child) {
+        setenv("EXPECT", expect, 1);
+        execv(path, argv);
+        _exit(100 + errno);
+    }
+    int status = reap(child);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+static int check_args(int argc, char **argv)
+{
+    char got[2048] = "";
+    size_t used = 0;
+    for (int i = 1; i < argc; ++i) used += (size_t)snprintf(got + used, sizeof(got) - used, "%s\n", argv[i]);
+    const char *expect = getenv("EXPECT");
+    if (expect && !strcmp(got, expect)) return 0;
+    printf("argv recebido:\n%sesperado:\n%s", got, expect ? expect : "(nada)\n");
+    return 1;
+}
+static void test_script(void)
+{
+    char *plain[] = { "nome", "um", "dois tres", NULL }, *none[] = { "nome", NULL };
+    ssize_t length = readlink("/proc/self/exe", interpreter, sizeof(interpreter) - 1);
+    CHECK(length > 0);
+    if (length <= 0) return;
+    write_script("script-a", "#!%s args\ncorpo\n", interpreter);
+    CHECK(run_script("./script-a", "args\n./script-a\num\ndois tres\n", plain) == 0);
+    CHECK(run_script("script-a", "args\nscript-a\n", none) == 0);
+    /* Espaços em volta, e o resto da linha é um argumento só. */
+    write_script("script-b", "#! \t%s  args  b c \t\ncorpo\n", interpreter);
+    CHECK(run_script("script-b", "args  b c\nscript-b\num\ndois tres\n", plain) == 0);
+    /* Sem argumento e sem fim de linha: o script vira o argv[1]. */
+    write_script("args", "#!%s", interpreter);
+    CHECK(run_script("args", "args\num\ndois tres\n", plain) == 0);
+    /* O interpretador também é um script. */
+    write_script("script-c", "#!%s x\n", "script-a");
+    CHECK(run_script("script-c", "args\nscript-a\nx\nscript-c\num\ndois tres\n", plain) == 0);
+    /* Em /tmp, que no maiOS fica em memória. */
+    write_script("/tmp/maios-script", "#!%s args\n", interpreter);
+    CHECK(run_script("/tmp/maios-script", "args\n/tmp/maios-script\num\ndois tres\n", plain) == 0);
+    /* Erros: o processo que chamou continua vivo e recebe o errno. */
+    write_script("script-d", "#!%s\n", "/nao/existe");
+    CHECK(run_script("script-d", "", plain) == 100 + ENOENT);
+    write_script("script-d", "#!%s\n", "script-d");
+    CHECK(run_script("script-d", "", plain) == 100 + ELOOP);
+    write_script("script-d", "#!%s\n", "  ");
+    CHECK(run_script("script-d", "", plain) == 100 + ENOEXEC);
+    write_script("script-d", "%s\n", "echo sem interpretador");
+    CHECK(run_script("script-d", "", plain) == 100 + ENOEXEC);
+    write_script("script-d", "%s", "");
+    CHECK(run_script("script-d", "", plain) == 100 + ENOEXEC);
+    char big[400];
+    memset(big, 'x', sizeof(big)); big[0] = '/'; big[sizeof(big) - 1] = 0;
+    write_script("script-d", "#!%s\n", big);
+    CHECK(run_script("script-d", "", plain) == 100 + ENOEXEC);
+    static const char *const files[] = { "script-a", "script-b", "script-c", "script-d", "args", "/tmp/maios-script" };
+    for (unsigned i = 0; i < sizeof(files) / sizeof(files[0]); ++i) CHECK(unlink(files[i]) == 0);
+}
+
 static void on_interrupt(int number) { (void)number; (void)!write(1, "PEGOU\n", 6); }
 
 int main(int argc, char **argv)
@@ -706,6 +781,7 @@ int main(int argc, char **argv)
         sigaction(SIGUSR1, NULL, &one); sigaction(SIGUSR2, NULL, &two);
         return one.sa_handler != SIG_IGN || two.sa_handler != SIG_DFL;
     }
+    if (!strncmp(mode, "args", 4)) return check_args(argc, argv);
     if (*mode) printf("PRONTO %s\n", mode);
     if (!strcmp(mode, "spin")) for (;;) __asm__ volatile("");
     if (!strcmp(mode, "sleep")) for (;;) sleep(1000);
@@ -718,7 +794,7 @@ int main(int argc, char **argv)
         { "basico", test_basic }, { "mascara", test_mask }, { "tempo real", test_realtime },
         { "filhos", test_children }, { "recomeco", test_restart }, { "select", test_select }, { "timers", test_timers },
         { "falhas", test_faults }, { "contexto", test_context }, { "threads", test_threads },
-        { "exec", test_exec }, { "grupos", test_groups }, { "parada", test_stop },
+        { "exec", test_exec }, { "scripts", test_script }, { "grupos", test_groups }, { "parada", test_stop },
         { "orfaos", test_orphans }, { "console", test_console }, { "pty", test_pty },
     };
     for (unsigned i = 0; i < sizeof(tests) / sizeof(tests[0]); ++i) {

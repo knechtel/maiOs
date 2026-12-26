@@ -5,6 +5,7 @@
 #include "linux_compat.h"
 #include "linux_elf.h"
 #include "linux_fs.h"
+#include "linux_tmpfs.h"
 #include "memory.h"
 #include "scheduler.h"
 #include "fslock.h"
@@ -25,6 +26,8 @@ extern void maios_linux_console_process_active(int active);
 #define EXEC_VECTOR_LIMIT 512u
 #define EXEC_STRING_SPACE (256u * 1024u)
 #define EXEC_PATH_MAX 512u
+#define SCRIPT_LINE_MAX 256u /* linha "#!", como no Linux */
+#define SCRIPT_DEPTH_MAX 5u
 #define PAGE_SIZE 4096u
 #define MAX_ELF_IMAGE (64u * 1024u * 1024u) /* cc1plus do gcc tem 51 MB */
 #define MAIN_PIE_OFFSET 0x100000000ull
@@ -475,23 +478,91 @@ static int user_vector_copy(uint64_t source, const char *strings[EXEC_VECTOR_LIM
     return 0;
 }
 
+/* Lê o arquivo inteiro para exec_image. 0 ou -errno. */
 static int exec_load_file(const char *path, uint32_t *size)
 {
-    if (!ext4_read_start(path, size) || !*size || *size > MAX_ELF_IMAGE) {
-        ext4_read_end();
+    char canonical[TMPFS_PATH_CAPACITY];
+    int temporary = tmpfs_canonical(path, canonical);
+    if (temporary < 0) return temporary;
+    if (temporary) {
+        int64_t node = tmpfs_lookup(canonical, 1);
+        if (node < 0) return (int)node;
+        if (tmpfs_is_directory((unsigned int)node)) return -13;
+        *size = tmpfs_size((unsigned int)node);
+        if (!*size || *size > MAX_ELF_IMAGE) return -8;
+        tmpfs_load((unsigned int)node, 0, exec_image, *size);
         return 0;
     }
+    if (!ext4_read_start(path, size)) return -2;
+    if (!*size || *size > MAX_ELF_IMAGE) { ext4_read_end(); return -8; }
     uint8_t block[1024];
     uint32_t offset = 0;
     for (uint32_t index = 0; offset < *size; ++index) {
-        if (!ext4_read_block(index, block)) { ext4_read_end(); return 0; }
+        if (!ext4_read_block(index, block)) { ext4_read_end(); return -5; }
         uint32_t count = *size - offset;
         if (count > sizeof(block)) count = sizeof(block);
         for (uint32_t i = 0; i < count; ++i) exec_image[offset + i] = block[i];
         offset += count;
     }
     ext4_read_end();
-    return 1;
+    return 0;
+}
+
+static const char *exec_string_add(const char *text)
+{
+    size_t length = 0;
+    while (text[length]) ++length;
+    if (++length > EXEC_STRING_SPACE - exec_strings_used) return 0;
+    char *copy = exec_strings + exec_strings_used;
+    for (size_t i = 0; i < length; ++i) copy[i] = text[i];
+    exec_strings_used += length;
+    return copy;
+}
+
+static int script_blank(char c) { return c == ' ' || c == '\t'; }
+
+/* exec_image tem um script ("#!INTERPRETADOR [ARGUMENTO]"): troca o argv por
+ * INTERPRETADOR [ARGUMENTO] SCRIPT argv[1..] e path pelo interpretador. Como no
+ * Linux, o resto da linha é um argumento só. 0 ou -errno. */
+static int exec_script_arguments(uint32_t image_size, char path[EXEC_PATH_MAX],
+                                 const char *arguments[EXEC_VECTOR_LIMIT], size_t *argument_count)
+{
+    char line[SCRIPT_LINE_MAX];
+    size_t length = 0;
+    int complete = 0;
+    for (uint32_t i = 2; i < SCRIPT_LINE_MAX; ++i) {
+        if (i >= image_size || exec_image[i] == '\n' || !exec_image[i]) { complete = 1; break; }
+        line[length++] = (char)exec_image[i];
+    }
+    while (length && script_blank(line[length - 1])) --length;
+    line[length] = 0;
+
+    char *interpreter = line;
+    while (script_blank(*interpreter)) ++interpreter;
+    char *option = interpreter;
+    while (*option && !script_blank(*option)) ++option;
+    /* Sem interpretador, ou com o caminho dele cortado pelo limite da linha. */
+    if (!*interpreter || (!*option && !complete)) return -8;
+    if (*option) {
+        *option++ = 0;
+        while (script_blank(*option)) ++option;
+    }
+
+    size_t prefix = *option ? 3 : 2; /* no lugar do argv[0] */
+    size_t kept = *argument_count ? *argument_count - 1 : 0;
+    if (prefix + kept >= EXEC_VECTOR_LIMIT) return -7;
+    const char *script = exec_string_add(path);
+    const char *program = exec_string_add(interpreter);
+    const char *argument = exec_string_add(option);
+    if (!script || !program || !argument) return -7;
+    for (size_t i = kept; i > 0; --i) arguments[prefix + i - 1] = arguments[i];
+    arguments[0] = program;
+    if (prefix == 3) arguments[1] = argument;
+    arguments[prefix - 1] = script;
+    *argument_count = prefix + kept;
+    size_t i = 0;
+    do path[i] = interpreter[i]; while (interpreter[i++]);
+    return 0;
 }
 
 static int64_t linux_elf_execve_unlocked(uint64_t user_path, uint64_t user_argv,
@@ -506,12 +577,22 @@ static int64_t linux_elf_execve_unlocked(uint64_t user_path, uint64_t user_argv,
     if (!user_vector_copy(user_argv, arguments, &argument_count) ||
         !user_vector_copy(user_envp, environment, &environment_count))
         return -7;
+    const char *filename = exec_string_add(path); /* AT_EXECFN: o script, não o interpretador */
+    if (!filename) return -7;
 
     scheduler_critical_enter();
     uint32_t image_size = 0;
-    if (!exec_load_file(path, &image_size)) {
+    int error;
+    for (unsigned int depth = 0;; ++depth) {
+        error = exec_load_file(path, &image_size);
+        if (error || image_size < 2 || exec_image[0] != '#' || exec_image[1] != '!') break;
+        error = depth < SCRIPT_DEPTH_MAX ?
+                exec_script_arguments(image_size, path, arguments, &argument_count) : -40;
+        if (error) break;
+    }
+    if (error) {
         scheduler_critical_leave();
-        return -2;
+        return error;
     }
     const elf64_header_t *header;
     const elf64_program_header_t *programs;
@@ -598,8 +679,8 @@ static int64_t linux_elf_execve_unlocked(uint64_t user_path, uint64_t user_argv,
         env_addresses[i - 1] = push_user_string(&user_stack, environment[i - 1], length + 1);
         if (!env_addresses[i - 1]) goto exec_failed;
     }
-    size_t path_length = 0; while (path[path_length]) ++path_length;
-    uint64_t execfn = push_user_string(&user_stack, path, path_length + 1);
+    size_t filename_length = 0; while (filename[filename_length]) ++filename_length;
+    uint64_t execfn = push_user_string(&user_stack, filename, filename_length + 1);
     if (!execfn) goto exec_failed;
     uint64_t random_values[2];
     uint32_t random_low, random_high;

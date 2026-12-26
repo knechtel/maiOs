@@ -135,8 +135,9 @@ Programas instalados pelo `pacman` rodam pelo nome: um comando que o shell não
 conhece é procurado em `/usr/local/bin`, `/usr/bin` e `/bin` (por exemplo,
 `pacman -S nano` e depois `nano arquivo.txt`). Scripts que começam com `#!`
 rodam pelo interpretador indicado, inclusive `#!/usr/bin/env PROGRAMA` (por
-exemplo, `pacman -S ruby-irb` e depois `irb`); um script chamado por outro
-programa Linux, via `execve`, ainda não é aceito. Um comando com `/`
+exemplo, `pacman -S ruby-irb` e depois `irb`). O `execve` também aceita scripts,
+com as regras do Linux: o resto da linha `#!` é um argumento só, e o
+interpretador pode ser outro script (até 5 níveis). Um comando com `/`
 (`/caminho/programa`, `./programa`) roda direto aquele arquivo.
 
 O maiOS só carrega programas PIE: o kernel ocupa os endereços baixos onde
@@ -508,7 +509,7 @@ os kernels `build/kernel-cpython.elf` e `build/kernel-pvh.elf` e a ISO `build/ma
 ```sh
 make test       # testes em C e Python que rodam no hospedeiro
 make boot-test  # gera a ISO, sobe no QEMU com um disco vazio e confere a serial
-make guest-test # sinais e controle de jobs, dentro do maiOS no QEMU
+make guest-test # sinais, controle de jobs e scripts, dentro do maiOS no QEMU
 ```
 
 O GitHub Actions (`.github/workflows/ci.yml`) roda os três a cada push na
