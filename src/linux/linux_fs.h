@@ -14,6 +14,10 @@ void linux_fs_process_reset(void);
 void linux_fs_process_fork(unsigned int parent, unsigned int child);
 void linux_fs_process_exit(unsigned int group, int last_group_reference);
 void linux_fs_set_executable_path(const char *path);
+/* mknod: arquivos comuns e FIFOs. */
+int64_t linux_fs_mknod(uint64_t dirfd, uint64_t user_path, uint64_t mode);
+/* O inode que o inotify vai vigiar; 0 ou -errno. */
+int64_t linux_fs_watch_key(uint64_t user_path, int follow, int only_directory, uint64_t *key);
 int64_t linux_fs_open(uint64_t user_path, uint64_t flags, uint64_t mode);
 int64_t linux_fs_openat(uint64_t dirfd, uint64_t user_path,
                         uint64_t flags, uint64_t mode);

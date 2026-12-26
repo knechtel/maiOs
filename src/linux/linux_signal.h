@@ -107,6 +107,12 @@ int64_t linux_signal_altstack(uint64_t user_new, uint64_t user_old, uint64_t sta
 /* deadline em ticks; 0 não espera e UINT64_MAX espera para sempre. */
 int64_t linux_signal_wait(uint64_t user_set, uint64_t user_info, uint64_t deadline, uint64_t size);
 
+/* signalfd: tira da fila um sinal de set pendente para a thread atual e o
+ * descreve como struct signalfd_siginfo; 0 se não há nenhum. */
+#define LINUX_SIGNALFD_RECORD 128u
+int linux_signal_take(uint64_t set, uint8_t record[LINUX_SIGNALFD_RECORD]);
+int linux_signal_waiting(uint64_t set);
+
 /* Fornecidos por linux_compat.c. */
 uint32_t linux_task_pid(unsigned int task);      /* 0: não é uma thread viva */
 /* O processo parou (number é o sinal) ou continuou (0): avisa o pai. */

@@ -124,7 +124,7 @@ KERNEL_OBJECTS = \
         gui_files.o gui_apps.o gui_browser.o gui_dock.o) \
     $(OBJ_DIR)/linux/linux_compat.o $(OBJ_DIR)/linux/linux_socket.o $(OBJ_DIR)/linux/linux_pty.o \
     $(OBJ_DIR)/linux/linux_memfd.o $(OBJ_DIR)/linux/linux_tmpfs.o $(OBJ_DIR)/linux/linux_elf.o \
-    $(OBJ_DIR)/linux/linux_fs.o $(OBJ_DIR)/linux/linux_signal.o $(OBJ_DIR)/linux/linux_job.o \
+    $(OBJ_DIR)/linux/linux_fs.o $(OBJ_DIR)/linux/linux_signal.o $(OBJ_DIR)/linux/linux_job.o $(OBJ_DIR)/linux/linux_object.o \
     $(OBJ_DIR)/packages/archpkg.o $(OBJ_DIR)/packages/archrepo.o $(OBJ_DIR)/packages/pacman.o \
     $(OBJ_DIR)/packages/gitpack.o $(OBJ_DIR)/packages/syncdb.o \
     $(OBJ_DIR)/ui/terminal_auth.o $(OBJ_DIR)/ui/login_screen.o $(OBJ_DIR)/ui/desktop_theme.o \
@@ -353,8 +353,8 @@ build/tests/guest-%: tools/tests/guest/%.c
 	@mkdir -p $(dir $@)
 	$(CC) -O1 -Wall -Wextra -Wno-infinite-recursion -static-pie -fPIE $< -o $@
 
-guest-test: grub-iso build/tests/guest-signals build/tests/guest-files build/tests/guest-network
-	python3 tools/tests/guest_test.py $(GRUB_ISO) build/tests/guest-signals build/tests/guest-files build/tests/guest-network
+guest-test: grub-iso build/tests/guest-signals build/tests/guest-files build/tests/guest-network build/tests/guest-events
+	python3 tools/tests/guest_test.py $(GRUB_ISO) build/tests/guest-signals build/tests/guest-files build/tests/guest-network build/tests/guest-events
 
 clean:
 	rm -rf $(OBJ_DIR) build/bearssl

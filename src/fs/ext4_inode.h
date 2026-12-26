@@ -46,13 +46,14 @@ int ext4_write_finish_time(uint32_t size, uint32_t time);
 
 /* Próxima entrada (inclusive "." e "..") a partir de *position, que é um
  * deslocamento em bytes e continua válido se outras entradas forem apagadas.
- * type é o do ext4: 1 arquivo, 2 diretório, 7 link. 1, 0 no fim ou -1. */
+ * type é o do ext4: 1 arquivo, 2 diretório, 5 FIFO, 7 link. 1, 0 no fim ou -1. */
 int ext4_next_entry(uint32_t directory, uint32_t *position, char name[256],
                     uint32_t *inode, uint8_t *type);
 
 /* 0 ou -errno. */
 int ext4_create_at(uint32_t directory, const char *name, uint16_t mode, uint32_t *inode);
 int ext4_mkdir_at(uint32_t directory, const char *name, uint16_t mode);
+int ext4_fifo_at(uint32_t directory, const char *name, uint16_t mode);
 int ext4_symlink_at(uint32_t directory, const char *name, const char *target);
 int ext4_link_at(uint32_t inode, uint32_t directory, const char *name);
 int ext4_remove_at(uint32_t directory, const char *name, int want_directory);

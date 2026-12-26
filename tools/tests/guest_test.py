@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Roda programas de teste DENTRO do maiOS, comandado pela serial.
 
-uso: guest_test.py ISO SIGNALS FILES NETWORK
+uso: guest_test.py ISO SIGNALS FILES NETWORK EVENTS
 
 Sobe a ISO no QEMU com um disco vazio (não toca em images/), cria a conta, sai do
 desktop para o console de texto, roda os programas de tools/tests/guest e confere também o
@@ -107,6 +107,12 @@ def scenario(guest):
     failed |= result.group(1) != b"0"
     guest.expect("maiOs:.*# ")
 
+    guest.send("run events\n")
+    result = guest.expect(r"EVENTOS: (\d+) falhas em (\d+) verificacoes", 240)
+    print(result.group().decode())
+    failed |= result.group(1) != b"0"
+    guest.expect("maiOs:.*# ")
+
     guest.send("run network\n")
     result = guest.expect(r"REDE: (\d+) falhas em (\d+) verificacoes", 120)
     print(re.search(rb"20 MiB em .* s", guest.log).group().decode())
@@ -185,7 +191,7 @@ def scenario(guest):
 
 
 def main():
-    iso, signals, files, network = sys.argv[1:5]
+    iso, signals, files, network, events = sys.argv[1:6]
     with tempfile.TemporaryDirectory() as work:
         disk = os.path.join(work, "disk.img")
         with open(disk, "wb") as image:
@@ -193,7 +199,8 @@ def main():
         subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-b", "1024", "-O",
                         "^has_journal,^metadata_csum,^64bit,^extent,^flex_bg,^dir_index", disk],
                        check=True)
-        for program, name in ((signals, "signals"), (files, "files"), (network, "network")):
+        for program, name in ((signals, "signals"), (files, "files"), (network, "network"),
+                              (events, "events")):
             subprocess.run(["debugfs", "-w", "-R", f"write {program} {name}", disk],
                            check=True, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
         guest = Guest(iso, disk, work)

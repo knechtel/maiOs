@@ -32,7 +32,7 @@
 #define TMPFS_SYMLINK_DEPTH 8
 
 typedef struct {
-    uint8_t used, directory, symlink, unlinked;
+    uint8_t used, directory, symlink, fifo, unlinked;
     uint32_t open_refs;
     uint32_t size;
     uint32_t uid, gid, atime, mtime, ctime;
@@ -323,6 +323,7 @@ int64_t tmpfs_create(const char *canonical, int directory, const char *symlink_t
         memset(node, 0, sizeof(*node));
         node->used = 1;
         node->directory = directory != 0;
+        node->fifo = (mode & 0170000) == 0010000;
         node->inode = next_inode++;
         node->mode = symlink_target ? 0777 : mode & 07777;
         node->atime = node->mtime = node->ctime = ext4_time();
@@ -572,7 +573,7 @@ int tmpfs_child(unsigned int directory, uint32_t *position, char name[TMPFS_NAME
                 strchr(node->path + length + 1, '/'))
                 continue;
             strcpy(name, node->path + length + 1);
-            *kind = node->directory ? 1 : node->symlink ? 2 : 0;
+            *kind = node->directory ? 1 : node->symlink ? 2 : node->fifo ? 3 : 0;
             found = 1;
         }
     }
@@ -588,7 +589,8 @@ int tmpfs_info(unsigned int handle, tmpfs_info_t *info)
         *info = (tmpfs_info_t){
             .inode = node->inode, .size = node->size, .uid = node->uid, .gid = node->gid,
             .atime = node->atime, .mtime = node->mtime, .ctime = node->ctime,
-            .mode = (uint16_t)((node->directory ? 0040000 : node->symlink ? 0120000 : 0100000) | node->mode),
+            .mode = (uint16_t)((node->directory ? 0040000 : node->symlink ? 0120000 :
+                               node->fifo ? 0010000 : 0100000) | node->mode),
             .links = node->unlinked ? 0 : node->directory ? 2 : 1 };
     }
     scheduler_critical_leave();

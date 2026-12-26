@@ -2,6 +2,7 @@
 #define MAIOS_LINUX_SOCKET_H
 
 #include <stdint.h>
+#include "linux_object.h"
 
 void linux_socket_process_reset(void);
 void linux_socket_process_fork(unsigned int parent_task, unsigned int child_task);
@@ -14,6 +15,12 @@ void linux_socket_exec_close(void);
 void linux_socket_mark_pipe(uint64_t fd);
 int linux_socket_is_pipe(uint64_t fd);
 uint64_t linux_socket_inode(uint64_t fd);
+/* Descritor novo para um objeto de linux_object.h (O_NONBLOCK e O_CLOEXEC em
+ * flags). Sem descritor livre, solta o objeto e devolve -EMFILE. */
+int64_t linux_socket_install_object(unsigned int handle, uint64_t flags);
+unsigned int linux_socket_object(uint64_t fd); /* 0: não é um deles */
+/* open() de um FIFO: pode dormir até a outra ponta ser aberta. */
+int64_t linux_socket_open_fifo(const linux_object_stat_t *file, uint64_t flags);
 int linux_socket_read_ready(uint64_t fd);
 int linux_socket_write_ready(uint64_t fd);
 /* Linux poll bits (POLLIN, POLLOUT, POLLERR, POLLHUP, POLLRDHUP) for a socket. */

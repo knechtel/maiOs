@@ -184,8 +184,8 @@ O segundo comando gera os certificados que `git`, `curl` e `gem` usam no HTTPS:
 no Arch quem o executa é um hook do pacman, que o maiOS não tem. Com isso foram
 testados `./configure`, `make` e `make install` do GNU hello 2.12.1, um
 repositório git (commit, merge, `gc`, `fsck` e `clone` por HTTPS) e o
-`bundle install` do `puma`. O `make -jN` avisa que não pôde criar um FIFO
-(`mkfifo` não existe no maiOS) e usa um pipe no lugar.
+`bundle install` do `puma`. O `make -jN` divide as tarefas entre os `make`
+filhos por um FIFO em `/tmp`.
 
 ### Arquivos e permissões
 
@@ -199,6 +199,18 @@ repositório git (commit, merge, `gc`, `fsck` e `clone` por HTTPS) e o
   que são ELF ou começam com `#!` contam como executáveis até a primeira escrita ou
   `chmod`.
 - `uname` responde `Linux`, porque os programas escolhem o que fazer por esse nome.
+
+### FIFO, timerfd, signalfd e inotify
+
+- `mkfifo` cria FIFOs no ext4 e em `/tmp`; `mknod` também cria arquivos comuns,
+  mas não dispositivos nem sockets (`EPERM`). Até 32 FIFOs abertos ao mesmo tempo.
+- `timerfd` tem a precisão do tick (10 ms), como as outras esperas.
+- `inotify` avisa do que os programas Linux fazem com os arquivos. O que o shell,
+  o pacman e o desktop do maiOS mudam não gera eventos. `IN_DELETE_SELF` chega assim
+  que o último nome é apagado, mesmo com o arquivo ainda aberto. Limites: 16
+  instâncias, 4096 vigias e 64 KiB de eventos por ler em cada instância.
+- Os quatro funcionam com `poll`, `select`, `epoll`, `dup`, `fork` e `FD_CLOEXEC`
+  (`src/linux/linux_object.c`).
 
 Para obter Vim dos repositórios Arch, conecte a rede no maiOS e rode
 `pacman -S vim`. Abra o editor com `vi [ARQUIVO]`; o comando inicia
@@ -539,7 +551,7 @@ os kernels `build/kernel-cpython.elf` e `build/kernel-pvh.elf` e a ISO `build/ma
 ```sh
 make test       # testes em C e Python que rodam no hospedeiro
 make boot-test  # gera a ISO, sobe no QEMU com um disco vazio e confere a serial
-make guest-test # sinais, jobs, scripts, arquivos e rede, dentro do maiOS no QEMU
+make guest-test # sinais, jobs, scripts, arquivos, FIFO, inotify e rede, dentro do maiOS no QEMU
 ```
 
 O GitHub Actions (`.github/workflows/ci.yml`) roda os três a cada push na

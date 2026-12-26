@@ -193,11 +193,13 @@ static int enqueue(uint32_t pid, unsigned int task, uint32_t number, const linux
         queue[i] = (queued_signal_t){ .info = *info, .order = queue_order++, .pid = pid,
                                       .task = (uint16_t)task, .number = (uint8_t)number };
         *pending |= BIT(number);
+        io_event_signal(); /* um signalfd pode estar esperando por ele */
         return 0;
     }
     if (number >= FIRST_REALTIME) return -EAGAIN;
     /* Fila cheia: o sinal chega mesmo assim, só sem os detalhes. */
     *pending |= BIT(number);
+    io_event_signal();
     return 0;
 }
 
@@ -382,14 +384,19 @@ static void put32(uint8_t *bytes, uint32_t value)
     for (unsigned int i = 0; i < 4; ++i) bytes[i] = (uint8_t)(value >> (8u * i));
 }
 
+/* Sinal de uma falha da CPU, com o endereço em value. */
+static int is_fault(uint32_t number, const linux_siginfo_t *info)
+{
+    return info->code > 0 && (number == LINUX_SIGSEGV || number == LINUX_SIGBUS ||
+        number == LINUX_SIGILL || number == LINUX_SIGFPE || number == LINUX_SIGTRAP);
+}
+
 static void build_info(uint8_t bytes[128], uint32_t number, const linux_siginfo_t *info)
 {
     for (unsigned int i = 0; i < 128; ++i) bytes[i] = 0;
     put32(bytes, number);
     put32(bytes + 8, (uint32_t)info->code);
-    int fault = info->code > 0 && (number == LINUX_SIGSEGV || number == LINUX_SIGBUS ||
-        number == LINUX_SIGILL || number == LINUX_SIGFPE || number == LINUX_SIGTRAP);
-    if (fault) { /* si_addr */
+    if (is_fault(number, info)) { /* si_addr */
         put32(bytes + 16, (uint32_t)info->value);
         put32(bytes + 20, (uint32_t)(info->value >> 32));
         return;
@@ -642,6 +649,39 @@ int64_t linux_signal_altstack(uint64_t user_new, uint64_t user_old, uint64_t sta
     if (user_old && !memory_copy_to_user(user_old, &previous, sizeof(previous))) return -EFAULT;
     if (user_new) *stack = replacement;
     return 0;
+}
+
+int linux_signal_waiting(uint64_t set)
+{
+    unsigned int task = task_current_id();
+    uint32_t pid = linux_task_pid(task);
+    return valid_pid(pid) && ((thread_pending[task] | process_pending[pid - 1u]) & set) != 0;
+}
+
+int linux_signal_take(uint64_t set, uint8_t record[LINUX_SIGNALFD_RECORD])
+{
+    unsigned int task = task_current_id();
+    uint32_t pid = linux_task_pid(task);
+    linux_siginfo_t info;
+    uint32_t number = valid_pid(pid) ? dequeue(task, pid, set, &info) : 0;
+    if (!number) return 0;
+    for (unsigned int i = 0; i < LINUX_SIGNALFD_RECORD; ++i) record[i] = 0;
+    put32(record, number);                      /* ssi_signo */
+    put32(record + 8, (uint32_t)info.code);
+    if (is_fault(number, &info)) {
+        put32(record + 72, (uint32_t)info.value); /* ssi_addr */
+        put32(record + 76, (uint32_t)(info.value >> 32));
+        return 1;
+    }
+    put32(record + (info.code == -2 ? 24 : 12), (uint32_t)info.pid); /* ssi_tid (SI_TIMER) ou ssi_pid */
+    if (number == LINUX_SIGCHLD) {
+        put32(record + 40, (uint32_t)info.status);
+        return 1;
+    }
+    put32(record + 44, (uint32_t)info.value);   /* ssi_int e ssi_ptr: o mesmo sigval */
+    put32(record + 48, (uint32_t)info.value);
+    put32(record + 52, (uint32_t)(info.value >> 32));
+    return 1;
 }
 
 int64_t linux_signal_wait(uint64_t user_set, uint64_t user_info, uint64_t deadline, uint64_t size)

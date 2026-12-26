@@ -31,6 +31,7 @@ void tmpfs_reset(void);
 int tmpfs_canonical(const char *path, char canonical[TMPFS_PATH_CAPACITY]);
 
 int64_t tmpfs_lookup(const char *canonical, int follow_symlinks);
+/* mode com S_IFIFO cria um FIFO. */
 int64_t tmpfs_create(const char *canonical, int directory, const char *symlink_target, uint16_t mode);
 int64_t tmpfs_unlink(const char *canonical, int directory);
 int64_t tmpfs_rename(const char *old_canonical, const char *new_canonical);
@@ -49,7 +50,7 @@ int64_t tmpfs_store(unsigned int node, uint32_t offset, const uint8_t *data, siz
 int64_t tmpfs_truncate(unsigned int node, uint32_t size);
 /* Next child of a directory from *position on ("." and ".." included). The
  * position stays valid when other children are removed. kind: 0 file, 1
- * directory, 2 symlink. Returns 1 when there is one, 0 at the end. */
+ * directory, 2 symlink, 3 FIFO. Returns 1 when there is one, 0 at the end. */
 int tmpfs_child(unsigned int directory, uint32_t *position, char name[TMPFS_NAME_MAX + 1], int *kind);
 
 typedef struct {

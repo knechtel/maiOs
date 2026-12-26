@@ -12,6 +12,7 @@
 #include "linux_memfd.h"
 #include "linux_job.h"
 #include "linux_signal.h"
+#include "linux_object.h"
 
 #include "scheduler.h"
 
@@ -645,6 +646,18 @@ static int64_t linux_fstat(uint64_t fd, uint64_t user_stat)
     if (linux_socket_fd_valid(fd) || eventfd_index(fd) >= 0 || epoll_index(fd) >= 0) {
         uint64_t stat[18] = {0}; /* struct stat do x86-64 */
         int socket = linux_socket_fd_valid(fd);
+        unsigned int object = linux_socket_object(fd);
+        if (object) { /* FIFO: o inode do arquivo; os outros são anônimos */
+            linux_object_stat_t info;
+            linux_object_stat(object, &info);
+            stat[0] = info.device;
+            stat[1] = info.inode;
+            stat[2] = 1;
+            stat[3] = info.mode | (uint64_t)info.uid << 32;
+            stat[4] = info.gid;
+            stat[7] = 4096;
+            return memory_copy_to_user(user_stat, stat, sizeof(stat)) ? 0 : -14;
+        }
         stat[0] = 3;
         stat[1] = socket ? linux_socket_inode(fd) : 0x7fe00000u + fd;
         stat[2] = 1;
@@ -2561,7 +2574,11 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
         if (a1 && !memory_copy_to_user(a1, times, sizeof(times))) return -14;
         return (int64_t)scheduler_ticks();
     }
-    if (nr == 133 || nr == 259) return -1; /* mknod, mknodat: não há FIFOs nem dispositivos */
+    if (nr == 133) return linux_fs_mknod(LINUX_AT_FDCWD, a1, a2);
+    if (nr == 259) return linux_fs_mknod(a1, a2, a3); /* mknodat */
+    if (nr == 282 || nr == 283 || nr == 286 || nr == 287 || nr == 289 || nr == 294 ||
+        (nr >= 253 && nr <= 255)) /* signalfd, timerfd e inotify */
+        return linux_object_syscall(nr, a1, a2, a3, a4);
     if (nr == 115) return 0; /* getgroups: nenhum grupo suplementar */
     if (nr == 105 || nr == 106 || nr == 113 || nr == 114 || nr == 116 || nr == 117 || nr == 119)
         return 0; /* set*id, setgroups: tudo roda como root */
@@ -2868,7 +2885,7 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
     if (nr == 80) return a1 ? linux_fs_chdir(LINUX_AT_FDCWD, a1) : -14;
     if (nr == 81) return linux_fs_chdir(a1, 0); /* fchdir */
     if (nr == 76) { /* truncate */
-        int64_t fd = linux_open(LINUX_AT_FDCWD, a1, 1, 0);
+        int64_t fd = linux_open(LINUX_AT_FDCWD, a1, 0x801u, 0); /* não espera num FIFO */
         if (fd < 0) return fd;
         int64_t result = linux_fs_ftruncate((uint64_t)fd, (int64_t)a2);
         (void)linux_close_any((uint64_t)fd);

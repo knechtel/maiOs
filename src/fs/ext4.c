@@ -594,7 +594,7 @@ static int remove_entry(const char *name,int want_directory){
     int is_directory=(mode&0xF000)==0x4000;
     uint16_t file_type=mode&0xF000;
     if(is_directory!=want_directory||
-       (!is_directory&&file_type!=0x8000&&file_type!=0xA000))return 0;
+       (!is_directory&&file_type!=0x8000&&file_type!=0xA000&&file_type!=0x1000))return 0;
     if(read_inode==ino)return 0;
     if(is_directory&&!directory_is_empty(ino,raw))return 0;
     if(!dir_remove(parent_ino,name,ino))return 0;
@@ -663,7 +663,7 @@ static int ext4_rename_impl(const char *old_name,const char *new_name){
        same(old_name,".")||same(old_name,"..")||same(new_name,".")||same(new_name,"..")||
        active_inode||!entry_find(old_name,&ino,&source_type)||
        !inode_read(ino,raw)||
-       (((rd16(raw)&0xF000)!=0x8000)&&((rd16(raw)&0xF000)!=0xA000))||
+       (((rd16(raw)&0xF000)!=0x8000)&&((rd16(raw)&0xF000)!=0xA000)&&((rd16(raw)&0xF000)!=0x1000))||
        read_inode==ino)return 0;
     if(same(old_name,new_name))return 1;
     if(entry_find(new_name,&destination,&destination_type)){
@@ -931,7 +931,7 @@ static int ext4_write_begin_impl(const char *name, uint16_t mode){
     uint32_t ino;uint8_t type;
     if(!mounted||active_inode)return 0;
     if(entry_find(name,&ino,&type)) {
-        if(type==2||!inode_read(ino,active_inode_data))return 0;
+        if(type==2||type==5||!inode_read(ino,active_inode_data))return 0;
         if(!rd32(active_inode_data+12))inode_touch(ino,active_inode_data,ext4_time());
     } else {
         if(!allocate_inode(&ino,0))return 0;
@@ -1215,6 +1215,16 @@ int ext4_mkdir_at(uint32_t directory,const char *name,uint16_t mode){
     }
     return directory_leave(previous,error);
 }
+/* Um FIFO é só um inode sem blocos: os dados passam pela memória. */
+int ext4_fifo_at(uint32_t directory,const char *name,uint16_t mode){
+    uint32_t previous=directory_enter(directory),inode;uint8_t raw[128];
+    int error=creation_error(name);
+    if(!error){
+        zero(raw,sizeof(raw));wr16(raw,(uint16_t)(0x1000|(mode&07777)));wr16(raw+26,1);inode_stamp(raw);
+        if(active_inode||!allocate_inode(&inode,0)||!inode_write(inode,raw)||!dir_add(cwd_inode,name,inode,5))error=no_space();
+    }
+    return directory_leave(previous,error);
+}
 int ext4_symlink_at(uint32_t directory,const char *name,const char *target){
     uint32_t previous=directory_enter(directory);
     int error=creation_error(name);
@@ -1229,7 +1239,7 @@ int ext4_link_at(uint32_t inode,uint32_t directory,const char *name){
         uint16_t kind=rd16(raw)&0xF000;
         if(kind==0x4000)error=-1;
         else if(rd16(raw+26)>=65000)error=-31;
-        else if(!dir_add(cwd_inode,name,inode,kind==0xA000?7:1))error=no_space();
+        else if(!dir_add(cwd_inode,name,inode,kind==0xA000?7:kind==0x1000?5:1))error=no_space();
     }
     if(!error){
         wr16(raw,inode_mode(inode,raw));wr16(raw+26,rd16(raw+26)+1);wr32(raw+12,ext4_time());

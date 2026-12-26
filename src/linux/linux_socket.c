@@ -138,6 +138,7 @@ typedef struct {
     uint8_t ancillary_head, ancillary_count;
     /* netsock endpoint handle plus one (0: none) for AF_INET client sockets. */
     uint8_t net_tcp, net_udp;
+    uint8_t object; /* FIFO, timerfd, signalfd ou inotify (linux_object.h); 0: nenhum */
 } linux_socket_t;
 
 static linux_socket_t sockets[SOCKET_COUNT];
@@ -201,6 +202,7 @@ static int socket_release_transport(unsigned int index)
         listening_socket = -1;
     }
     socket_release_rights(socket);
+    if (socket->object) linux_object_release(socket->object);
     *socket = (linux_socket_t){0};
     return result;
 }
@@ -357,6 +359,7 @@ void linux_socket_process_reset(void)
             task_fd_socket[task][fd] = 0;
     for (unsigned int i = 0; i < SOCKET_COUNT; ++i) socket_references[i] = 0;
     active_socket = listening_socket = -1;
+    linux_object_reset();
 }
 
 void linux_socket_process_fork(unsigned int parent_task, unsigned int child_task)
@@ -420,6 +423,78 @@ int linux_socket_is_pipe(uint64_t fd)
 
 uint64_t linux_socket_inode(uint64_t fd) { return 0x7ff00000ull + (uint64_t)socket_index(fd); }
 
+unsigned int linux_socket_object(uint64_t fd)
+{
+    const linux_socket_t *socket = socket_get(fd);
+    return socket ? socket->object : 0;
+}
+
+int64_t linux_socket_install_object(unsigned int handle, uint64_t flags)
+{
+    int fd = socket_allocate();
+    if (fd < 0) { linux_object_release(handle); return -EMFILE; }
+    linux_socket_t *socket = socket_get((uint64_t)fd);
+    socket->object = (uint8_t)handle;
+    socket->nonblock = (flags & 0x800u) != 0;
+    linux_socket_set_cloexec((uint64_t)fd, (flags & 0x80000u) != 0);
+    return fd;
+}
+
+int64_t linux_socket_open_fifo(const linux_object_stat_t *file, uint64_t flags)
+{
+    int nonblock = (flags & 0x800u) != 0;
+    int64_t handle = linux_fifo_open(file, (unsigned int)(flags & 3u), nonblock);
+    if (handle < 0) return handle;
+    /* O descritor vem antes da espera: se o processo morrer dormindo, a ponta
+     * é fechada junto com os outros descritores dele. */
+    int64_t fd = linux_socket_install_object((unsigned int)handle, flags);
+    if (fd < 0) return fd;
+    linux_socket_mark_pipe((uint64_t)fd);
+    while (!nonblock) {
+        uint32_t seen = io_event_generation();
+        if (linux_socket_object((uint64_t)fd) != (unsigned int)handle) return -EBADF;
+        if (linux_fifo_has_partner((unsigned int)handle)) break;
+        if (linux_signal_interrupted()) {
+            (void)linux_socket_close((uint64_t)fd);
+            return -LINUX_ERESTARTSYS;
+        }
+        (void)io_event_wait(seen, scheduler_ticks() + 1u);
+    }
+    return fd;
+}
+
+/* read e write desses objetos, dormindo se preciso. O descritor é conferido a
+ * cada volta: outra thread pode fechá-lo durante a espera. */
+static int64_t object_read(uint64_t fd, uint64_t buffer, uint64_t count)
+{
+    for (;;) {
+        uint32_t seen = io_event_generation();
+        linux_socket_t *socket = socket_get(fd);
+        if (!socket || !socket->object) return -EBADF;
+        int64_t result = linux_object_read(socket->object, buffer, count);
+        if (result != -EAGAIN || socket->nonblock) return result;
+        if (linux_signal_interrupted()) return -LINUX_ERESTARTSYS;
+        (void)io_event_wait(seen, scheduler_ticks() + 1u);
+    }
+}
+
+static int64_t object_write(uint64_t fd, uint64_t buffer, uint64_t count)
+{
+    uint64_t done = 0;
+    int whole = count <= 4096u; /* até PIPE_BUF a escrita é indivisível */
+    do {
+        uint32_t seen = io_event_generation();
+        linux_socket_t *socket = socket_get(fd);
+        int64_t result = socket && socket->object
+            ? linux_object_write(socket->object, buffer + done, count - done, whole) : -EBADF;
+        if (result >= 0) { done += (uint64_t)result; continue; }
+        if (result != -EAGAIN || socket->nonblock) return done ? (int64_t)done : result;
+        if (linux_signal_interrupted()) return done ? (int64_t)done : -LINUX_ERESTARTSYS;
+        (void)io_event_wait(seen, scheduler_ticks() + 1u);
+    } while (done < count);
+    return (int64_t)done;
+}
+
 /* Runs the netsock engine at most once per scheduler tick from readiness
  * checks; blocking paths call netsock_service() directly. */
 static void service_network(void)
@@ -435,6 +510,7 @@ uint32_t linux_socket_poll(uint64_t fd)
 {
     linux_socket_t *socket = socket_get(fd);
     if (!socket) return 0;
+    if (socket->object) return linux_object_poll(socket->object);
     if (socket->net_tcp || socket->net_udp) {
         service_network();
         return socket->net_tcp ? netsock_tcp_events(socket->net_tcp - 1)
@@ -452,7 +528,7 @@ uint32_t linux_socket_poll(uint64_t fd)
 int linux_socket_poll_supported(uint64_t fd)
 {
     linux_socket_t *socket = socket_get(fd);
-    return socket && (socket->is_local || socket->net_tcp || socket->net_udp);
+    return socket && (socket->is_local || socket->object || socket->net_tcp || socket->net_udp);
 }
 
 int linux_socket_read_ready(uint64_t fd)
@@ -540,6 +616,8 @@ int64_t linux_socket_getfl(uint64_t fd)
     /* O_RDWR, como um socket no Linux. Os pipes também são pares de sockets
      * aqui: com O_RDONLY, o IO.pipe do Ruby recusava a ponta de escrita
      * (EINVAL em IO#initialize), e o gem install não compilava extensões. */
+    if (socket && socket->object)
+        return (int64_t)(linux_object_access(socket->object) | (socket->nonblock ? 0x800u : 0u));
     return socket ? (int64_t)(2u | (socket->nonblock ? 0x800u : 0u)) : -EBADF;
 }
 
@@ -636,7 +714,10 @@ int64_t linux_socket_ioctl(uint64_t fd, uint64_t request, uint64_t argument)
     if (request == 0x541bu) { /* FIONREAD */
         int value = 0;
         service_network();
-        if (socket->net_tcp) value = (int)netsock_tcp_available(socket->net_tcp - 1);
+        if (socket->object) {
+            value = linux_object_available(socket->object);
+            if (value < 0) return value;
+        } else if (socket->net_tcp) value = (int)netsock_tcp_available(socket->net_tcp - 1);
         else if (socket->net_udp) value = (int)netsock_udp_available(socket->net_udp - 1);
         else if (socket->is_local) value = socket->local_size;
         return memory_copy_to_user(argument, &value, sizeof(value)) ? 0 : -EFAULT;
@@ -648,6 +729,7 @@ int64_t linux_socket_read(uint64_t fd, uint64_t buffer, uint64_t count)
 {
     linux_socket_t *socket = socket_get(fd);
     if (!socket) return -EBADF;
+    if (socket->object) return object_read(fd, buffer, count);
     if (socket->is_local) {
         if (!count) return 0;
         for (;;) {
@@ -739,6 +821,7 @@ int64_t linux_socket_write(uint64_t fd, uint64_t buffer, uint64_t count)
 {
     linux_socket_t *socket = socket_get(fd);
     if (!socket) return -EBADF;
+    if (socket->object) return object_write(fd, buffer, count);
     if (socket->is_local) return local_write(fd, buffer, count);
     if (socket->net_tcp || socket->net_udp) return inet_send(socket, buffer, count, 0, 0, 0);
     if (socket->state != SOCKET_CONNECTED || active_socket != socket_index(fd))
@@ -1124,6 +1207,7 @@ int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
                              uint64_t a6)
 {
     (void)a6;
+    if (number != 41 && number != 53 && linux_socket_object(a1)) return -ENOTSOCK;
     if (number == 41) { /* socket */
         int family = (int)a1, type = (int)(a2 & 0xFu), protocol = (int)a3;
         if (family == AF_UNIX) {

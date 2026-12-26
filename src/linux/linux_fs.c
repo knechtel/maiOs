@@ -7,6 +7,7 @@
 #include "linux_elf.h"
 #include "linux_fs.h"
 #include "linux_memfd.h"
+#include "linux_object.h"
 #include "linux_pty.h"
 #include "linux_job.h"
 #include "linux_socket.h"
@@ -74,6 +75,9 @@ _Static_assert(FILE_OBJECT_COUNT < FD_CONSOLE, "entradas reservadas");
 #define KIND_FILE 1u
 #define KIND_DIRECTORY 2u
 #define KIND_SYMLINK 3u
+#define KIND_FIFO 4u
+/* linux_fs_openat_unlocked achou um FIFO: abrir pode dormir, e só sem o fs lock. */
+#define OPEN_FIFO INT64_MIN
 
 typedef struct {
     uint8_t used, readable, writable, modified, directory;
@@ -82,6 +86,8 @@ typedef struct {
     uint8_t unlinked;      /* o inode do ext4 já foi liberado: nada mais vai ao disco */
     uint8_t shared;        /* outro files[] abriu o mesmo inode: ver file_refresh */
     uint8_t stale;         /* o disco mudou depois que as páginas foram lidas */
+    uint8_t name_removed;  /* o nome foi apagado com o arquivo aberto */
+    uint64_t watch_self, watch_parent; /* inotify: o inode e o diretório (watch_key) */
     uint32_t modified_time; /* mtime da última escrita ainda não gravada */
     uint32_t flags;
     uint32_t size, position, page_count, inode;
@@ -196,6 +202,7 @@ typedef struct {
     uint32_t parent;    /* inode do diretório (ext4) */
     uint32_t inode;     /* ext4 */
     uint32_t node;      /* tmpfs */
+    uint32_t parent_node; /* tmpfs; 0 para o próprio /tmp */
 } resolved_t;
 
 static const char *leaf_name(const resolved_t *file)
@@ -206,7 +213,8 @@ static const char *leaf_name(const resolved_t *file)
 static uint8_t mode_kind(uint16_t mode)
 {
     mode &= 0170000;
-    return mode == 0040000 ? KIND_DIRECTORY : mode == 0120000 ? KIND_SYMLINK : KIND_FILE;
+    return mode == 0040000 ? KIND_DIRECTORY : mode == 0120000 ? KIND_SYMLINK :
+           mode == 0010000 ? KIND_FIFO : KIND_FILE;
 }
 
 /* Um passo: procura `name` no diretório at. kind fica 0 se não existe. */
@@ -218,6 +226,7 @@ static int resolve_step(resolved_t *at, const char *name)
     if (separator) at->path[length++] = '/';
     strcpy(at->path + length, name);
     at->parent = at->inode;
+    at->parent_node = at->node;
     at->kind = 0;
     if (!at->temporary && strcmp(at->path, "/tmp") == 0) {
         at->temporary = 1;
@@ -319,6 +328,54 @@ static int resolve(const char *absolute, int follow, resolved_t *at)
         }
         if (at->kind != KIND_DIRECTORY && slash && last) return -LINUX_ENOTDIR;
     }
+}
+
+/* ---- inotify ------------------------------------------------------------- */
+
+static uint64_t tmpfs_key(uint32_t node) { return node ? 1ull << 63 | tmpfs_inode(node) : 0; }
+
+/* Identifica o inode para o inotify; 0 se o caminho não existe. */
+static uint64_t watch_key(const resolved_t *at)
+{
+    return !at->kind ? 0 : at->temporary ? tmpfs_key(at->node) : at->inode;
+}
+
+static uint64_t parent_watch_key(const resolved_t *at)
+{
+    return !at->path[1] ? 0 : at->temporary ? tmpfs_key(at->parent_node) : at->parent;
+}
+
+/* Evento com o nome, para quem vigia o diretório. */
+static void notify_directory(const resolved_t *at, uint32_t mask, uint32_t cookie)
+{
+    linux_inotify_event(parent_watch_key(at), mask, cookie, leaf_name(at), 0);
+}
+
+static void notify_path(const resolved_t *at, uint32_t mask)
+{
+    if (at->kind == KIND_DIRECTORY) mask |= IN_ISDIR;
+    notify_directory(at, mask, 0);
+    linux_inotify_event(watch_key(at), mask, 0, 0, 0);
+}
+
+static void notify_file(const linux_file_t *file, uint32_t mask)
+{
+    if (!file || !file->path[0]) return;
+    if (file->directory) mask |= IN_ISDIR;
+    linux_inotify_event(file->watch_parent, mask, 0, strrchr(file->path, '/') + 1, file->name_removed);
+    linux_inotify_event(file->watch_self, mask, 0, 0, 0);
+}
+
+/* O inode key não existe mais, e o número dele pode ser reaproveitado. O Linux
+ * só avisa quando o último descritor fecha; aqui é logo ao apagar. */
+static void inode_deleted(uint64_t key)
+{
+    for (size_t i = 0; i < FILE_OBJECT_COUNT; ++i) {
+        if (!files[i].used || !key) continue;
+        if (files[i].watch_self == key) { files[i].watch_self = 0; files[i].name_removed = 1; }
+        if (files[i].watch_parent == key) files[i].watch_parent = 0;
+    }
+    linux_inotify_deleted(key);
 }
 
 static void linux_fs_set_executable_path_unlocked(const char *path)
@@ -718,6 +775,7 @@ static int release_file(unsigned int index)
 {
     if (--file_refs[index]) return 1;
     int ok = flush_file(&files[index]);
+    notify_file(&files[index], files[index].writable ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE);
     discard_file(&files[index]);
     return ok;
 }
@@ -925,6 +983,8 @@ static linux_file_t *new_file(int index, const resolved_t *at, uint64_t flags)
     file->flags = (uint32_t)flags;
     file->inode = at->inode;
     strcpy(file->path, at->path);
+    file->watch_self = at->inode;
+    file->watch_parent = parent_watch_key(at);
     return file;
 }
 
@@ -936,6 +996,7 @@ static int64_t open_tmpfs(unsigned int group, resolved_t *at, uint64_t flags, ui
     int64_t node = at->kind ? (int64_t)at->node
                             : tmpfs_create(at->path, 0, 0, creation_mode(group, mode));
     if (node < 0) return node;
+    if (!at->kind) notify_directory(at, IN_CREATE, 0);
     if (at->kind && (flags & O_TRUNC) && (flags & O_ACCMODE)) {
         int64_t truncated = tmpfs_truncate((unsigned int)node, 0);
         if (truncated < 0) return truncated;
@@ -944,7 +1005,10 @@ static int64_t open_tmpfs(unsigned int group, resolved_t *at, uint64_t flags, ui
     tmpfs_ref((unsigned int)node);
     file->tmpfs = (uint32_t)node;
     file->inode = (uint32_t)tmpfs_inode((unsigned int)node);
+    file->watch_self = tmpfs_key((uint32_t)node);
     if (flags & O_APPEND) file->position = tmpfs_size((unsigned int)node);
+    notify_file(file, IN_OPEN);
+    if (at->kind && (flags & O_TRUNC) && (flags & O_ACCMODE)) notify_file(file, IN_MODIFY);
     return publish_file(group, descriptor, (unsigned int)index);
 }
 
@@ -953,7 +1017,12 @@ static uint32_t current_size(const linux_file_t *file)
     return file->tmpfs ? tmpfs_size(file->tmpfs) : file->size;
 }
 
-static int64_t linux_fs_openat_unlocked(uint64_t dirfd, uint64_t user_path, uint64_t flags, uint64_t mode)
+static int stat_tmpfs(uint32_t node, linux_stat_t *stat);
+static int stat_inode(uint32_t inode, linux_stat_t *stat);
+
+/* Com OPEN_FIFO, fifo diz qual. */
+static int64_t linux_fs_openat_unlocked(uint64_t dirfd, uint64_t user_path, uint64_t flags, uint64_t mode,
+                                        linux_object_stat_t *fifo)
 {
     char path[LINUX_PATH_MAX];
     int copied = user_path_at(dirfd, user_path, path);
@@ -1004,26 +1073,39 @@ static int64_t linux_fs_openat_unlocked(uint64_t dirfd, uint64_t user_path, uint
     if (!at.kind && !(flags & O_CREAT)) return -LINUX_ENOENT;
     if (!at.kind && path[strlen(path) - 1] == '/') return -LINUX_EISDIR;
     if (at.kind == KIND_DIRECTORY && (flags & (O_ACCMODE | O_CREAT | O_TRUNC))) return -LINUX_EISDIR;
-    if (at.kind == KIND_FILE && (flags & O_DIRECTORY)) return -LINUX_ENOTDIR;
+    if (at.kind && at.kind != KIND_DIRECTORY && (flags & O_DIRECTORY)) return -LINUX_ENOTDIR;
+    if (at.kind == KIND_FIFO) {
+        linux_stat_t stat;
+        if (!(at.temporary ? stat_tmpfs(at.node, &stat) : stat_inode(at.inode, &stat))) return -LINUX_EIO;
+        *fifo = (linux_object_stat_t){ .device = stat.st_dev, .inode = stat.st_ino, .mode = stat.st_mode,
+                                       .uid = stat.st_uid, .gid = stat.st_gid };
+        notify_path(&at, IN_OPEN);
+        return OPEN_FIFO;
+    }
     if (at.temporary) return open_tmpfs(group, &at, flags, mode);
 
     unsigned int descriptor;
     int index = find_file_slot(group, &descriptor);
     if (index < 0) return -24;
+    int truncated = at.kind == KIND_FILE && (flags & O_TRUNC) && (flags & O_ACCMODE);
     if (!at.kind) {
         error = ext4_create_at(at.parent, leaf_name(&at), creation_mode(group, mode), &at.inode);
         if (error) return error;
+        notify_directory(&at, IN_CREATE, 0);
     }
     linux_file_t *file = new_file(index, &at, flags);
     file->write_errors = ext4_write_errors();
-    if (at.kind != KIND_FILE) return publish_file(group, descriptor, (unsigned int)index);
+    if (at.kind != KIND_FILE) {
+        notify_file(file, IN_OPEN);
+        return publish_file(group, descriptor, (unsigned int)index);
+    }
 
     file_share(file);
     file->stale = 0; /* ainda não leu nada */
     ext4_info_t info;
     if (!ext4_inode_info(at.inode, &info)) error = -LINUX_EIO;
     else if (info.size > FILE_MAX_SIZE) error = -LINUX_ENOMEM;
-    else if ((flags & O_TRUNC) && file->writable) mark_modified(file);
+    else if (truncated) mark_modified(file);
     else if (info.size) {
         int cached = file->writable ? -LINUX_ENOMEM : cache_acquire(at.inode, info.size);
         if (cached >= 0) {
@@ -1035,12 +1117,9 @@ static int64_t linux_fs_openat_unlocked(uint64_t dirfd, uint64_t user_path, uint
     /* Quem lê o mesmo arquivo precisa ver o tamanho zero já. */
     if (file->shared && file->modified) (void)flush_file(file);
     if (flags & O_APPEND) file->position = file->size;
+    notify_file(file, IN_OPEN);
+    if (truncated) notify_file(file, IN_MODIFY);
     return publish_file(group, descriptor, (unsigned int)index);
-}
-
-static int64_t linux_fs_open_unlocked(uint64_t user_path, uint64_t flags, uint64_t mode)
-{
-    return linux_fs_openat((uint64_t)(int64_t)AT_FDCWD, user_path, flags, mode);
 }
 
 
@@ -1329,11 +1408,11 @@ static int64_t linux_fs_getdents64_unlocked(uint64_t fd, uint64_t user_buffer, u
         uint8_t type = 0;
         if (file->tmpfs) {
             found = tmpfs_child(file->tmpfs, &position, name, &kind);
-            type = kind == 1 ? 4 : kind == 2 ? 10 : 8;
+            type = kind == 1 ? 4 : kind == 2 ? 10 : kind == 3 ? 1 : 8;
             inode = position + 1u;
         } else {
             found = ext4_next_entry(file->inode, &position, name, &inode, &type);
-            type = type == 1 ? 8 : type == 2 ? 4 : type == 7 ? 10 : 0; /* DT_* */
+            type = type == 1 ? 8 : type == 2 ? 4 : type == 7 ? 10 : type == 5 ? 1 : 0; /* DT_* */
         }
         if (found < 0) return written ? (int64_t)written : -LINUX_EIO;
         if (!found) return (int64_t)written;
@@ -1399,7 +1478,14 @@ static int64_t linux_fs_access_unlocked(uint64_t dirfd, uint64_t user_path, uint
     if (!at.kind) return -LINUX_ENOENT;
     linux_stat_t stat;
     if (!(at.temporary ? stat_tmpfs(at.node, &stat) : stat_inode(at.inode, &stat))) return -LINUX_EIO;
-    return (mode & 1u) && at.kind == KIND_FILE && !(stat.st_mode & 0111u) ? -LINUX_EACCES : 0;
+    return (mode & 1u) && at.kind != KIND_DIRECTORY && !(stat.st_mode & 0111u) ? -LINUX_EACCES : 0;
+}
+
+/* O evento do inotify para uma mudança de atributos: só uma das datas conta
+ * como acesso ou modificação. */
+static uint32_t attribute_event(unsigned int which)
+{
+    return which == EXT4_SET_ATIME ? IN_ACCESS : which == EXT4_SET_MTIME ? IN_MODIFY : IN_ATTRIB;
 }
 
 /* Muda modo, dono ou datas de um inode (which: EXT4_SET_*). */
@@ -1424,7 +1510,9 @@ static int64_t linux_fs_set_attributes_unlocked(uint64_t dirfd, uint64_t user_pa
         linux_file_t *file = get_file(dirfd);
         if (!file) return linux_fs_fd_valid(dirfd) ? 0 : -LINUX_EBADF;
         if (file->unlinked || file->random_device || !file->path[0]) return 0;
-        return set_attributes(file->tmpfs, file->inode, which, info);
+        int64_t changed = set_attributes(file->tmpfs, file->inode, which, info);
+        if (!changed) notify_file(file, attribute_event(which));
+        return changed;
     }
     char path[LINUX_PATH_MAX];
     int error = user_path_at(dirfd, user_path, path);
@@ -1435,7 +1523,9 @@ static int64_t linux_fs_set_attributes_unlocked(uint64_t dirfd, uint64_t user_pa
     if (error) return error;
     if (!at.kind) return -LINUX_ENOENT;
     if (at.kind == KIND_SYMLINK && which == EXT4_SET_MODE) return -95; /* EOPNOTSUPP */
-    return set_attributes(at.node, at.inode, which, info);
+    int64_t result = set_attributes(at.node, at.inode, which, info);
+    if (!result) notify_path(&at, attribute_event(which));
+    return result;
 }
 
 /* dup e F_DUPFD de arquivos, /dev/null e do console. */
@@ -1592,15 +1682,39 @@ static int last_link(uint32_t inode)
     return ext4_inode_info(inode, &info) && info.links <= 1;
 }
 
+/* O último nome de `at` vai sumir com o inode? */
+static int removes_inode(const resolved_t *at)
+{
+    return at->temporary || at->kind == KIND_DIRECTORY || last_link(at->inode);
+}
+
+static void entry_removed(const resolved_t *at, uint64_t key, uint64_t inode, int gone)
+{
+    if (!gone) return;
+    if (at->kind == KIND_FIFO) linux_fifo_forget(at->temporary ? 2 : 1, inode); /* st_dev */
+    inode_deleted(key);
+}
+
 static int64_t linux_fs_unlink_unlocked(uint64_t dirfd, uint64_t user_path, int directory)
 {
     resolved_t at;
     int error = resolve_entry(dirfd, user_path, &at);
     if (error) return error;
     if (!at.kind) return -LINUX_ENOENT;
-    if (at.temporary) return tmpfs_unlink(at.path, directory);
-    if (at.kind == KIND_FILE && !directory && last_link(at.inode)) forget_inode(at.inode);
-    return ext4_remove_at(at.parent, leaf_name(&at), directory);
+    /* Antes de apagar, enquanto o inode ainda diz quem é. */
+    uint64_t key = watch_key(&at), inode = at.temporary ? tmpfs_inode(at.node) : at.inode;
+    int gone = removes_inode(&at);
+    int64_t result;
+    if (at.temporary) result = tmpfs_unlink(at.path, directory);
+    else {
+        if (at.kind == KIND_FILE && !directory && gone) forget_inode(at.inode);
+        result = ext4_remove_at(at.parent, leaf_name(&at), directory);
+    }
+    if (result) return result;
+    if (!directory) linux_inotify_event(key, IN_ATTRIB, 0, 0, 0); /* st_nlink */
+    entry_removed(&at, key, inode, gone);
+    notify_directory(&at, IN_DELETE | (directory ? IN_ISDIR : 0), 0);
+    return 0;
 }
 
 static int64_t linux_fs_mkdir_unlocked(uint64_t dirfd, uint64_t user_path, uint64_t mode)
@@ -1611,11 +1725,44 @@ static int64_t linux_fs_mkdir_unlocked(uint64_t dirfd, uint64_t user_path, uint6
     if (error) return error == -16 || error == -LINUX_EINVAL || error == -39 ? -LINUX_EEXIST : error;
     if (at.kind) return -LINUX_EEXIST;
     if (group >= MAIOS_TASK_LIMIT) return -LINUX_EIO;
-    if (at.temporary) {
-        int64_t node = tmpfs_create(at.path, 1, 0, creation_mode(group, mode));
-        return node < 0 ? node : 0;
-    }
-    return ext4_mkdir_at(at.parent, leaf_name(&at), creation_mode(group, mode));
+    int64_t result = at.temporary ? tmpfs_create(at.path, 1, 0, creation_mode(group, mode))
+                                  : ext4_mkdir_at(at.parent, leaf_name(&at), creation_mode(group, mode));
+    if (result < 0) return result;
+    notify_directory(&at, IN_CREATE | IN_ISDIR, 0);
+    return 0;
+}
+
+static int64_t linux_fs_mknod_unlocked(uint64_t dirfd, uint64_t user_path, uint64_t mode)
+{
+    resolved_t at;
+    unsigned int group = files_group();
+    uint64_t type = mode & 0170000u;
+    if (type && type != 0100000 && type != 0010000 && type != 0020000 && type != 0060000 &&
+        type != 0140000 && type != 0040000) return -LINUX_EINVAL;
+    int error = resolve_entry(dirfd, user_path, &at);
+    if (error) return error == -16 || error == -LINUX_EINVAL || error == -39 ? -LINUX_EEXIST : error;
+    if (at.kind) return -LINUX_EEXIST;
+    if (type && type != 0100000 && type != 0010000) return -1; /* EPERM: sem dispositivos nem sockets */
+    if (group >= MAIOS_TASK_LIMIT) return -LINUX_EIO;
+    uint16_t permissions = creation_mode(group, mode);
+    int64_t result;
+    if (at.temporary) result = tmpfs_create(at.path, 0, 0, (uint16_t)(type == 0010000 ? type | permissions : permissions));
+    else if (type == 0010000) result = ext4_fifo_at(at.parent, leaf_name(&at), permissions);
+    else result = ext4_create_at(at.parent, leaf_name(&at), permissions, &at.inode);
+    if (result < 0) return result;
+    notify_directory(&at, IN_CREATE, 0);
+    return 0;
+}
+
+static int64_t linux_fs_watch_key_unlocked(uint64_t user_path, int follow, int only_directory, uint64_t *key)
+{
+    resolved_t at;
+    int error = resolve_user((uint64_t)(int64_t)AT_FDCWD, user_path, follow, &at);
+    if (error) return error;
+    if (!at.kind) return -LINUX_ENOENT;
+    if (only_directory && at.kind != KIND_DIRECTORY) return -LINUX_ENOTDIR;
+    *key = watch_key(&at);
+    return 0;
 }
 
 static int64_t linux_fs_symlink_unlocked(uint64_t user_target, uint64_t dirfd, uint64_t user_path)
@@ -1628,8 +1775,11 @@ static int64_t linux_fs_symlink_unlocked(uint64_t user_target, uint64_t dirfd, u
     error = resolve_entry(dirfd, user_path, &at);
     if (error) return error;
     if (at.kind) return -LINUX_EEXIST;
-    if (at.temporary) { int64_t node = tmpfs_create(at.path, 0, target, 0); return node < 0 ? node : 0; }
-    return ext4_symlink_at(at.parent, leaf_name(&at), target);
+    int64_t result = at.temporary ? tmpfs_create(at.path, 0, target, 0)
+                                  : ext4_symlink_at(at.parent, leaf_name(&at), target);
+    if (result < 0) return result;
+    notify_directory(&at, IN_CREATE, 0);
+    return 0;
 }
 
 static int64_t linux_fs_link_unlocked(uint64_t old_dirfd, uint64_t old_user_path,
@@ -1643,7 +1793,11 @@ static int64_t linux_fs_link_unlocked(uint64_t old_dirfd, uint64_t old_user_path
     if (target.kind) return -LINUX_EEXIST;
     if (source.temporary != target.temporary) return -LINUX_EXDEV;
     if (source.kind == KIND_DIRECTORY || source.temporary) return -1; /* EPERM: o tmpfs não tem */
-    return ext4_link_at(source.inode, target.parent, leaf_name(&target));
+    int64_t result = ext4_link_at(source.inode, target.parent, leaf_name(&target));
+    if (result) return result;
+    linux_inotify_event(watch_key(&source), IN_ATTRIB, 0, 0, 0);
+    notify_directory(&target, IN_CREATE, 0);
+    return 0;
 }
 
 /* Um diretório mudou de nome: corrige os caminhos guardados que passam por ele. */
@@ -1672,15 +1826,33 @@ static int64_t linux_fs_rename_unlocked(uint64_t old_dirfd, uint64_t old_user_pa
     if (source.kind == KIND_DIRECTORY && strncmp(target.path, source.path, length) == 0 &&
         target.path[length] == '/') return -LINUX_EINVAL;
     int64_t result;
+    uint64_t source_key = watch_key(&source), target_key = watch_key(&target);
+    uint64_t target_inode = !target.kind ? 0 : target.temporary ? tmpfs_inode(target.node) : target.inode;
+    int target_gone = target.kind && removes_inode(&target);
     if (source.temporary) result = tmpfs_rename(source.path, target.path);
     else {
         if (target.kind == KIND_FILE && source.kind != KIND_DIRECTORY &&
             target.inode != source.inode && last_link(target.inode)) forget_inode(target.inode);
         result = ext4_rename_at(source.parent, leaf_name(&source), target.parent, leaf_name(&target));
     }
-    if (!result && source.kind == KIND_DIRECTORY) {
+    if (result || source_key == target_key) return result; /* dois nomes do mesmo inode: nada muda */
+    static uint32_t cookie;
+    uint32_t kind = source.kind == KIND_DIRECTORY ? IN_ISDIR : 0;
+    if (!++cookie) ++cookie;
+    notify_directory(&source, IN_MOVED_FROM | kind, cookie);
+    notify_directory(&target, IN_MOVED_TO | kind, cookie);
+    linux_inotify_event(target_key, IN_ATTRIB, 0, 0, 0);
+    linux_inotify_event(source_key, IN_MOVE_SELF, 0, 0, 0);
+    entry_removed(&target, target_key, target_inode, target_gone);
+    /* Os arquivos abertos passam a avisar com o nome novo. */
+    for (size_t i = 0; i < FILE_OBJECT_COUNT; ++i)
+        if (files[i].used && files[i].watch_self == source_key && !strcmp(files[i].path, source.path)) {
+            strcpy(files[i].path, target.path);
+            files[i].watch_parent = parent_watch_key(&target);
+        }
+    if (source.kind == KIND_DIRECTORY) {
         for (size_t i = 0; i < FILE_OBJECT_COUNT; ++i)
-            if (files[i].used && files[i].directory) rename_prefix(files[i].path, source.path, target.path);
+            if (files[i].used) rename_prefix(files[i].path, source.path, target.path);
         for (size_t i = 0; i < MAIOS_TASK_LIMIT; ++i)
             if (working_directories[i][0]) rename_prefix(working_directories[i], source.path, target.path);
     }
@@ -1838,18 +2010,16 @@ void linux_fs_set_executable_path(const char *path)
 
 int64_t linux_fs_open(uint64_t user_path, uint64_t flags, uint64_t mode)
 {
-    fs_lock_enter();
-    int64_t result = linux_fs_open_unlocked(user_path, flags, mode);
-    fs_lock_leave();
-    return result;
+    return linux_fs_openat((uint64_t)(int64_t)AT_FDCWD, user_path, flags, mode);
 }
 
 int64_t linux_fs_openat(uint64_t dirfd, uint64_t user_path, uint64_t flags, uint64_t mode)
 {
     fs_lock_enter();
-    int64_t result = linux_fs_openat_unlocked(dirfd, user_path, flags, mode);
+    linux_object_stat_t fifo;
+    int64_t result = linux_fs_openat_unlocked(dirfd, user_path, flags, mode, &fifo);
     fs_lock_leave();
-    return result;
+    return result == OPEN_FIFO ? linux_socket_open_fifo(&fifo, flags) : result;
 }
 
 int64_t linux_fs_close(uint64_t fd)
@@ -1896,6 +2066,7 @@ int64_t linux_fs_read(uint64_t fd, uint64_t user_buffer, uint64_t count, uint64_
 {
     fs_lock_enter();
     int64_t result = linux_fs_read_unlocked(fd, user_buffer, count, offset, positional);
+    if (result > 0) notify_file(get_file(fd), IN_ACCESS);
     fs_lock_leave();
     return result;
 }
@@ -1904,6 +2075,7 @@ int64_t linux_fs_write(uint64_t fd, uint64_t user_buffer, uint64_t count, uint64
 {
     fs_lock_enter();
     int64_t result = linux_fs_write_unlocked(fd, user_buffer, count, offset, positional);
+    if (result > 0) notify_file(get_file(fd), IN_MODIFY);
     fs_lock_leave();
     return result;
 }
@@ -1936,6 +2108,7 @@ int64_t linux_fs_getdents64(uint64_t fd, uint64_t user_buffer, uint64_t count)
 {
     fs_lock_enter();
     int64_t result = linux_fs_getdents64_unlocked(fd, user_buffer, count);
+    if (result >= 0) notify_file(get_file(fd), IN_ACCESS);
     fs_lock_leave();
     return result;
 }
@@ -1998,6 +2171,7 @@ int64_t linux_fs_ftruncate(uint64_t fd, int64_t length)
 {
     fs_lock_enter();
     int64_t result = linux_fs_ftruncate_unlocked(fd, length);
+    if (!result) notify_file(get_file(fd), IN_MODIFY);
     fs_lock_leave();
     return result;
 }
@@ -2030,6 +2204,22 @@ int64_t linux_fs_mkdir(uint64_t dirfd, uint64_t user_path, uint64_t mode)
 {
     fs_lock_enter();
     int64_t result = linux_fs_mkdir_unlocked(dirfd, user_path, mode);
+    fs_lock_leave();
+    return result;
+}
+
+int64_t linux_fs_mknod(uint64_t dirfd, uint64_t user_path, uint64_t mode)
+{
+    fs_lock_enter();
+    int64_t result = linux_fs_mknod_unlocked(dirfd, user_path, mode);
+    fs_lock_leave();
+    return result;
+}
+
+int64_t linux_fs_watch_key(uint64_t user_path, int follow, int only_directory, uint64_t *key)
+{
+    fs_lock_enter();
+    int64_t result = linux_fs_watch_key_unlocked(user_path, follow, only_directory, key);
     fs_lock_leave();
     return result;
 }
