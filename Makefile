@@ -341,13 +341,13 @@ test: $(HOST_TESTS)
 boot-test: grub-iso
 	tools/tests/boot_test.sh $(GRUB_ISO)
 
-# Roda tools/tests/guest/signals.c dentro do maiOS e testa o Ctrl+C pela serial.
-build/tests/guest-signals: tools/tests/guest/signals.c
+# Roda tools/tests/guest/*.c dentro do maiOS e testa o Ctrl+C pela serial.
+build/tests/guest-%: tools/tests/guest/%.c
 	@mkdir -p $(dir $@)
 	$(CC) -O1 -Wall -Wextra -Wno-infinite-recursion -static-pie -fPIE $< -o $@
 
-guest-test: grub-iso build/tests/guest-signals
-	python3 tools/tests/guest_test.py $(GRUB_ISO) build/tests/guest-signals
+guest-test: grub-iso build/tests/guest-signals build/tests/guest-files
+	python3 tools/tests/guest_test.py $(GRUB_ISO) build/tests/guest-signals build/tests/guest-files
 
 clean:
 	rm -rf $(OBJ_DIR) build/bearssl

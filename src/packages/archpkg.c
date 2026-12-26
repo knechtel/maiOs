@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include "archpkg.h"
 #include "ext4.h"
+#include "ext4_inode.h"
 #include "zstd.h"
 
 #define TAR_BLOCK 512u
@@ -433,6 +434,15 @@ static int pax_parse(const uint8_t *data, uint32_t length, char *path,
     return at == length;
 }
 
+/* Modo, dono e data que o pacote dá a um arquivo ou diretório. */
+static void apply_attributes(const char *path, const uint8_t *header)
+{
+    int valid = 1;
+    uint32_t mode = tar_octal(header + 100, 8, &valid), uid = tar_octal(header + 108, 8, &valid);
+    uint32_t gid = tar_octal(header + 116, 8, &valid), time = tar_octal(header + 136, 12, &valid);
+    if (valid) (void)ext4_set_attributes(path, (uint16_t)(mode & 07777u), uid, gid, time);
+}
+
 int archpkg_install_tar(const char *archive_path)
 {
     last_error = ARCHPKG_ERROR_TAR_FORMAT;
@@ -555,6 +565,7 @@ int archpkg_install_tar(const char *archive_path)
             if (!ensure_directory(path) || !manifest_add('d', path)) {
                 last_error = ARCHPKG_ERROR_TAR_FILESYSTEM; result = 0; break;
             }
+            apply_attributes(".", header); /* ensure_directory entrou nele */
             entry_installed(&installed_entries);
         } else if (type == '2' || type == '1' || type == '0' || type == 0) {
             if (path[0] == '.' && path[1] == 0) { cursor = payload + ((size + 511u) & ~511u); continue; }
@@ -639,6 +650,7 @@ int archpkg_install_tar(const char *archive_path)
                     last_error = ARCHPKG_ERROR_TAR_FILESYSTEM; result = 0;
                 }
                 if (!result) break;
+                apply_attributes(leaf, header);
                 if (!manifest_add('f', path)) {
                     last_error = ARCHPKG_ERROR_MANIFEST; result = 0; break;
                 }

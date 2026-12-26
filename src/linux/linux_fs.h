@@ -2,6 +2,13 @@
 #define MAIOS_LINUX_FS_H
 
 #include <stdint.h>
+#include "ext4_inode.h"
+
+/* Arquivo a executar: inode do ext4 ou nó do tmpfs (node != 0). */
+typedef struct { uint32_t inode, node; } linux_exec_file_t;
+/* Acha um executável pelo caminho (relativo ao diretório do processo) e confere
+ * a permissão de execução. 0 ou -errno. */
+int linux_fs_exec_lookup(const char *path, linux_exec_file_t *file);
 
 void linux_fs_process_reset(void);
 void linux_fs_process_fork(unsigned int parent, unsigned int child);
@@ -26,9 +33,19 @@ int64_t linux_fs_fstat(uint64_t fd, uint64_t user_stat);
 /* statfs (is_fd 0, target is a user path) and fstatfs (is_fd 1). */
 int64_t linux_fs_statfs(uint64_t target, int is_fd, uint64_t user_buffer);
 int64_t linux_fs_getdents64(uint64_t fd, uint64_t user_buffer, uint64_t count);
-int64_t linux_fs_stat_path(uint64_t user_path, uint64_t user_stat);
-int64_t linux_fs_statx_path(uint64_t user_path, uint64_t user_statx);
-int64_t linux_fs_access(uint64_t user_path);
+/* dirfd: AT_FDCWD (-100) ou um diretório aberto. Dispositivos e arquivos gerados
+ * (/dev, /proc) devolvem -38: abra-os e use fstat. */
+int64_t linux_fs_stat_path(uint64_t dirfd, uint64_t user_path, int follow, uint64_t user_stat);
+int64_t linux_fs_access(uint64_t dirfd, uint64_t user_path, uint64_t mode, int follow);
+/* Converte, no próprio buffer do usuário (256 bytes), um struct stat em statx. */
+int64_t linux_fs_stat_to_statx(uint64_t user_buffer);
+/* chmod, chown e utimens: campos de info em which (EXT4_SET_*). user_path 0 age
+ * no descritor dirfd. */
+int64_t linux_fs_set_attributes(uint64_t dirfd, uint64_t user_path, int follow, unsigned int which,
+                                const ext4_info_t *info);
+int64_t linux_fs_umask(uint64_t mask);
+/* Põe o diretório do processo como diretório atual do ext4 (para o kernel). */
+void linux_fs_export_directory(void);
 int64_t linux_fs_fcntl(uint64_t fd, uint64_t command, uint64_t argument);
 int64_t linux_fs_fsync(uint64_t fd);
 /* Grava todos os arquivos abertos e torna o disco durável; 0 se algo falhou. */
@@ -45,13 +62,16 @@ int64_t linux_fs_map_file(uint64_t fd, uint64_t file_offset,
  * path), or a negative errno. */
 int64_t linux_fs_map_file_cow(uint64_t fd, uint64_t file_offset, uint64_t user_address,
                               uint64_t length, int writable);
-int64_t linux_fs_unlink(uint64_t user_path, int directory);
-int64_t linux_fs_mkdir(uint64_t user_path);
-int64_t linux_fs_symlink(uint64_t user_target, uint64_t user_path);
-int64_t linux_fs_rename(uint64_t old_path, uint64_t new_path);
-int64_t linux_fs_readlink(uint64_t user_path, uint64_t user_buffer,
-                          uint64_t count);
-int64_t linux_fs_chdir(uint64_t user_path);
+int64_t linux_fs_unlink(uint64_t dirfd, uint64_t user_path, int directory);
+int64_t linux_fs_mkdir(uint64_t dirfd, uint64_t user_path, uint64_t mode);
+int64_t linux_fs_symlink(uint64_t user_target, uint64_t dirfd, uint64_t user_path);
+int64_t linux_fs_link(uint64_t old_dirfd, uint64_t old_path, uint64_t new_dirfd, uint64_t new_path,
+                      int follow);
+int64_t linux_fs_rename(uint64_t old_dirfd, uint64_t old_path, uint64_t new_dirfd, uint64_t new_path,
+                        uint64_t flags);
+int64_t linux_fs_readlink(uint64_t dirfd, uint64_t user_path, uint64_t user_buffer, uint64_t count);
+/* user_path 0: fchdir(dirfd). */
+int64_t linux_fs_chdir(uint64_t dirfd, uint64_t user_path);
 int64_t linux_fs_getcwd(uint64_t user_buffer, uint64_t size);
 
 #endif

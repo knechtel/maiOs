@@ -17,7 +17,8 @@
  * int64_t give a node handle or 0 on success and a negative Linux errno on
  * failure. */
 
-#define TMPFS_PATH_CAPACITY 128u
+#define TMPFS_PATH_CAPACITY 512u
+#define TMPFS_NAME_MAX 255u
 
 /* Forgets every file without freeing pages. Called when a Linux session ends,
  * because memory_reset_user() reclaims the whole user page pool, including
@@ -30,7 +31,7 @@ void tmpfs_reset(void);
 int tmpfs_canonical(const char *path, char canonical[TMPFS_PATH_CAPACITY]);
 
 int64_t tmpfs_lookup(const char *canonical, int follow_symlinks);
-int64_t tmpfs_create(const char *canonical, int directory, const char *symlink_target);
+int64_t tmpfs_create(const char *canonical, int directory, const char *symlink_target, uint16_t mode);
 int64_t tmpfs_unlink(const char *canonical, int directory);
 int64_t tmpfs_rename(const char *old_canonical, const char *new_canonical);
 int64_t tmpfs_readlink(const char *canonical, char *buffer, size_t capacity);
@@ -46,8 +47,18 @@ void tmpfs_unref(unsigned int node);
 void tmpfs_load(unsigned int node, uint32_t offset, uint8_t *data, size_t size);
 int64_t tmpfs_store(unsigned int node, uint32_t offset, const uint8_t *data, size_t size);
 int64_t tmpfs_truncate(unsigned int node, uint32_t size);
-/* Copies the name of the index-th child of a directory. Returns 1 when the
- * entry exists, 0 past the end. */
-int tmpfs_child(unsigned int directory, uint32_t index, char name[64], int *is_directory);
+/* Next child of a directory from *position on ("." and ".." included). The
+ * position stays valid when other children are removed. kind: 0 file, 1
+ * directory, 2 symlink. Returns 1 when there is one, 0 at the end. */
+int tmpfs_child(unsigned int directory, uint32_t *position, char name[TMPFS_NAME_MAX + 1], int *kind);
+
+typedef struct {
+    uint64_t inode;
+    uint32_t size, uid, gid, atime, mtime, ctime;
+    uint16_t mode, links; /* mode includes the file type */
+} tmpfs_info_t;
+int tmpfs_info(unsigned int node, tmpfs_info_t *info);
+/* which: EXT4_SET_* (ext4_inode.h). */
+int tmpfs_set(unsigned int node, unsigned int which, const tmpfs_info_t *info);
 
 #endif

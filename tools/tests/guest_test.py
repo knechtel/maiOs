@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Roda programas de teste DENTRO do maiOS, comandado pela serial.
 
-uso: guest_test.py ISO PROGRAMA
+uso: guest_test.py ISO SIGNALS FILES
 
 Sobe a ISO no QEMU com um disco vazio (não toca em images/), cria a conta, sai do
-desktop para o console de texto, roda PROGRAMA (tools/tests/guest/signals.c) e confere também o
-Ctrl+C digitado no terminal.
+desktop para o console de texto, roda os programas de tools/tests/guest e confere também o
+Ctrl+C digitado no terminal. No fim, passa o e2fsck no disco usado.
 """
 import os
 import re
@@ -98,6 +98,12 @@ def scenario(guest):
     failed = result.group(1) != b"0"
     guest.expect("maiOs:.*# ")
 
+    guest.send("run files\n")
+    result = guest.expect(r"ARQUIVOS: (\d+) falhas em (\d+) verificacoes", 240)
+    print(result.group().decode())
+    failed |= result.group(1) != b"0"
+    guest.expect("maiOs:.*# ")
+
     # Ctrl+C num programa que calcula, num que dorme e num que lê o teclado.
     for mode in ("spin", "sleep", "read"):
         guest.send(f"run /signals {mode}\n")
@@ -148,7 +154,7 @@ def scenario(guest):
 
 
 def main():
-    iso, program = sys.argv[1:3]
+    iso, signals, files = sys.argv[1:4]
     with tempfile.TemporaryDirectory() as work:
         disk = os.path.join(work, "disk.img")
         with open(disk, "wb") as image:
@@ -156,8 +162,9 @@ def main():
         subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-b", "1024", "-O",
                         "^has_journal,^metadata_csum,^64bit,^extent,^flex_bg,^dir_index", disk],
                        check=True)
-        subprocess.run(["debugfs", "-w", "-R", f"write {program} signals", disk],
-                       check=True, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        for program, name in ((signals, "signals"), (files, "files")):
+            subprocess.run(["debugfs", "-w", "-R", f"write {program} {name}", disk],
+                           check=True, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
         guest = Guest(iso, disk, work)
         try:
             failed = scenario(guest)
@@ -166,6 +173,11 @@ def main():
             failed = True
         finally:
             guest.close()
+        # Sem journal, o disco precisa estar íntegro assim que o prompt volta.
+        check = subprocess.run(["e2fsck", "-fn", disk], capture_output=True, text=True)
+        if check.returncode:
+            print("e2fsck encontrou erros:\n" + check.stdout)
+            failed = True
         if failed:
             print("--- serial ---")
             print(guest.log.decode("utf-8", "replace")[-12000:])

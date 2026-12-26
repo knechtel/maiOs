@@ -59,6 +59,9 @@ unsigned int task_count(void);
 uint64_t scheduler_ticks(void);
 /* Nanossegundos desde o início do escalonador (TSC; mesma base dos ticks). */
 uint64_t scheduler_time_ns(void);
+/* Ticks de CPU gastos por cada processo Linux (índice pid - 1). */
+extern uint32_t process_cpu_ticks[MAIOS_TASK_LIMIT];
+extern uint32_t linux_process_pids[MAIOS_TASK_LIMIT];
 uint64_t *scheduler_tick(uint64_t *saved_stack, uint64_t hardware_irq);
 void scheduler_init(void);
 /* Carrega a IDT do kernel na CPU atual (BSP ou AP). */

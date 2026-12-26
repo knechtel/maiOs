@@ -22,6 +22,7 @@ typedef struct {
 int memory_init(const memory_range_t *ranges, unsigned int count);
 /* Bytes of RAM available for pages after the kernel image. */
 uint64_t memory_usable_bytes(void);
+uint64_t memory_free_bytes(void);
 uint64_t memory_alloc_page(void);
 void memory_free_page(uint64_t physical_address);
 uint64_t memory_checkpoint(void);

@@ -36,6 +36,7 @@ typedef struct {
 } task_t;
 
 static task_t tasks[MAIOS_TASK_LIMIT];
+uint32_t process_cpu_ticks[MAIOS_TASK_LIMIT];
 static uint8_t slot_held[MAIOS_TASK_LIMIT];
 static uint8_t linux_file_groups[MAIOS_TASK_LIMIT];
 static uint8_t linux_file_group_refs[MAIOS_TASK_LIMIT];
@@ -808,7 +809,11 @@ uint64_t *scheduler_tick(uint64_t *saved_stack, uint64_t hardware_irq)
         if (!tsc_per_tick && cpu->index == 0)
             __atomic_add_fetch(&timer_ticks, 1, __ATOMIC_RELAXED);
         uint64_t now = scheduler_ticks();
-        if (cpu->current_task < MAIOS_TASK_LIMIT && !was_halted) ++cpu->busy_ticks;
+        if (cpu->current_task < MAIOS_TASK_LIMIT && !was_halted) {
+            ++cpu->busy_ticks;
+            uint32_t pid = linux_process_pids[cpu->current_task];
+            if (pid) __atomic_add_fetch(&process_cpu_ticks[pid - 1u], 1, __ATOMIC_RELAXED);
+        }
         else ++cpu->idle_ticks;
         timer_eoi();
         if (!kernel_lock_try_acquire()) return saved_stack;

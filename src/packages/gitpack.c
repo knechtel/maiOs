@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "ext4.h"
+#include "ext4_inode.h"
 #include "bearssl.h"
 #include "gitpack.h"
 
@@ -590,6 +591,7 @@ static int checkout_tree(const uint8_t tree_oid[20],uint8_t depth)
             ext4_writer_t writer={0};
             if(blob_size&&!writer_append(&writer,object_data,blob_size)){(void)ext4_write_finish(writer.length);return 0;}
             if(!writer_finish(&writer))return 0;
+            if(entry->mode==0100755u&&!ext4_set_attributes(entry->name,0755,0,0,0))return 0;
         }
     }
     return 1;

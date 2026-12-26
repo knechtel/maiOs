@@ -25,6 +25,7 @@ extern void maios_debug_write(const char *text, size_t length);
 
 #define LINUX_ENOSYS 38
 #define LINUX_EBADF 9
+#define LINUX_AT_FDCWD ((uint64_t)(int64_t)-100)
 #define LINUX_EXIT_SENTINEL ((int64_t)0x8000000000000000ull)
 /* Volta ao usuário pelos campos iret_* e fpu da área de syscall (boot.s). */
 #define LINUX_IRET_SENTINEL ((int64_t)0x8000000000000001ull)
@@ -88,10 +89,10 @@ static uint32_t linux_root_exit_code;
 static linux_process_t linux_processes[MAIOS_TASK_LIMIT];
 static uint8_t linux_wait_keys[MAIOS_TASK_LIMIT];
 static volatile uint64_t linux_wait_generations[MAIOS_TASK_LIMIT];
-static uint32_t linux_process_pids[MAIOS_TASK_LIMIT];
+uint32_t linux_process_pids[MAIOS_TASK_LIMIT];
+static uint32_t linux_children_ticks[MAIOS_TASK_LIMIT]; /* CPU dos filhos já recolhidos */
 static unsigned int linux_lifecycle_trace_count;
 static unsigned int linux_wait_trace_count;
-static unsigned int linux_enosys_trace_count;
 static unsigned int linux_clone_trace_count;
 static unsigned int linux_resource_path_trace_count;
 typedef struct {
@@ -621,6 +622,16 @@ static int64_t linux_fstat(uint64_t fd, uint64_t user_stat)
 {
     if (linux_pty_fd_valid(fd)) return linux_pty_fstat(fd, user_stat);
     if (linux_memfd_fd_valid(fd)) return linux_memfd_fstat(fd, user_stat);
+    if (linux_socket_fd_valid(fd) || eventfd_index(fd) >= 0 || epoll_index(fd) >= 0) {
+        uint64_t stat[18] = {0}; /* struct stat do x86-64 */
+        int socket = linux_socket_fd_valid(fd);
+        stat[0] = 3;
+        stat[1] = socket ? linux_socket_inode(fd) : 0x7fe00000u + fd;
+        stat[2] = 1;
+        stat[3] = !socket ? 0600u : linux_socket_is_pipe(fd) ? 0010600u : 0140777u; /* st_mode */
+        stat[7] = 4096;
+        return memory_copy_to_user(user_stat, stat, sizeof(stat)) ? 0 : -14;
+    }
     return linux_fs_fstat(fd, user_stat);
 }
 
@@ -977,6 +988,9 @@ void linux_process_set_address_space(uint64_t address_space)
 /* Libera um filho já encerrado: slot, pid e espaço de endereçamento. */
 static void linux_reap_child(unsigned int slot)
 {
+    uint32_t parent = linux_processes[slot].parent_pid;
+    if (parent && parent <= MAIOS_TASK_LIMIT)
+        linux_children_ticks[parent - 1u] += process_cpu_ticks[slot] + linux_children_ticks[slot];
     uint64_t child_space = linux_processes[slot].address_space;
     linux_processes[slot] = (linux_process_t){0};
     syscall_cpus[slot].kernel_rsp = 0;
@@ -1050,6 +1064,7 @@ static int64_t linux_fork_process(uint64_t *saved_registers, uint64_t child_stac
         .vfork_active = wait_for_exec != 0
     };
     linux_process_pids[child_task] = child_task + 1;
+    process_cpu_ticks[child_task] = linux_children_ticks[child_task] = 0;
     linux_alarms[child_task].deadline = linux_alarms[child_task].interval = 0;
     linux_job_fork(linux_processes[child_task].parent_pid, (uint32_t)child_task + 1u);
     linux_signal_fork(parent_task, (unsigned int)child_task, clear_handlers);
@@ -1125,6 +1140,14 @@ void linux_process_job_event(uint32_t pid, uint32_t number)
 /* requested como em waitpid: um pid, -1 (qualquer filho) ou -grupo; o grupo 1,
  * que se confundiria com -1, tem um valor próprio. */
 #define LINUX_WAIT_GROUP_ONE INT64_MIN
+/* struct rusage: só o tempo de CPU, todo ele como tempo de usuário. */
+static void linux_fill_usage(uint64_t usage[18], uint32_t ticks)
+{
+    for (unsigned int i = 0; i < 18; ++i) usage[i] = 0;
+    usage[0] = ticks / SCHEDULER_HZ;
+    usage[1] = ticks % SCHEDULER_HZ * (1000000u / SCHEDULER_HZ);
+}
+
 static int64_t linux_wait_child(int64_t requested, uint64_t result_address,
                                 uint64_t options, uint64_t usage_address, int waitid)
 {
@@ -1166,7 +1189,8 @@ static int64_t linux_wait_child(int64_t requested, uint64_t result_address,
                 info[2] = status == 0xffffu ? 6 : 5;
                 info[6] = status == 0xffffu ? LINUX_SIGCONT : status >> 8;
             }
-            uint8_t usage[144] = {0};
+            uint64_t usage[18];
+            linux_fill_usage(usage, process_cpu_ticks[i] + linux_children_ticks[i]);
             if ((result_address && !memory_copy_to_user(result_address,
                     waitid ? (const void *)info : (const void *)&status,
                     waitid ? sizeof(info) : sizeof(status))) ||
@@ -1551,16 +1575,141 @@ void linux_report_kernel_exception(uint64_t vector, uint64_t error, uint64_t rip
 typedef struct { char fields[6][65]; } linux_utsname_t;
 
 /* 0 se o caminho (relativo a dirfd, como no *at) existe; senão o erro do open. */
-static int64_t linux_path_exists(uint64_t dirfd, uint64_t user_path)
+static int64_t linux_close_any(uint64_t fd);
+
+/* /dev/fd/N, /proc/self/fd/N e /dev/std*: devolve N, ou -1. */
+static int64_t linux_fd_path(uint64_t user_path)
 {
+    static const struct { const char *text; int fd; } names[] = {
+        { "/dev/stdin", 0 }, { "/dev/stdout", 1 }, { "/dev/stderr", 2 },
+        { "/dev/fd/", -1 }, { "/proc/self/fd/", -1 } };
+    char path[32];
+    size_t length = 0;
+    for (; length < sizeof(path); ++length) {
+        if (!memory_copy_from_user(&path[length], user_path + length, 1)) return -1;
+        if (!path[length]) break;
+    }
+    if (length == sizeof(path)) return -1;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        size_t n = 0;
+        while (names[i].text[n] && names[i].text[n] == path[n]) ++n;
+        if (names[i].text[n]) continue;
+        if (names[i].fd >= 0) return path[n] ? -1 : names[i].fd;
+        if (!path[n]) return -1;
+        int64_t fd = 0;
+        for (; path[n]; ++n) {
+            if (path[n] < '0' || path[n] > '9' || fd > 1024) return -1;
+            fd = fd * 10 + (path[n] - '0');
+        }
+        return linux_fd_valid((uint64_t)fd) ? fd : -1;
+    }
+    return -1;
+}
+
+static int64_t linux_duplicate_any(uint64_t fd)
+{
+    if (linux_memfd_fd_valid(fd)) return linux_memfd_dup_min(fd, 0);
+    if (linux_socket_fd_valid(fd)) return linux_socket_dup_min(fd, 64);
+    if (linux_pty_fd_valid(fd)) return linux_pty_dup_min(fd, 35);
+    if (eventfd_index(fd) >= 0) return eventfd_dup_min(fd, 0);
+    return linux_fs_fcntl(fd, 0, 0); /* F_DUPFD */
+}
+
+static int64_t linux_open(uint64_t dirfd, uint64_t user_path, uint64_t flags, uint64_t mode)
+{
+    int64_t fd = linux_fd_path(user_path);
+    /* linux_memfd_reopen trata os memfds, que podem ser reabertos só para leitura. */
+    if (fd >= 0 && !linux_memfd_fd_valid((uint64_t)fd)) return linux_duplicate_any((uint64_t)fd);
+    return linux_fs_openat(dirfd, user_path, flags, mode);
+}
+
+/* fstatat: flags AT_SYMLINK_NOFOLLOW 0x100 e AT_EMPTY_PATH 0x1000. */
+static int64_t linux_stat_at(uint64_t dirfd, uint64_t user_path, uint64_t flags, uint64_t user_stat)
+{
+    if (flags & 0x1000u) {
+        char first = 0;
+        if (user_path && !memory_copy_from_user(&first, user_path, 1)) return -14;
+        if (!first) return linux_fstat(dirfd, user_stat);
+    }
+    int64_t same = linux_fd_path(user_path);
+    if (same >= 0) return linux_fstat((uint64_t)same, user_stat);
+    int64_t result = linux_fs_stat_path(dirfd, user_path, !(flags & 0x100u), user_stat);
+    if (result != -LINUX_ENOSYS) return result;
+    int64_t fd = linux_fs_openat(dirfd, user_path, 0, 0); /* dispositivo ou arquivo gerado */
+    if (fd < 0) return fd;
+    result = linux_fstat((uint64_t)fd, user_stat);
+    (void)linux_close_any((uint64_t)fd);
+    return result;
+}
+
+static int64_t linux_access_at(uint64_t dirfd, uint64_t user_path, uint64_t mode, uint64_t flags)
+{
+    if ((mode & ~7ull) || (flags & ~0x1300ull)) return -22;
+    if (linux_pty_path_is_virtual(user_path) || linux_fd_path(user_path) >= 0) return 0;
+    int64_t result = linux_fs_access(dirfd, user_path, mode, !(flags & 0x100u));
+    if (result != -LINUX_ENOSYS) return result;
     int64_t fd = linux_fs_openat(dirfd, user_path, 0, 0);
-    return fd < 0 ? fd : linux_fs_close((uint64_t)fd);
+    if (fd < 0) return fd;
+    (void)linux_close_any((uint64_t)fd);
+    return mode & 1u ? -13 : 0;
+}
+
+/* chmod/chown/utimens em qualquer descritor: só arquivos guardam atributos. */
+static int64_t linux_set_attributes(uint64_t dirfd, uint64_t user_path, int follow,
+                                    unsigned int which, const ext4_info_t *info)
+{
+    if (user_path ? linux_pty_path_is_virtual(user_path)
+                  : linux_fd_valid(dirfd) && !linux_fs_fd_valid(dirfd)) return 0;
+    return linux_fs_set_attributes(dirfd, user_path, follow, which, info);
+}
+
+static int64_t linux_change_owner(uint64_t dirfd, uint64_t user_path, int follow,
+                                  uint64_t uid, uint64_t gid)
+{
+    ext4_info_t info = { .uid = (uint32_t)uid, .gid = (uint32_t)gid };
+    unsigned int which = ((uint32_t)uid != UINT32_MAX ? EXT4_SET_UID : 0u) |
+                         ((uint32_t)gid != UINT32_MAX ? EXT4_SET_GID : 0u);
+    return linux_set_attributes(dirfd, user_path, follow, which, &info);
+}
+
+/* times: dois {segundos, fração}; divisor é o de tv_nsec ou tv_usec. */
+static int64_t linux_set_times(uint64_t dirfd, uint64_t user_path, uint64_t user_times,
+                               int follow, int64_t limit)
+{
+    const int64_t utime_now = 0x3fffffff, utime_omit = 0x3ffffffe;
+    int64_t times[4] = { 0, utime_now, 0, utime_now };
+    if (user_times && !memory_copy_from_user(times, user_times, sizeof(times))) return -14;
+    uint32_t values[2], now = ext4_time();
+    unsigned int which = 0;
+    for (unsigned int i = 0; i < 2; ++i) {
+        int64_t seconds = times[2 * i], fraction = times[2 * i + 1];
+        int special = !user_times || limit == 1000000000;
+        if (special && fraction == utime_omit) continue;
+        which |= i ? EXT4_SET_MTIME : EXT4_SET_ATIME;
+        if (special && fraction == utime_now) { values[i] = now; continue; }
+        if (fraction < 0 || fraction >= limit) return -22;
+        values[i] = seconds < 0 ? 0 : seconds > UINT32_MAX ? UINT32_MAX : (uint32_t)seconds;
+    }
+    if (!which) return 0;
+    ext4_info_t info = { .atime = which & EXT4_SET_ATIME ? values[0] : 0,
+                         .mtime = which & EXT4_SET_MTIME ? values[1] : 0 };
+    return linux_set_attributes(dirfd, user_path, follow, which, &info);
+}
+
+/* F_GETFD e F_SETFD dos sockets e pipes. */
+static int64_t linux_socket_descriptor_flags(uint64_t fd, uint64_t command, uint64_t argument)
+{
+    if (command == 1) return linux_socket_cloexec(fd);
+    linux_socket_set_cloexec(fd, (argument & 1u) != 0);
+    return 0;
 }
 
 static int64_t linux_uname(uint64_t destination)
 {
     linux_utsname_t name = {{
-        "maiOS", "maiOS", "0.1-x86_64", "#1", "x86_64", "(none)"
+        /* O sistema se diz Linux: o config.guess dos ./configure e outros
+         * programas escolhem o que fazer por este nome. */
+        "Linux", "maiOS", "6.6.0-maios", "#1 maiOS 0.1", "x86_64", "(none)"
     }};
     return memory_copy_to_user(destination, &name, sizeof(name)) ? 0 : -14;
 }
@@ -1884,6 +2033,7 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
     }
     if (nr == MAIOS_SYS_DJANGO_RUNSERVER || nr == MAIOS_SYS_DJANGO_STOP) {
         if (!linux_pty_fd_valid(0) || !linux_pty_fd_valid(1)) return -LINUX_EBADF;
+        linux_fs_export_directory(); /* o servidor usa o diretório do shell SSH */
         return nr == MAIOS_SYS_DJANGO_RUNSERVER
             ? maios_ssh_django_runserver() : maios_ssh_django_stop();
     }
@@ -1892,6 +2042,13 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
         /* EPIPE em write/send também manda SIGPIPE, salvo MSG_NOSIGNAL. */
         if (result == -32 && ((nr == 44 && !(a4 & 0x4000u)) || (nr == 46 && !(a3 & 0x4000u))))
             linux_signal_broken_pipe();
+        if (result >= 0 && ((nr == 41 && (a2 & 0x80000u)) || (nr == 288 && (a4 & 0x80000u))))
+            linux_socket_set_cloexec((uint64_t)result, 1);
+        if (result == 0 && nr == 53 && (a2 & 0x80000u)) {
+            int32_t pair[2];
+            if (memory_copy_from_user(pair, a4, sizeof(pair)))
+                for (unsigned int i = 0; i < 2; ++i) linux_socket_set_cloexec((uint64_t)pair[i], 1);
+        }
         if (result != -38) return result;
     }
     if (nr == 59) {
@@ -1901,7 +2058,7 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
             linux_job_exec(linux_process_pids[task_current_id()]);
             linux_process_drop_timers(linux_process_pids[task_current_id()]);
         }
-        if (result == 0) linux_fs_exec_close();
+        if (result == 0) { linux_fs_exec_close(); linux_socket_exec_close(); }
         if (result == 0) linux_vfork_complete(task_current_id());
         return result;
     }
@@ -2162,7 +2319,14 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
     if (nr == 22 || nr == 293) { /* pipe / pipe2: use an in-process AF_UNIX pair */
         uint64_t flags = nr == 293 ? a2 : 0;
         if (flags & ~(0x800u | 0x80000u)) return -22;
-        return linux_socket_syscall(53, 1, 1u | flags, 0, a1, 0, 0);
+        int64_t result = linux_socket_syscall(53, 1, 1u | flags, 0, a1, 0, 0);
+        int32_t pair[2];
+        if (!result && memory_copy_from_user(pair, a1, sizeof(pair)))
+            for (unsigned int i = 0; i < 2; ++i) {
+                linux_socket_mark_pipe((uint64_t)pair[i]);
+                linux_socket_set_cloexec((uint64_t)pair[i], (flags & 0x80000u) != 0);
+            }
+        return result;
     }
     if (nr == 24) { /* sched_yield */
         task_yield();
@@ -2342,12 +2506,44 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
     if (nr == 28) return 0; /* madvise */
     if (nr == 77) return linux_memfd_fd_valid(a1)
         ? linux_memfd_ftruncate(a1, (int64_t)a2) : linux_fs_ftruncate(a1, (int64_t)a2);
-    if (nr == 82) return linux_fs_rename(a1, a2);
-    if (nr == 83) return linux_fs_mkdir(a1);
-    if (nr == 88) return linux_fs_symlink(a1, a2);
-    if (nr == 84) return linux_fs_unlink(a1, 1);
-    if (nr == 87) return linux_fs_unlink(a1, 0);
-    if (nr == 89) return linux_fs_readlink(a1, a2, a3);
+    if (nr == 82) return linux_fs_rename(LINUX_AT_FDCWD, a1, LINUX_AT_FDCWD, a2, 0);
+    if (nr == 264) return linux_fs_rename(a1, a2, a3, a4, 0);
+    if (nr == 316) return linux_fs_rename(a1, a2, a3, a4, a5);
+    if (nr == 83) return linux_fs_mkdir(LINUX_AT_FDCWD, a1, a2);
+    if (nr == 258) return linux_fs_mkdir(a1, a2, a3);
+    if (nr == 88) return linux_fs_symlink(a1, LINUX_AT_FDCWD, a2);
+    if (nr == 266) return linux_fs_symlink(a1, a2, a3);
+    if (nr == 86) return linux_fs_link(LINUX_AT_FDCWD, a1, LINUX_AT_FDCWD, a2, 0);
+    if (nr == 265) return a5 & ~0x400ull ? -22 : linux_fs_link(a1, a2, a3, a4, (a5 & 0x400u) != 0);
+    if (nr == 84) return linux_fs_unlink(LINUX_AT_FDCWD, a1, 1);
+    if (nr == 87) return linux_fs_unlink(LINUX_AT_FDCWD, a1, 0);
+    if (nr == 263) return a3 & ~0x200ull ? -22 : linux_fs_unlink(a1, a2, (a3 & 0x200u) != 0);
+    if (nr == 89) return linux_fs_readlink(LINUX_AT_FDCWD, a1, a2, a3);
+    if (nr == 267) return linux_fs_readlink(a1, a2, a3, a4);
+    if (nr == 95) return linux_fs_umask(a1);
+    if (nr == 98) { /* getrusage: RUSAGE_SELF, RUSAGE_CHILDREN ou RUSAGE_THREAD */
+        uint64_t usage[18];
+        unsigned int self = linux_process_pids[task_id] - 1u;
+        if ((int32_t)a1 < -1 || (int32_t)a1 > 1) return -22;
+        linux_fill_usage(usage, (int32_t)a1 == -1 ? linux_children_ticks[self] : process_cpu_ticks[self]);
+        return memory_copy_to_user(a2, usage, sizeof(usage)) ? 0 : -14;
+    }
+    if (nr == 99) { /* sysinfo */
+        uint64_t info[14] = { [0] = scheduler_time_ns() / 1000000000u,
+                              [4] = memory_usable_bytes(), [5] = memory_free_bytes(), [13] = 1 };
+        for (unsigned int i = 1; i < MAIOS_TASK_LIMIT; ++i) info[10] += linux_processes[i].used != 0;
+        return memory_copy_to_user(a1, info, sizeof(info)) ? 0 : -14;
+    }
+    if (nr == 100) { /* times, em 1/100 s como o tick */
+        unsigned int self = linux_process_pids[task_id] - 1u;
+        uint64_t times[4] = { process_cpu_ticks[self], 0, linux_children_ticks[self], 0 };
+        if (a1 && !memory_copy_to_user(a1, times, sizeof(times))) return -14;
+        return (int64_t)scheduler_ticks();
+    }
+    if (nr == 133 || nr == 259) return -1; /* mknod, mknodat: não há FIFOs nem dispositivos */
+    if (nr == 115) return 0; /* getgroups: nenhum grupo suplementar */
+    if (nr == 105 || nr == 106 || nr == 113 || nr == 114 || nr == 116 || nr == 117 || nr == 119)
+        return 0; /* set*id, setgroups: tudo roda como root */
     if (nr == 118 || nr == 120) { /* getresuid / getresgid: maiOs runs as root */
         uint32_t zero = 0;
         if ((a1 && !memory_copy_to_user(a1, &zero, sizeof(zero))) ||
@@ -2521,27 +2717,16 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
             linux_trace_write(path, length);
         }
         int64_t result;
-        if (nr == 2) result = linux_fs_open(a1, a2, a3);
-        else if (nr == 257) result = linux_fs_openat(a1, a2, a3, a4);
-        else if (nr == 4 || nr == 6) result = linux_fs_stat_path(a1, a2);
-        else if (nr == 21) result = linux_fs_access(a1);
-        else if (nr == 269 || nr == 439) {
-            if ((int32_t)a1 != -100 || (a3 & ~7ull) ||
-                (nr == 439 && (a4 & ~0x1200ull))) result = -22;
-            else result = linux_fs_access(a2);
-        }
-        else if (nr == 262) {
-            if ((a4 & 0x1000u) && a2) {
-                char first;
-                if (!memory_copy_from_user(&first, a2, sizeof(first))) result = -14;
-                else if (!first) result = linux_fstat(a1, a3);
-                else if ((int32_t)a1 != -100) result = -LINUX_EBADF;
-                else result = linux_fs_stat_path(a2, a3);
-            } else if ((int32_t)a1 != -100) result = -LINUX_EBADF;
-            else result = linux_fs_stat_path(a2, a3);
-        } else {
-            if ((int32_t)a1 != -100 || (a3 & ~0x1000ull)) result = -22;
-            else result = linux_fs_statx_path(a2, a5);
+        if (nr == 2) result = linux_open(LINUX_AT_FDCWD, a1, a2, a3);
+        else if (nr == 257) result = linux_open(a1, a2, a3, a4);
+        else if (nr == 4 || nr == 6) result = linux_stat_at(LINUX_AT_FDCWD, a1, nr == 6 ? 0x100u : 0, a2);
+        else if (nr == 21) result = linux_access_at(LINUX_AT_FDCWD, a1, a2, 0);
+        else if (nr == 269) result = linux_access_at(a1, a2, a3, 0);
+        else if (nr == 439) result = linux_access_at(a1, a2, a3, a4);
+        else if (nr == 262) result = linux_stat_at(a1, a2, a4, a3);
+        else { /* statx: preenche um struct stat no buffer e o converte */
+            result = a3 & ~0x7900ull ? -22 : linux_stat_at(a1, a2, a3, a5);
+            if (!result) result = linux_fs_stat_to_statx(a5);
         }
         if (trace_resource) {
             linux_trace_write(" result=", 8);
@@ -2561,57 +2746,56 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
         if ((a3 & ~(close_range_unshare | close_range_cloexec)) || a1 > a2) return -22;
         uint64_t last = a2 > 1023u ? 1023u : a2;
         for (uint64_t fd = a1; fd <= last; ++fd) {
-            if (a3 & close_range_cloexec) linux_fs_set_cloexec(fd); /* files only */
+            if (a3 & close_range_cloexec) { /* arquivos, sockets e pipes */
+                linux_fs_set_cloexec(fd);
+                linux_socket_set_cloexec(fd, 1);
+            }
             else (void)linux_close_any(fd);
         }
         return 0;
     }
     if (nr == 32) {
-        if (linux_memfd_fd_valid(a1)) return linux_memfd_dup_min(a1, 0);
-        if (linux_socket_fd_valid(a1)) return linux_socket_dup_min(a1, 64);
-        if (linux_pty_fd_valid(a1)) return linux_pty_dup_min(a1, 35);
-        if (event >= 0) return eventfd_dup_min(a1, 0);
-        return linux_fs_fcntl(a1, 0, 0); /* F_DUPFD */
+        return linux_duplicate_any(a1);
     }
     if (nr == 33) return linux_duplicate_fd(a1, a2);
     if (nr == 292) {
         if ((a3 & ~0x80000ull) || a1 == a2) return -22;
-        return linux_duplicate_fd(a1, a2);
+        int64_t result = linux_duplicate_fd(a1, a2);
+        if (result >= 0 && a3) {
+            linux_socket_set_cloexec((uint64_t)result, 1);
+            linux_fs_set_cloexec((uint64_t)result);
+        }
+        return result;
     }
     if (nr == 5) return linux_fstat(a1, a2);
-    /* chmod/chown: o maiOS não guarda dono nem permissões (o stat devolve modos
-     * fixos), então basta o arquivo existir. O gem install chama chmod em cada
-     * arquivo extraído e desistia com ENOSYS. */
-    if (nr == 91 || nr == 93) /* fchmod, fchown */
-        return linux_pty_fd_valid(a1) || linux_fs_fd_valid(a1) ||
-               linux_memfd_fd_valid(a1) || a1 < 3 ? 0 : -LINUX_EBADF;
-    if (nr == 90 || nr == 92 || nr == 94) /* chmod, chown, lchown */
-        return linux_pty_path_is_virtual(a1) ? 0 : linux_path_exists(-100, a1);
-    if (nr == 268 || nr == 452) { /* fchmodat, fchmodat2 */
-        uint64_t flags = nr == 268 ? 0 : a4;
+    if (nr == 90 || nr == 91 || nr == 268 || nr == 452) { /* chmod, fchmod, fchmodat, fchmodat2 */
+        ext4_info_t info = { .mode = (uint16_t)(nr == 90 || nr == 91 ? a2 : a3) };
+        if (nr == 90) return linux_set_attributes(LINUX_AT_FDCWD, a1, 1, EXT4_SET_MODE, &info);
+        if (nr == 91) return linux_set_attributes(a1, 0, 1, EXT4_SET_MODE, &info);
+        uint64_t flags = nr == 452 ? a4 : 0;
         if (flags & ~0x1100ull) return -22;
-        if (linux_pty_path_is_virtual(a2)) return 0;
-        return linux_path_exists(a1, a2);
+        return linux_set_attributes(a1, a2, !(flags & 0x100u), EXT4_SET_MODE, &info);
     }
+    if (nr == 92 || nr == 94) /* chown, lchown */
+        return linux_change_owner(LINUX_AT_FDCWD, a1, nr == 92, a2, a3);
+    if (nr == 93) return linux_change_owner(a1, 0, 1, a2, a3); /* fchown */
     if (nr == 260) { /* fchownat */
         if (a5 & ~0x1100ull) return -22;
-        if (linux_pty_path_is_virtual(a2)) return 0;
-        return linux_path_exists(a1, a2);
+        char first = 1;
+        if ((a5 & 0x1000u) && !memory_copy_from_user(&first, a2, 1)) return -14;
+        return linux_change_owner(a1, first ? a2 : 0, !(a5 & 0x100u), a3, a4);
     }
-    if (nr == 8) return linux_fs_seek(a1, (int64_t)a2, a3);
+    if (nr == 280) /* utimensat */
+        return a4 & ~0x1100ull ? -22 : linux_set_times(a1, a2, a3, !(a4 & 0x100u), 1000000000);
+    if (nr == 235) return linux_set_times(LINUX_AT_FDCWD, a1, a2, 1, 1000000); /* utimes */
+    if (nr == 261) return linux_set_times(a1, a2, a3, 1, 1000000); /* futimesat */
+    if (nr == 8) return linux_socket_fd_valid(a1) || linux_pty_fd_valid(a1) ? -29 : linux_fs_seek(a1, (int64_t)a2, a3);
     if (nr == 17) return linux_pty_fd_valid(a1) ? -29 :
         linux_memfd_fd_valid(a1) ? linux_memfd_read(a1, a2, a3, a4, 1) :
         linux_fs_read(a1, a2, a3, a4, 1);
     if (nr == 18) return linux_pty_fd_valid(a1) ? -29 :
         linux_memfd_fd_valid(a1) ? linux_memfd_write(a1, a2, a3, a4, 1) :
         linux_fs_write(a1, a2, a3, a4, 1);
-    if (nr == 21) return linux_fs_access(a1);
-    if (nr == 269 || nr == 439) {
-        if ((int32_t)a1 != -100) return -LINUX_EBADF;
-        if (a3 & ~7ull) return -22;
-        if (nr == 439 && (a4 & ~0x1200ull)) return -22;
-        return linux_fs_access(a2);
-    }
     if (nr == 72) {
         if (linux_memfd_fd_valid(a1)) {
             if (a2 == 0 || a2 == 1030) return linux_memfd_dup_min(a1, a3);
@@ -2627,10 +2811,18 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
             return -22;
         }
         if (linux_socket_fd_valid(a1)) {
-            if (a2 == 0 || a2 == 1030) return linux_socket_dup_min(a1, a3);
-            if (a2 == 1 || a2 == 2) return 0;
+            if (a2 == 0 || a2 == 1030) {
+                int64_t copy = linux_socket_dup_min(a1, a3);
+                if (copy >= 0 && a2 == 1030) linux_socket_set_cloexec((uint64_t)copy, 1);
+                return copy;
+            }
+            if (a2 == 1 || a2 == 2) return linux_socket_descriptor_flags(a1, a2, a3);
             if (a2 == 3) return linux_socket_getfl(a1);
             if (a2 == 4) return linux_socket_setfl(a1, a3);
+            if (linux_socket_is_pipe(a1)) { /* F_SETPIPE_SZ e F_GETPIPE_SZ: tamanho fixo */
+                if (a2 == 1031) return a3 <= 65536u ? 65536 : -1;
+                if (a2 == 1032) return 65536;
+            }
             return -22;
         }
         if (linux_pty_fd_valid(a1)) {
@@ -2652,37 +2844,16 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
     if (nr == 74 || nr == 75) return linux_fs_fsync(a1); /* fsync, fdatasync */
     if (nr == 162) { (void)linux_fs_sync(); return 0; } /* sync() não relata erros */
     if (nr == 79) return linux_fs_getcwd(a1, a2);
-    if (nr == 80) return linux_fs_chdir(a1);
-    if (nr == 4 || nr == 6) return linux_fs_stat_path(a1, a2);
-    if (nr == 262) {
-        if ((a4 & 0x1000u) && a2) { /* AT_EMPTY_PATH: fstat on a descriptor */
-            char first;
-            if (!memory_copy_from_user(&first, a2, sizeof(first))) return -14;
-            if (!first) return linux_fstat(a1, a3);
-        }
-        if ((int32_t)a1 != -100) return -LINUX_EBADF;
-        return linux_fs_stat_path(a2, a3);
+    if (nr == 80) return a1 ? linux_fs_chdir(LINUX_AT_FDCWD, a1) : -14;
+    if (nr == 81) return linux_fs_chdir(a1, 0); /* fchdir */
+    if (nr == 76) { /* truncate */
+        int64_t fd = linux_open(LINUX_AT_FDCWD, a1, 1, 0);
+        if (fd < 0) return fd;
+        int64_t result = linux_fs_ftruncate((uint64_t)fd, (int64_t)a2);
+        (void)linux_close_any((uint64_t)fd);
+        return result;
     }
-    if (nr == 332) { /* statx for regular files in the ext4 namespace */
-        if ((int32_t)a1 != -100 || (a3 & ~0x1000ull)) return -22;
-        return linux_fs_statx_path(a2, a5);
-    }
-    if (nr == 263) {
-        if ((int32_t)a1 != -100) return -LINUX_EBADF;
-        return linux_fs_unlink(a2, (a3 & 0x200u) != 0);
-    }
-    if (nr == 258) {
-        if ((int32_t)a1 != -100) return -LINUX_EBADF;
-        return linux_fs_mkdir(a2);
-    }
-    if (nr == 267) {
-        if ((int32_t)a1 != -100) return -LINUX_EBADF;
-        return linux_fs_readlink(a2, a3, a4);
-    }
-    if (nr == 316) {
-        if ((int32_t)a1 != -100 || (int32_t)a3 != -100 || a5) return -22;
-        return linux_fs_rename(a2, a4);
-    }
+    if (nr == 85) return linux_open(LINUX_AT_FDCWD, a1, 0x241u, a2); /* creat */
     if (nr == 9) { /* mmap: anonymous, private file-backed, or shared memfd */
         const uint64_t map_shared = 0x01u, map_private = 0x02u, map_anonymous = 0x20u;
         int anonymous = (a4 & map_anonymous) != 0;
@@ -2732,6 +2903,11 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
         return (int64_t)layout->program_break;
     }
     if (nr == 16) { /* basic terminal ioctls */
+        if (a2 == 0x5451u || a2 == 0x5450u) { /* FIOCLEX / FIONCLEX */
+            if (!linux_fd_valid(a1)) return -LINUX_EBADF;
+            if (linux_socket_fd_valid(a1)) return linux_socket_descriptor_flags(a1, 2, a2 == 0x5451u);
+            return linux_fs_fd_valid(a1) ? linux_fs_fcntl(a1, 2, a2 == 0x5451u) : 0;
+        }
         if (linux_pty_fd_valid(a1)) return linux_pty_ioctl(a1, a2, a3);
         if (linux_socket_fd_valid(a1)) return linux_socket_ioctl(a1, a2, a3);
         if (!linux_fs_fd_console(a1)) return linux_fd_valid(a1) ? -25 : -LINUX_EBADF; /* ENOTTY */
@@ -2817,8 +2993,9 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
         current_syscall_cpu()->exit_code = a1 & 0xffu;
         return LINUX_EXIT_SENTINEL;
     }
-    if (task_id < MAIOS_TASK_LIMIT && linux_process_pids[task_id] == 3 &&
-        linux_enosys_trace_count < 64) {
+    static uint8_t reported[512]; /* cada chamada que falta aparece uma vez */
+    if (nr < sizeof(reported) && !reported[nr]) {
+        reported[nr] = 1;
         linux_trace_write("maiOS Linux ENOSYS trace nr=0x",
                                   sizeof("maiOS Linux ENOSYS trace nr=0x") - 1);
         linux_trace_hex64(nr);
@@ -2835,7 +3012,6 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
         linux_trace_write(" a6=0x", sizeof(" a6=0x") - 1);
         linux_trace_hex64(a6);
         linux_trace_write("\n", 1);
-        ++linux_enosys_trace_count;
     }
     return -LINUX_ENOSYS;
 }

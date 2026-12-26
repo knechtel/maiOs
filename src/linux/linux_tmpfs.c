@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "ext4.h"
+#include "ext4_inode.h"
 #include "linux_tmpfs.h"
 #include "memory.h"
 #include "scheduler.h"
@@ -19,7 +20,7 @@
 #define TMPFS_ENOTEMPTY 39
 #define TMPFS_ELOOP 40
 
-#define TMPFS_NODE_COUNT 2048u
+#define TMPFS_NODE_COUNT 8192u
 #define TMPFS_ROOT 1u /* node handle of /tmp itself */
 #define TMPFS_SLOTS_PER_INDEX 512u
 #define TMPFS_INDEX_PAGES 64u
@@ -34,6 +35,8 @@ typedef struct {
     uint8_t used, directory, symlink, unlinked;
     uint32_t open_refs;
     uint32_t size;
+    uint32_t uid, gid, atime, mtime, ctime;
+    uint16_t mode; /* só os bits de permissão */
     uint64_t inode;
     /* Two-level page table: each index page holds 512 data page addresses. */
     uint64_t index_pages[TMPFS_INDEX_PAGES];
@@ -41,11 +44,32 @@ typedef struct {
 } tmpfs_node_t;
 
 static tmpfs_node_t nodes[TMPFS_NODE_COUNT];
+/* Hash do caminho de cada nó com nome (0: sem nome). A busca percorre só este
+ * vetor, em vez dos nós inteiros. */
+static uint32_t node_hashes[TMPFS_NODE_COUNT];
 static uint32_t pages_in_use;
 static uint64_t next_inode = TMPFS_INODE_BASE;
 static int initialized;
 
 static const char root_path[] = "/tmp";
+
+static uint32_t path_hash(const char *path)
+{
+    uint32_t hash = 2166136261u;
+    while (*path) hash = (hash ^ (uint8_t)*path++) * 16777619u;
+    return hash ? hash : 1u;
+}
+
+static void set_path(tmpfs_node_t *node, const char *path)
+{
+    strcpy(node->path, path);
+    node_hashes[node - nodes] = path_hash(path);
+}
+
+static void touch(tmpfs_node_t *node)
+{
+    node->mtime = node->ctime = ext4_time();
+}
 
 static void initialize(void)
 {
@@ -54,13 +78,16 @@ static void initialize(void)
     tmpfs_node_t *root = &nodes[TMPFS_ROOT - 1u];
     root->used = root->directory = 1;
     root->inode = next_inode++;
-    memcpy(root->path, root_path, sizeof(root_path));
+    root->mode = 01777;
+    root->atime = root->mtime = root->ctime = ext4_time();
+    set_path(root, root_path);
 }
 
 void tmpfs_reset(void)
 {
     scheduler_critical_enter();
     memset(nodes, 0, sizeof(nodes));
+    memset(node_hashes, 0, sizeof(node_hashes));
     pages_in_use = 0;
     initialized = 0;
     scheduler_critical_leave();
@@ -95,7 +122,7 @@ int tmpfs_canonical(const char *path, char canonical[TMPFS_PATH_CAPACITY])
     /* Normalize: collapse "//", drop ".", resolve "..". */
     char result[sizeof(work)];
     size_t out = 0;
-    int long_name = 0; /* o limite de 63 vale só no tmpfs; o ext4 aceita 255 */
+    int long_name = 0; /* só recusa se o caminho for do tmpfs */
     const char *cursor = work;
     while (*cursor) {
         while (*cursor == '/') ++cursor;
@@ -108,7 +135,7 @@ int tmpfs_canonical(const char *path, char canonical[TMPFS_PATH_CAPACITY])
             if (out) --out;
             continue;
         }
-        if (component > 63) long_name = 1;
+        if (component > TMPFS_NAME_MAX) long_name = 1;
         if (out + 1 + component >= sizeof(result)) return -TMPFS_ENAMETOOLONG;
         result[out++] = '/';
         memcpy(result + out, start, component);
@@ -124,8 +151,9 @@ int tmpfs_canonical(const char *path, char canonical[TMPFS_PATH_CAPACITY])
 
 static tmpfs_node_t *find_path(const char *canonical)
 {
+    uint32_t hash = path_hash(canonical);
     for (unsigned int i = 0; i < TMPFS_NODE_COUNT; ++i)
-        if (nodes[i].used && !nodes[i].unlinked && strcmp(nodes[i].path, canonical) == 0)
+        if (node_hashes[i] == hash && strcmp(nodes[i].path, canonical) == 0)
             return &nodes[i];
     return 0;
 }
@@ -194,6 +222,7 @@ static void release_pages_from(tmpfs_node_t *node, uint32_t first_page)
 static void destroy(tmpfs_node_t *node)
 {
     release_pages_from(node, 0);
+    node_hashes[node - nodes] = 0;
     memset(node, 0, sizeof(*node));
 }
 
@@ -275,7 +304,7 @@ int64_t tmpfs_lookup(const char *canonical, int follow_symlinks)
     return result;
 }
 
-int64_t tmpfs_create(const char *canonical, int directory, const char *symlink_target)
+int64_t tmpfs_create(const char *canonical, int directory, const char *symlink_target, uint16_t mode)
 {
     scheduler_critical_enter();
     initialize();
@@ -295,7 +324,9 @@ int64_t tmpfs_create(const char *canonical, int directory, const char *symlink_t
         node->used = 1;
         node->directory = directory != 0;
         node->inode = next_inode++;
-        strcpy(node->path, canonical);
+        node->mode = symlink_target ? 0777 : mode & 07777;
+        node->atime = node->mtime = node->ctime = ext4_time();
+        set_path(node, canonical);
         if (symlink_target) {
             size_t stored, length = strlen(symlink_target);
             node->symlink = 1;
@@ -303,6 +334,7 @@ int64_t tmpfs_create(const char *canonical, int directory, const char *symlink_t
             if (stored != length) { destroy(node); break; }
             node->size = (uint32_t)length;
         }
+        touch(parent_node);
         result = handle_of(node);
         break;
     }
@@ -325,8 +357,12 @@ static int has_children(const tmpfs_node_t *directory)
 
 static void drop_name(tmpfs_node_t *node)
 {
+    char parent[TMPFS_PATH_CAPACITY];
+    tmpfs_node_t *parent_node = parent_path(node->path, parent) ? find_path(parent) : 0;
+    if (parent_node) touch(parent_node);
     if (node->open_refs) {
         node->unlinked = 1;
+        node_hashes[node - nodes] = 0;
         node->path[0] = 0;
     } else {
         destroy(node);
@@ -393,11 +429,14 @@ int64_t tmpfs_rename(const char *old_canonical, const char *new_canonical)
             char renamed[TMPFS_PATH_CAPACITY];
             memcpy(renamed, new_canonical, new_length);
             strcpy(renamed + new_length, node->path + old_length);
-            strcpy(node->path, renamed);
+            set_path(node, renamed);
         }
     }
     if (target) drop_name(target);
-    strcpy(source->path, new_canonical);
+    if (parent_path(old_canonical, parent) && find_path(parent)) touch(find_path(parent));
+    touch(new_parent);
+    source->ctime = ext4_time();
+    set_path(source, new_canonical);
 done:
     scheduler_critical_leave();
     return result;
@@ -483,6 +522,7 @@ int64_t tmpfs_store(unsigned int handle, uint32_t offset, const uint8_t *data, s
     else {
         size_t stored;
         store_bytes(node, offset, data, size, &stored);
+        if (stored) touch(node);
         if (stored && offset + stored > node->size) node->size = offset + (uint32_t)stored;
         result = stored ? (int64_t)stored : -TMPFS_ENOSPC;
     }
@@ -504,32 +544,69 @@ int64_t tmpfs_truncate(unsigned int handle, uint32_t size)
             uint8_t *page = (size & 4095u) ? page_at(node, size / 4096u, 0) : 0;
             if (page) memset(page + (size & 4095u), 0, 4096u - (size & 4095u));
         }
+        touch(node);
         node->size = size; /* growth leaves a sparse hole that reads as zeros */
     }
     scheduler_critical_leave();
     return result;
 }
 
-int tmpfs_child(unsigned int directory, uint32_t index, char name[64], int *is_directory)
+int tmpfs_child(unsigned int directory, uint32_t *position, char name[TMPFS_NAME_MAX + 1], int *kind)
 {
     scheduler_critical_enter();
     int found = 0;
     tmpfs_node_t *parent = node_at(directory);
     if (parent && parent->directory && !parent->unlinked) {
         size_t length = strlen(parent->path);
-        uint32_t seen = 0;
-        for (unsigned int i = 0; i < TMPFS_NODE_COUNT && !found; ++i) {
-            tmpfs_node_t *node = &nodes[i];
-            if (!node->used || node->unlinked || node == parent ||
+        while (*position < TMPFS_NODE_COUNT + 2u && !found) {
+            uint32_t at = (*position)++;
+            if (at < 2) { /* "." e ".." */
+                strcpy(name, at ? ".." : ".");
+                *kind = 1;
+                found = 1;
+                continue;
+            }
+            tmpfs_node_t *node = &nodes[at - 2u];
+            if (!node_hashes[at - 2u] || node == parent ||
                 strncmp(node->path, parent->path, length) != 0 || node->path[length] != '/' ||
                 strchr(node->path + length + 1, '/'))
                 continue;
-            if (seen++ != index) continue;
             strcpy(name, node->path + length + 1);
-            *is_directory = node->directory ? 1 : node->symlink ? 2 : 0;
+            *kind = node->directory ? 1 : node->symlink ? 2 : 0;
             found = 1;
         }
     }
     scheduler_critical_leave();
     return found;
+}
+
+int tmpfs_info(unsigned int handle, tmpfs_info_t *info)
+{
+    scheduler_critical_enter();
+    const tmpfs_node_t *node = node_at(handle);
+    if (node) {
+        *info = (tmpfs_info_t){
+            .inode = node->inode, .size = node->size, .uid = node->uid, .gid = node->gid,
+            .atime = node->atime, .mtime = node->mtime, .ctime = node->ctime,
+            .mode = (uint16_t)((node->directory ? 0040000 : node->symlink ? 0120000 : 0100000) | node->mode),
+            .links = node->unlinked ? 0 : node->directory ? 2 : 1 };
+    }
+    scheduler_critical_leave();
+    return node != 0;
+}
+
+int tmpfs_set(unsigned int handle, unsigned int which, const tmpfs_info_t *info)
+{
+    scheduler_critical_enter();
+    tmpfs_node_t *node = node_at(handle);
+    if (node) {
+        if (which & EXT4_SET_MODE) node->mode = info->mode & 07777;
+        if (which & EXT4_SET_UID) node->uid = info->uid;
+        if (which & EXT4_SET_GID) node->gid = info->gid;
+        if (which & EXT4_SET_ATIME) node->atime = info->atime;
+        if (which & EXT4_SET_MTIME) node->mtime = info->mtime;
+        node->ctime = ext4_time();
+    }
+    scheduler_critical_leave();
+    return node != 0;
 }

@@ -7,6 +7,13 @@ void linux_socket_process_reset(void);
 void linux_socket_process_fork(unsigned int parent_task, unsigned int child_task);
 void linux_socket_process_exit(unsigned int group, int last_group_reference);
 int linux_socket_fd_valid(uint64_t fd);
+int linux_socket_cloexec(uint64_t fd);
+void linux_socket_set_cloexec(uint64_t fd, int enabled);
+/* Fecha os descritores FD_CLOEXEC do processo depois do execve. */
+void linux_socket_exec_close(void);
+void linux_socket_mark_pipe(uint64_t fd);
+int linux_socket_is_pipe(uint64_t fd);
+uint64_t linux_socket_inode(uint64_t fd);
 int linux_socket_read_ready(uint64_t fd);
 int linux_socket_write_ready(uint64_t fd);
 /* Linux poll bits (POLLIN, POLLOUT, POLLERR, POLLHUP, POLLRDHUP) for a socket. */

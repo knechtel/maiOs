@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "ext4.h"
+#include "ext4_inode.h"
 #include "fslock.h"
 #include "virtio_blk.h"
 #include "netthread.h"
@@ -3604,6 +3605,18 @@ static int run_from_path(const char *command)
             ++used;
         }
         invocation[used] = 0;
+        size_t path_length = 0;
+        while (invocation[path_length] && invocation[path_length] != ' ') ++path_length;
+        invocation[path_length] = 0;
+        uint32_t inode;
+        ext4_info_t info;
+        int denied = ext4_inode_number(invocation, &inode) && ext4_inode_info(inode, &info) &&
+                     !(info.mode & 0111);
+        if (denied) {
+            print("Permissao negada: o arquivo nao e executavel (chmod +x ou run ARQUIVO).\n");
+            return 1;
+        }
+        invocation[path_length] = command[path_length];
         run_linux_file(invocation, "Executavel nao encontrado.\n");
         return 1;
     }

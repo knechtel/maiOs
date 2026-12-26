@@ -16,7 +16,9 @@
 #define SOCKET_FD_HIGH_FIRST 520u
 #define SOCKET_FD_LIMIT 1024u
 #define SOCKET_COUNT 240u
-#define LOCAL_SOCKET_BUFFER_SIZE 16384u
+/* Como os pipes do Linux: o bash escreve here-documents de até 64 KiB num
+ * pipe antes de iniciar quem os lê. */
+#define LOCAL_SOCKET_BUFFER_SIZE 65536u
 #define LOCAL_PATH_MAX 108u
 #define LOCAL_PENDING_MAX 8u
 #define LINUX_IOV_MAX 1024u
@@ -123,11 +125,10 @@ typedef struct {
     uint16_t port;
     uint16_t peer_port;
     uint32_t peer_address;
-    uint8_t state, is_server, is_local, type, local_peer, peer_closed, nonblock;
-    uint16_t local_head, local_size;
+    uint8_t state, is_server, is_local, is_pipe, type, local_peer, peer_closed, nonblock;
+    uint32_t local_head, local_size;
     char local_path[LOCAL_PATH_MAX];
     uint8_t local_pending[LOCAL_PENDING_MAX], local_pending_head, local_pending_count;
-    uint8_t local_buffer[LOCAL_SOCKET_BUFFER_SIZE];
     uint64_t ancillary_fds[LINUX_SCM_MAX_FD];
     uint8_t ancillary_head, ancillary_count;
     /* netsock endpoint handle plus one (0: none) for AF_INET client sockets. */
@@ -135,8 +136,12 @@ typedef struct {
 } linux_socket_t;
 
 static linux_socket_t sockets[SOCKET_COUNT];
+static uint8_t local_buffers[SOCKET_COUNT][LOCAL_SOCKET_BUFFER_SIZE];
+
+static uint8_t *local_buffer(const linux_socket_t *socket) { return local_buffers[socket - sockets]; }
 /* Descriptor value -> resource index plus one, private to each process task. */
 static uint8_t task_fd_socket[MAIOS_TASK_LIMIT][SOCKET_FD_LIMIT];
+static uint8_t task_fd_cloexec[MAIOS_TASK_LIMIT][SOCKET_FD_LIMIT];
 static uint16_t socket_references[SOCKET_COUNT];
 static int active_socket = -1;
 static int listening_socket = -1;
@@ -242,6 +247,7 @@ static int socket_allocate(void)
             sockets[i].type = SOCK_STREAM;
             sockets[i].local_peer = UINT8_MAX;
             task_fd_socket[task][fd] = (uint8_t)(i + 1);
+            task_fd_cloexec[task][fd] = 0;
             socket_references[i] = 1;
             return (int)fd;
         }
@@ -299,6 +305,7 @@ static int local_accept_fd(unsigned int socket_index_value)
     unsigned int fd = socket_free_fd(task, SOCKET_FD_FIRST);
     if (fd == SOCKET_FD_LIMIT) return -EMFILE;
     task_fd_socket[task][fd] = (uint8_t)(socket_index_value + 1u);
+    task_fd_cloexec[task][fd] = 0;
     if (socket_references[socket_index_value] != UINT16_MAX)
         ++socket_references[socket_index_value];
     return (int)fd;
@@ -351,6 +358,7 @@ void linux_socket_process_fork(unsigned int parent_task, unsigned int child_task
     for (unsigned int fd = 0; fd < SOCKET_FD_LIMIT; ++fd) {
         uint8_t resource = task_fd_socket[parent_group][fd];
         task_fd_socket[child_group][fd] = resource;
+        task_fd_cloexec[child_group][fd] = task_fd_cloexec[parent_group][fd];
         if (resource && socket_references[resource - 1u] != UINT16_MAX)
             ++socket_references[resource - 1u];
     }
@@ -370,6 +378,37 @@ void linux_socket_process_exit(unsigned int task, int last_group_reference)
 }
 
 int linux_socket_fd_valid(uint64_t fd) { return socket_get(fd) != 0; }
+
+int linux_socket_cloexec(uint64_t fd)
+{
+    return socket_get(fd) && task_fd_cloexec[task_linux_files_group(task_current_id())][fd];
+}
+
+void linux_socket_set_cloexec(uint64_t fd, int enabled)
+{
+    if (socket_get(fd)) task_fd_cloexec[task_linux_files_group(task_current_id())][fd] = enabled != 0;
+}
+
+void linux_socket_exec_close(void)
+{
+    for (unsigned int fd = 0; fd < SOCKET_FD_LIMIT; ++fd)
+        if (linux_socket_cloexec(fd)) (void)linux_socket_close(fd);
+}
+
+/* Os pipes são pares de sockets locais; só o fstat os distingue. */
+void linux_socket_mark_pipe(uint64_t fd)
+{
+    linux_socket_t *socket = socket_get(fd);
+    if (socket) socket->is_pipe = 1;
+}
+
+int linux_socket_is_pipe(uint64_t fd)
+{
+    const linux_socket_t *socket = socket_get(fd);
+    return socket && socket->is_pipe;
+}
+
+uint64_t linux_socket_inode(uint64_t fd) { return 0x7ff00000ull + (uint64_t)socket_index(fd); }
 
 /* Runs the netsock engine at most once per scheduler tick from readiness
  * checks; blocking paths call netsock_service() directly. */
@@ -431,7 +470,7 @@ int linux_socket_write_ready(uint64_t fd)
     if (socket->state != SOCKET_CONNECTED || socket->peer_closed || socket->local_peer >= SOCKET_COUNT)
         return 0;
     linux_socket_t *peer = &sockets[socket->local_peer];
-    return peer->state != SOCKET_FREE && peer->local_size < LOCAL_SOCKET_BUFFER_SIZE;
+    return peer->state != SOCKET_FREE && peer->local_size <= LOCAL_SOCKET_BUFFER_SIZE - (socket->is_pipe ? 4096u : 1u);
 }
 
 int64_t linux_socket_close(uint64_t fd)
@@ -463,6 +502,7 @@ int64_t linux_socket_dup_min(uint64_t fd, uint64_t minimum)
     int index = socket_index(fd);
     if (socket_references[index] == UINT16_MAX) return -EMFILE;
     task_fd_socket[task][candidate] = (uint8_t)(index + 1);
+    task_fd_cloexec[task][candidate] = 0;
     ++socket_references[index];
     return (int64_t)candidate;
 }
@@ -479,6 +519,7 @@ int64_t linux_socket_dup_to(uint64_t fd, uint64_t target)
     if (task_fd_socket[task][target])
         (void)linux_socket_close(target);
     task_fd_socket[task][target] = (uint8_t)(index + 1);
+    task_fd_cloexec[task][target] = 0;
     ++socket_references[index];
     return (int64_t)target;
 }
@@ -612,18 +653,18 @@ int64_t linux_socket_read(uint64_t fd, uint64_t buffer, uint64_t count)
         if (!socket->local_size) return 0;
         uint64_t length = count < socket->local_size ? count : socket->local_size;
         trace_local_data("local recv data", fd, length,
-                         socket->local_buffer + socket->local_head);
+                         local_buffer(socket) + socket->local_head);
         uint64_t first = LOCAL_SOCKET_BUFFER_SIZE - socket->local_head;
         if (first > length) first = length;
-        if (!memory_copy_to_user(buffer, socket->local_buffer + socket->local_head,
+        if (!memory_copy_to_user(buffer, local_buffer(socket) + socket->local_head,
                                  (size_t)first) ||
             (first < length && !memory_copy_to_user(buffer + first,
-                socket->local_buffer, (size_t)(length - first)))) return -EFAULT;
-        socket->local_head = (uint16_t)((socket->local_head + length) %
+                local_buffer(socket), (size_t)(length - first)))) return -EFAULT;
+        socket->local_head = (uint32_t)((socket->local_head + length) %
                                         LOCAL_SOCKET_BUFFER_SIZE);
-        /* Buffer cheio antes da leitura: um escritor pode estar esperando. */
-        if (socket->local_size == LOCAL_SOCKET_BUFFER_SIZE) io_event_signal();
-        socket->local_size = (uint16_t)(socket->local_size - length);
+        /* Pouco espaço antes da leitura: um escritor pode estar esperando. */
+        if (socket->local_size > LOCAL_SOCKET_BUFFER_SIZE - 4096u) io_event_signal();
+        socket->local_size = (uint32_t)(socket->local_size - length);
         return (int64_t)length;
     }
     if (socket->net_tcp || socket->net_udp) return inet_receive(socket, buffer, count, 0, 0, 0);
@@ -648,30 +689,47 @@ int64_t linux_socket_read(uint64_t fd, uint64_t buffer, uint64_t count)
     return (int64_t)done;
 }
 
+/* Escreve num socket local ou pipe. No modo bloqueante só volta depois de
+ * escrever tudo (ou com um sinal, se já escreveu uma parte). */
+static int64_t local_write(uint64_t fd, uint64_t buffer, uint64_t count)
+{
+    uint64_t done = 0;
+    while (done < count) {
+        uint32_t seen = io_event_generation();
+        linux_socket_t *socket = socket_get(fd);
+        if (!socket) return done ? (int64_t)done : -EBADF;
+        if (socket->peer_closed || socket->local_peer >= SOCKET_COUNT ||
+            sockets[socket->local_peer].state == SOCKET_FREE) return done ? (int64_t)done : -EPIPE;
+        linux_socket_t *peer = &sockets[socket->local_peer];
+        uint32_t available = LOCAL_SOCKET_BUFFER_SIZE - peer->local_size;
+        /* Até PIPE_BUF a escrita num pipe é indivisível. */
+        uint64_t needed = socket->is_pipe && count <= 4096u ? count : 1u;
+        if (available < needed) {
+            if (socket->nonblock) return done ? (int64_t)done : -EAGAIN;
+            if (linux_signal_interrupted()) return done ? (int64_t)done : -LINUX_ERESTARTSYS;
+            (void)io_event_wait(seen, scheduler_ticks() + 1u);
+            continue;
+        }
+        uint64_t length = count - done < available ? count - done : available;
+        uint32_t tail = (uint32_t)((peer->local_head + peer->local_size) % LOCAL_SOCKET_BUFFER_SIZE);
+        uint64_t first = LOCAL_SOCKET_BUFFER_SIZE - tail;
+        if (first > length) first = length;
+        if (!memory_copy_from_user(local_buffer(peer) + tail, buffer + done, (size_t)first) ||
+            (first < length && !memory_copy_from_user(local_buffer(peer),
+                buffer + done + first, (size_t)(length - first)))) return done ? (int64_t)done : -EFAULT;
+        trace_local_data("local send data", fd, length, local_buffer(peer) + tail);
+        peer->local_size = (uint32_t)(peer->local_size + length);
+        done += length;
+        io_event_signal();
+    }
+    return (int64_t)done;
+}
+
 int64_t linux_socket_write(uint64_t fd, uint64_t buffer, uint64_t count)
 {
     linux_socket_t *socket = socket_get(fd);
     if (!socket) return -EBADF;
-    if (socket->is_local) {
-        if (!count) return 0;
-        if (socket->peer_closed || socket->local_peer >= SOCKET_COUNT ||
-            sockets[socket->local_peer].state == SOCKET_FREE) return -EPIPE;
-        linux_socket_t *peer = &sockets[socket->local_peer];
-        uint32_t available = LOCAL_SOCKET_BUFFER_SIZE - peer->local_size;
-        if (!available) return -EAGAIN;
-        uint64_t length = count < available ? count : available;
-        uint16_t tail = (uint16_t)((peer->local_head + peer->local_size) %
-                                   LOCAL_SOCKET_BUFFER_SIZE);
-        uint64_t first = LOCAL_SOCKET_BUFFER_SIZE - tail;
-        if (first > length) first = length;
-        if (!memory_copy_from_user(peer->local_buffer + tail, buffer, (size_t)first) ||
-            (first < length && !memory_copy_from_user(peer->local_buffer,
-                buffer + first, (size_t)(length - first)))) return -EFAULT;
-        trace_local_data("local send data", fd, length, peer->local_buffer + tail);
-        peer->local_size = (uint16_t)(peer->local_size + length);
-        io_event_signal();
-        return (int64_t)length;
-    }
+    if (socket->is_local) return local_write(fd, buffer, count);
     if (socket->net_tcp || socket->net_udp) return inet_send(socket, buffer, count, 0, 0, 0);
     if (socket->state != SOCKET_CONNECTED || active_socket != socket_index(fd))
         return -ENOTSOCK;

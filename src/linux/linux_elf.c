@@ -481,28 +481,23 @@ static int user_vector_copy(uint64_t source, const char *strings[EXEC_VECTOR_LIM
 /* Lê o arquivo inteiro para exec_image. 0 ou -errno. */
 static int exec_load_file(const char *path, uint32_t *size)
 {
-    char canonical[TMPFS_PATH_CAPACITY];
-    int temporary = tmpfs_canonical(path, canonical);
-    if (temporary < 0) return temporary;
-    if (temporary) {
-        int64_t node = tmpfs_lookup(canonical, 1);
-        if (node < 0) return (int)node;
-        if (tmpfs_is_directory((unsigned int)node)) return -13;
-        *size = tmpfs_size((unsigned int)node);
+    linux_exec_file_t file;
+    int error = linux_fs_exec_lookup(path, &file);
+    if (error) return error;
+    if (file.node) {
+        *size = tmpfs_size(file.node);
         if (!*size || *size > MAX_ELF_IMAGE) return -8;
-        tmpfs_load((unsigned int)node, 0, exec_image, *size);
+        tmpfs_load(file.node, 0, exec_image, *size);
         return 0;
     }
-    if (!ext4_read_start(path, size)) return -2;
+    if (!ext4_inode_read_start(file.inode, size)) return -5;
     if (!*size || *size > MAX_ELF_IMAGE) { ext4_read_end(); return -8; }
     uint8_t block[1024];
-    uint32_t offset = 0;
-    for (uint32_t index = 0; offset < *size; ++index) {
-        if (!ext4_read_block(index, block)) { ext4_read_end(); return -5; }
+    for (uint32_t offset = 0; offset < *size; offset += sizeof(block)) {
+        if (!ext4_read_block(offset / sizeof(block), block)) { ext4_read_end(); return -5; }
         uint32_t count = *size - offset;
         if (count > sizeof(block)) count = sizeof(block);
         for (uint32_t i = 0; i < count; ++i) exec_image[offset + i] = block[i];
-        offset += count;
     }
     ext4_read_end();
     return 0;

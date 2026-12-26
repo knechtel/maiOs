@@ -14,6 +14,9 @@ int maios_background_ssh_context(void) { return 0; }
 unsigned int task_current_id(void) { return 0; }
 void task_yield(void) { }
 
+int64_t maios_realtime_offset(void) { return 1700000000; }
+uint64_t scheduler_time_ns(void) { return 0; }
+
 static unsigned int critical_sections;
 void scheduler_critical_enter(void) { ++critical_sections; }
 void scheduler_critical_leave(void) { assert(critical_sections); --critical_sections; }

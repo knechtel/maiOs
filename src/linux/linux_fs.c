@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "ext4.h"
+#include "ext4_inode.h"
 #include "linux_compat.h"
 #include "linux_elf.h"
 #include "linux_fs.h"
@@ -40,9 +41,7 @@
 /* Caminhos de até 511 bytes, como o ext4 aceita (o Linux vai a 4095). Com 128,
  * o gem install rails falhava com ENAMETOOLONG nos arquivos dos gems. */
 #define LINUX_PATH_MAX 512u
-/* Entradas por diretório que o getdents enxerga, e o maior registro dirent64
- * (cabeçalho de 19 bytes + nome de 255 + NUL, alinhado a 8). */
-#define GETDENTS_ENTRIES 1024u
+/* O maior registro dirent64 (cabeçalho de 19 bytes + nome de 255 + NUL, alinhado a 8). */
 #define DIRENT_RECORD_MAX 280u
 #define FD_DEVNULL UINT8_MAX
 /* O console num descritor que não é 0-2 (dup, /dev/tty). Em 0-2 ele é a
@@ -64,11 +63,26 @@ _Static_assert(FILE_OBJECT_COUNT < FD_CONSOLE, "entradas reservadas");
 #define O_TRUNC 0x200u
 #define O_APPEND 0x400u
 #define O_DIRECTORY 0x10000u
+#define O_NOFOLLOW 0x20000u
+#define AT_FDCWD (-100)
+#define LINUX_EACCES 13
+#define LINUX_EEXIST 17
+#define LINUX_EXDEV 18
+#define LINUX_ELOOP 40
+#define LINUX_ENOSYS 38
+#define SYMLINK_LIMIT 40u
+#define KIND_FILE 1u
+#define KIND_DIRECTORY 2u
+#define KIND_SYMLINK 3u
 
 typedef struct {
     uint8_t used, readable, writable, modified, directory;
     uint8_t random_device; /* /dev/urandom or /dev/random */
     uint8_t cache;         /* page cache entry plus one for read-only ext4 files */
+    uint8_t unlinked;      /* o inode do ext4 já foi liberado: nada mais vai ao disco */
+    uint8_t shared;        /* outro files[] abriu o mesmo inode: ver file_refresh */
+    uint8_t stale;         /* o disco mudou depois que as páginas foram lidas */
+    uint32_t modified_time; /* mtime da última escrita ainda não gravada */
     uint32_t flags;
     uint32_t size, position, page_count, inode;
     /* Bytes alterados desde a última gravação no ext4 ([start, end)); só os
@@ -132,34 +146,214 @@ static uint16_t file_refs[FILE_OBJECT_COUNT];
 static uint8_t file_fds[MAIOS_TASK_LIMIT][FD_LIMIT];
 static uint8_t devnull_fds[MAIOS_TASK_LIMIT][DEVNULL_COUNT];
 static uint8_t file_cloexec[MAIOS_TASK_LIMIT][FD_LIMIT]; /* FD_CLOEXEC per descriptor */
-static char executable_paths[MAIOS_TASK_LIMIT][128];
+static char executable_paths[MAIOS_TASK_LIMIT][LINUX_PATH_MAX];
+/* Diretório atual de cada processo (caminho sem links, pode ser em /tmp). Vazio:
+ * o do shell do maiOS que iniciou a sessão. */
+static char working_directories[MAIOS_TASK_LIMIT][LINUX_PATH_MAX];
+static uint16_t file_masks[MAIOS_TASK_LIMIT]; /* umask */
+#define DEFAULT_UMASK 022u
 
 static unsigned int files_group(void)
 {
     return task_linux_files_group(task_current_id());
 }
 
+static int working_directory(char path[LINUX_PATH_MAX])
+{
+    unsigned int group = files_group();
+    if (group < MAIOS_TASK_LIMIT && working_directories[group][0]) {
+        strcpy(path, working_directories[group]);
+        return 1;
+    }
+    return ext4_pwd(path, LINUX_PATH_MAX);
+}
+
+/* DIRETÓRIO/caminho, sem resolver nada. 0 ou -errno. */
+static int join_path(const char *directory, const char *path, char absolute[LINUX_PATH_MAX])
+{
+    size_t length = strlen(directory), path_length = strlen(path);
+    int separator = length && directory[length - 1] != '/';
+    if (length + (size_t)separator + path_length >= LINUX_PATH_MAX) return -LINUX_ENAMETOOLONG;
+    memcpy(absolute, directory, length);
+    if (separator) absolute[length++] = '/';
+    memcpy(absolute + length, path, path_length + 1);
+    return 0;
+}
+
+static int absolute_path(const char *path, char absolute[LINUX_PATH_MAX])
+{
+    if (!*path) return -LINUX_ENOENT;
+    char directory[LINUX_PATH_MAX];
+    if (*path == '/') return join_path("", path, absolute);
+    return working_directory(directory) ? join_path(directory, path, absolute) : -LINUX_EIO;
+}
+
+/* Resultado de um caminho: `path` não tem links, "." nem "..". */
+typedef struct {
+    char path[LINUX_PATH_MAX];
+    uint8_t temporary;  /* em /tmp (tmpfs) */
+    uint8_t kind;       /* KIND_*; 0: só falta o último nome */
+    uint32_t parent;    /* inode do diretório (ext4) */
+    uint32_t inode;     /* ext4 */
+    uint32_t node;      /* tmpfs */
+} resolved_t;
+
+static const char *leaf_name(const resolved_t *file)
+{
+    return strrchr(file->path, '/') + 1;
+}
+
+static uint8_t mode_kind(uint16_t mode)
+{
+    mode &= 0170000;
+    return mode == 0040000 ? KIND_DIRECTORY : mode == 0120000 ? KIND_SYMLINK : KIND_FILE;
+}
+
+/* Um passo: procura `name` no diretório at. kind fica 0 se não existe. */
+static int resolve_step(resolved_t *at, const char *name)
+{
+    size_t length = strlen(at->path);
+    int separator = length > 1;
+    if (length + (size_t)separator + strlen(name) >= LINUX_PATH_MAX) return -LINUX_ENAMETOOLONG;
+    if (separator) at->path[length++] = '/';
+    strcpy(at->path + length, name);
+    at->parent = at->inode;
+    at->kind = 0;
+    if (!at->temporary && strcmp(at->path, "/tmp") == 0) {
+        at->temporary = 1;
+        at->inode = at->parent = 0;
+    }
+    if (at->temporary) {
+        int64_t node = tmpfs_lookup(at->path, 0);
+        tmpfs_info_t info;
+        if (node == -LINUX_ENOENT) { at->node = 0; return 0; }
+        if (node < 0) return (int)node;
+        if (!tmpfs_info((unsigned int)node, &info)) return -LINUX_ENOENT;
+        at->node = (uint32_t)node;
+        at->kind = mode_kind(info.mode);
+        return 0;
+    }
+    uint16_t mode;
+    int found = ext4_lookup(at->parent, name, &at->inode, &mode);
+    if (found < 0) return -LINUX_EIO;
+    if (found) at->kind = mode_kind(mode);
+    else at->inode = 0;
+    return 0;
+}
+
+static void resolve_root(resolved_t *at)
+{
+    memset(at, 0, sizeof(*at));
+    at->path[0] = '/';
+    at->kind = KIND_DIRECTORY;
+    at->inode = at->parent = EXT4_ROOT_INODE;
+}
+
+/* Volta ao diretório pai de `at`, refazendo o caminho desde a raiz. */
+static int resolve_parent(resolved_t *at)
+{
+    char path[LINUX_PATH_MAX];
+    strcpy(path, at->path);
+    *strrchr(path, '/') = 0;
+    resolve_root(at);
+    for (char *cursor = path; *cursor;) {
+        char *name = ++cursor;
+        while (*cursor && *cursor != '/') ++cursor;
+        char end = *cursor;
+        *cursor = 0;
+        int error = resolve_step(at, name);
+        if (error) return error;
+        if (at->kind != KIND_DIRECTORY) return -LINUX_ENOENT;
+        *cursor = end;
+    }
+    return 0;
+}
+
+/* Resolve um caminho absoluto, passando pelo ext4 e pelo /tmp. Se só o último
+ * nome não existe, devolve 0 com kind 0. follow: segue um link no último nome.
+ * 0 ou -errno. */
+static int resolve(const char *absolute, int follow, resolved_t *at)
+{
+    char pending[2 * LINUX_PATH_MAX], name[EXT4_NAME_MAX + 1];
+    unsigned int links = 0;
+    size_t cursor = 0;
+    strcpy(pending, absolute);
+    resolve_root(at);
+    for (;;) {
+        while (pending[cursor] == '/') ++cursor;
+        if (!pending[cursor]) return 0;
+        size_t length = 0;
+        while (pending[cursor] && pending[cursor] != '/') {
+            if (length == EXT4_NAME_MAX) return -LINUX_ENAMETOOLONG;
+            name[length++] = pending[cursor++];
+        }
+        name[length] = 0;
+        size_t rest = cursor;
+        while (pending[rest] == '/') ++rest;
+        int last = !pending[rest], slash = pending[cursor] == '/';
+        if (at->kind != KIND_DIRECTORY) return at->kind ? -LINUX_ENOTDIR : -LINUX_ENOENT;
+        if (strcmp(name, ".") == 0) continue;
+        if (strcmp(name, "..") == 0) {
+            int error = at->path[1] ? resolve_parent(at) : 0;
+            if (error) return error;
+            continue;
+        }
+        resolved_t directory = *at;
+        int error = resolve_step(at, name);
+        if (error) return error;
+        if (!at->kind) return last ? 0 : -LINUX_ENOENT;
+        if (at->kind == KIND_SYMLINK && (follow || !last || slash)) {
+            if (++links > SYMLINK_LIMIT) return -LINUX_ELOOP;
+            char target[2 * LINUX_PATH_MAX];
+            int64_t size = at->temporary ? tmpfs_readlink(at->path, target, LINUX_PATH_MAX - 1)
+                                         : ext4_inode_target(at->inode, target, LINUX_PATH_MAX);
+            if (size <= 0) return size < 0 ? (int)size : -LINUX_EIO;
+            size_t remaining = strlen(pending + cursor);
+            if ((size_t)size + remaining >= sizeof(pending)) return -LINUX_ENAMETOOLONG;
+            memcpy(target + size, pending + cursor, remaining + 1);
+            memcpy(pending, target, (size_t)size + remaining + 1);
+            cursor = 0;
+            if (pending[0] == '/') resolve_root(at);
+            else *at = directory;
+            continue;
+        }
+        if (at->kind != KIND_DIRECTORY && slash && last) return -LINUX_ENOTDIR;
+    }
+}
+
 static void linux_fs_set_executable_path_unlocked(const char *path)
 {
     unsigned int group = files_group();
     if (group >= MAIOS_TASK_LIMIT) return;
-    char *destination = executable_paths[group];
-    size_t i = 0;
-    if (path && *path) {
-        /* /proc/self/exe é sempre absoluto; a glibc aborta se não for. */
-        if (*path != '/') {
-            char directory[LINUX_PATH_MAX];
-            if (ext4_pwd(directory, sizeof(directory)))
-                while (directory[i] && i + 2 < sizeof(executable_paths[0])) {
-                    destination[i] = directory[i];
-                    ++i;
-                }
-            if (!i || destination[i - 1] != '/') destination[i++] = '/';
-            while (path[0] == '.' && path[1] == '/') path += 2;
-        }
-        while (*path && i + 1 < sizeof(executable_paths[0])) destination[i++] = *path++;
+    char *destination = executable_paths[group], absolute[LINUX_PATH_MAX];
+    resolved_t file;
+    destination[0] = 0;
+    /* /proc/self/exe é absoluto e sem links; a glibc aborta se não for. */
+    if (path && *path && !absolute_path(path, absolute))
+        strcpy(destination, !resolve(absolute, 1, &file) && file.kind ? file.path : absolute);
+}
+
+int linux_fs_exec_lookup(const char *path, linux_exec_file_t *file)
+{
+    char absolute[LINUX_PATH_MAX];
+    resolved_t found;
+    fs_lock_enter();
+    int error = absolute_path(path, absolute);
+    if (!error) error = resolve(absolute, 1, &found);
+    if (!error && !found.kind) error = -LINUX_ENOENT;
+    if (!error) {
+        uint16_t mode = 0;
+        ext4_info_t info;
+        tmpfs_info_t temporary;
+        if (found.temporary ? tmpfs_info(found.node, &temporary) : ext4_inode_info(found.inode, &info))
+            mode = found.temporary ? temporary.mode : info.mode;
+        /* Root também precisa de algum bit x para executar. */
+        if (found.kind != KIND_FILE || !(mode & 0111)) error = -LINUX_EACCES;
+        file->inode = found.inode;
+        file->node = found.node;
     }
-    destination[i] = 0;
+    fs_lock_leave();
+    return error;
 }
 
 /* A entrada aponta para files[]? */
@@ -195,61 +389,45 @@ static int copy_user_string(uint64_t source, char *destination, size_t capacity)
     return -LINUX_ENAMETOOLONG;
 }
 
-static int split_parent(const char *path, char *parent, char *leaf)
+static linux_file_t *get_file(uint64_t fd)
 {
-    char work[LINUX_PATH_MAX];
-    size_t length = 0;
-    while (path[length] && length < sizeof(work) - 1) { work[length] = path[length]; ++length; }
-    if (!length || path[length]) return 0;
-    work[length] = 0;
-    char *slash = 0;
-    for (size_t i = 0; i < length; ++i) if (work[i] == '/') slash = &work[i];
-    char *name = slash ? slash + 1 : work;
-    size_t name_length = 0;
-    while (name[name_length]) ++name_length;
-    if (!name_length || name_length > EXT4_NAME_MAX || (name_length == 1 && name[0] == '.') ||
-        (name_length == 2 && name[0] == '.' && name[1] == '.')) return 0;
-    for (size_t i = 0; i <= name_length; ++i) leaf[i] = name[i];
-    if (slash) {
-        size_t parent_length = slash == work ? 1 : (size_t)(slash - work);
-        if (parent_length == 1 && slash == work) parent[0] = '/';
-        else for (size_t i = 0; i < parent_length; ++i) parent[i] = work[i];
-        parent[parent_length] = 0;
-    } else {
-        if (!ext4_pwd(parent, LINUX_PATH_MAX)) return 0;
-    }
-    return 1;
+    unsigned int group = files_group();
+    if (group >= MAIOS_TASK_LIMIT || fd >= FD_LIMIT) return 0;
+    uint8_t entry = file_fds[group][fd];
+    return entry_is_file(entry) ? &files[entry - 1u] : 0;
 }
 
-static int path_enter(const char *path, char *old_directory, char *basename)
+/* Caminho do usuário em forma absoluta: relativo a dirfd (AT_FDCWD ou um
+ * diretório aberto). 0 ou -errno. */
+static int user_path_at(uint64_t dirfd, uint64_t user_path, char absolute[LINUX_PATH_MAX])
 {
-    if (!path || !*path || !ext4_pwd(old_directory, LINUX_PATH_MAX)) return 0;
-    size_t length = 0;
-    while (path[length] && length < LINUX_PATH_MAX - 1) ++length;
-    if (!length || path[length]) return 0;
-    char work[LINUX_PATH_MAX];
-    for (size_t i = 0; i <= length; ++i) work[i] = path[i];
-    char *slash = 0;
-    for (size_t i = 0; i < length; ++i) if (work[i] == '/') slash = &work[i];
-    char *leaf = slash ? slash + 1 : work;
-    if (!*leaf || (*leaf == '.' && !leaf[1]) ||
-        (*leaf == '.' && leaf[1] == '.' && !leaf[2])) return 0;
-    size_t leaf_length = 0;
-    while (leaf[leaf_length]) ++leaf_length;
-    if (leaf_length > EXT4_NAME_MAX) return 0;
-    for (size_t i = 0; i <= leaf_length; ++i) basename[i] = leaf[i];
-    if (slash) {
-        if (slash == work) slash[1] = 0;
-        else *slash = 0;
-        if (!ext4_chdir(work)) return 0;
-    }
-    return 1;
+    char path[LINUX_PATH_MAX];
+    int error = copy_user_string(user_path, path, sizeof(path));
+    if (error) return error;
+    if (!*path) return -LINUX_ENOENT;
+    if (*path == '/' || (int32_t)dirfd == AT_FDCWD) return absolute_path(path, absolute);
+    const linux_file_t *directory = get_file(dirfd);
+    if (!directory) return -LINUX_EBADF;
+    if (!directory->directory) return -LINUX_ENOTDIR;
+    return join_path(directory->path, path, absolute);
 }
 
-static void path_leave(const char *old_directory)
+/* O caminho só existe para open(): dispositivos e arquivos gerados. */
+static int is_special_path(const char *path)
 {
-    ext4_chdir(old_directory);
+    return strncmp(path, "/dev/", 5) == 0 || strncmp(path, "/proc/", 6) == 0 ||
+           strcmp(path, "/etc/hosts") == 0 || strcmp(path, "/etc/resolv.conf") == 0;
 }
+
+static int resolve_user(uint64_t dirfd, uint64_t user_path, int follow, resolved_t *file)
+{
+    char absolute[LINUX_PATH_MAX];
+    int error = user_path_at(dirfd, user_path, absolute);
+    return error ? error : resolve(absolute, follow, file);
+}
+
+
+
 
 static uint64_t *page_slot(linux_file_t *file, uint32_t index, int allocate)
 {
@@ -299,13 +477,10 @@ static void cache_invalidate(uint32_t inode)
         }
 }
 
-/* Finds or loads the cache entry for a file in the current ext4 directory.
- * Returns its index, or a negative errno (-ENOMEM: caller should fall back
+/* Finds or loads the cache entry for a file. Returns its index, or a negative errno (-ENOMEM: caller should fall back
  * to a private copy). */
-static int cache_acquire(const char *path, const char *basename, uint32_t size)
+static int cache_acquire(uint32_t inode, uint32_t size)
 {
-    uint32_t inode;
-    if (!ext4_inode_number(path, &inode) || !inode) return -LINUX_ENOMEM;
     uint64_t now = scheduler_ticks();
     for (unsigned int i = 0; i < CACHE_COUNT; ++i)
         if (caches[i].used && caches[i].inode == inode && caches[i].size == size) {
@@ -337,7 +512,7 @@ static int cache_acquire(const char *path, const char *basename, uint32_t size)
     entry->inode = inode;
     entry->size = size;
     uint32_t file_size = 0;
-    int started = ext4_read_start(basename, &file_size);
+    int started = ext4_inode_read_start(inode, &file_size);
     if (!started || file_size != size) {
         if (started) ext4_read_end();
         memset(entry, 0, sizeof(*entry));
@@ -448,12 +623,22 @@ static void mark_dirty(linux_file_t *file, uint32_t start, uint32_t end)
     if (end > file->dirty_end) file->dirty_end = end;
 }
 
+static int same_inode(const linux_file_t *a, const linux_file_t *b)
+{
+    return !a->tmpfs && !b->tmpfs && !a->unlinked && !b->unlinked && !a->directory &&
+           !a->random_device && a->inode == b->inode;
+}
+
+static void mark_modified(linux_file_t *file)
+{
+    file->modified = 1;
+    file->modified_time = ext4_time();
+}
+
 static int flush_file(linux_file_t *file)
 {
-    if (!file->used || !file->modified || file->tmpfs) return 1;
-    char old_directory[LINUX_PATH_MAX], basename[EXT4_NAME_MAX + 1];
-    if (!path_enter(file->path, old_directory, basename)) return 0;
-    if (!ext4_write_begin(basename)) { path_leave(old_directory); return 0; }
+    if (!file->used || !file->modified || file->tmpfs || file->unlinked) return 1;
+    if (!ext4_inode_write_begin(file->inode)) return 0;
     uint8_t block[FILE_BLOCK_SIZE];
     int ok = 1;
     uint32_t blocks = (file->size + FILE_BLOCK_SIZE - 1) / FILE_BLOCK_SIZE;
@@ -469,14 +654,64 @@ static int flush_file(linux_file_t *file)
     }
     /* O tamanho vai para o inode mesmo sem blocos alterados (O_TRUNC); se um
      * bloco falhou, ele fica com o conteúdo antigo e a chamada dá EIO. */
-    ok = ext4_write_finish(file->size) && ok;
-    path_leave(old_directory);
+    ok = ext4_write_finish_time(file->size, file->modified_time) && ok;
     cache_invalidate(file->inode);
+    if (file->shared)
+        for (size_t i = 0; i < FILE_OBJECT_COUNT; ++i)
+            if (&files[i] != file && files[i].used && same_inode(&files[i], file)) files[i].stale = 1;
     if (ok) {
         file->modified = 0;
         file->dirty_start = file->dirty_end = 0;
     }
     return ok;
+}
+
+/* Lê do ext4 para páginas próprias do arquivo. 0 ou -errno. */
+static int load_file(linux_file_t *file)
+{
+    uint32_t size;
+    if (!ext4_inode_read_start(file->inode, &size)) return -LINUX_EIO;
+    int error = size > FILE_MAX_SIZE || !reserve_pages(file, (size + 4095u) / 4096u) ? -LINUX_ENOMEM : 0;
+    uint8_t block[FILE_BLOCK_SIZE];
+    for (uint32_t offset = 0; !error && offset < size; offset += FILE_BLOCK_SIZE) {
+        size_t count = size - offset < FILE_BLOCK_SIZE ? size - offset : FILE_BLOCK_SIZE;
+        if (!ext4_read_block(offset / FILE_BLOCK_SIZE, block)) error = -LINUX_EIO;
+        else file_store(file, offset, block, count);
+    }
+    ext4_read_end();
+    if (!error) file->size = size;
+    return error;
+}
+
+/* Cada files[] tem a própria cópia do conteúdo. Se o mesmo arquivo foi aberto
+ * mais de uma vez, grava o que os outros mudaram e relê antes de cada uso, para
+ * que todos vejam o mesmo conteúdo. 0 ou -errno. */
+static int file_refresh(linux_file_t *file)
+{
+    if (!file->shared || file->unlinked) return 0;
+    for (size_t i = 0; i < FILE_OBJECT_COUNT; ++i)
+        if (&files[i] != file && files[i].used && files[i].modified && same_inode(&files[i], file))
+            (void)flush_file(&files[i]);
+    if (!file->stale) return 0;
+    if (!flush_file(file)) return -LINUX_EIO;
+    if (file->cache) {
+        --caches[file->cache - 1u].opens;
+        file->cache = 0;
+    }
+    release_file_pages(file);
+    file->page_count = 0;
+    file->stale = 0;
+    return load_file(file);
+}
+
+/* Um arquivo aberto agora divide o inode com os já abertos. */
+static void file_share(linux_file_t *file)
+{
+    for (size_t i = 0; i < FILE_OBJECT_COUNT; ++i)
+        if (&files[i] != file && files[i].used && same_inode(&files[i], file)) {
+            files[i].shared = file->shared = 1;
+            (void)flush_file(&files[i]);
+        }
 }
 
 static int release_file(unsigned int index)
@@ -494,6 +729,8 @@ static void linux_fs_process_reset_unlocked(void)
     memset(file_refs, 0, sizeof(file_refs));
     memset(devnull_fds, 0, sizeof(devnull_fds));
     memset(executable_paths, 0, sizeof(executable_paths));
+    memset(working_directories, 0, sizeof(working_directories));
+    for (size_t i = 0; i < MAIOS_TASK_LIMIT; ++i) file_masks[i] = DEFAULT_UMASK;
     for (size_t i = 0; i < FILE_OBJECT_COUNT; ++i) {
         if (files[i].used) flush_file(&files[i]);
         discard_file(&files[i]);
@@ -518,6 +755,8 @@ static void linux_fs_process_fork_unlocked(unsigned int parent, unsigned int chi
     }
     memcpy(devnull_fds[target], devnull_fds[source], sizeof(devnull_fds[0]));
     memcpy(executable_paths[target], executable_paths[source], sizeof(executable_paths[0]));
+    memcpy(working_directories[target], working_directories[source], sizeof(working_directories[0]));
+    file_masks[target] = file_masks[source];
 }
 
 static void linux_fs_process_exit_unlocked(unsigned int group, int last_group_reference)
@@ -531,6 +770,8 @@ static void linux_fs_process_exit_unlocked(unsigned int group, int last_group_re
     }
     memset(devnull_fds[group], 0, sizeof(devnull_fds[0]));
     executable_paths[group][0] = 0;
+    working_directories[group][0] = 0;
+    file_masks[group] = DEFAULT_UMASK;
 }
 
 /* Menor descritor livre a partir de minimum, ou -1. */
@@ -666,52 +907,44 @@ static int64_t open_stack_map(uint64_t flags)
     return publish_file(group, descriptor, (unsigned int)index);
 }
 
-static int64_t open_tmpfs(unsigned int group, const char *canonical, uint64_t flags)
+static uint16_t creation_mode(unsigned int group, uint64_t mode)
 {
-    int writable = (flags & O_ACCMODE) != 0;
-    int64_t node = tmpfs_lookup(canonical, 1);
-    if (node > 0 && (flags & O_CREAT) && (flags & O_EXCL)) return -17;
-    if (node == -LINUX_ENOENT && (flags & O_CREAT)) {
-        /* A dangling symlink is not followed when creating; create the name itself. */
-        node = tmpfs_create(canonical, 0, 0);
-        if (node == -17) return -17;
-    }
-    if (node < 0) return node;
-    int directory = tmpfs_is_directory((unsigned int)node);
-    if (directory && (writable || (flags & (O_CREAT | O_TRUNC)))) return -LINUX_EISDIR;
-    if (!directory && (flags & O_DIRECTORY)) return -LINUX_ENOTDIR;
+    return (uint16_t)(mode & 07777u & ~(uint64_t)file_masks[group]);
+}
+
+/* files[] novo para `at`, já com os campos comuns. */
+static linux_file_t *new_file(int index, const resolved_t *at, uint64_t flags)
+{
+    linux_file_t *file = &files[index];
+    memset(file, 0, sizeof(*file));
+    file->used = 1;
+    file->directory = at->kind == KIND_DIRECTORY;
+    file->readable = (flags & O_ACCMODE) != O_WRONLY;
+    file->writable = (flags & O_ACCMODE) != 0 && !file->directory;
+    file->flags = (uint32_t)flags;
+    file->inode = at->inode;
+    strcpy(file->path, at->path);
+    return file;
+}
+
+static int64_t open_tmpfs(unsigned int group, resolved_t *at, uint64_t flags, uint64_t mode)
+{
     unsigned int descriptor;
     int index = find_file_slot(group, &descriptor);
     if (index < 0) return -24;
-    if (!directory && writable && (flags & O_TRUNC)) {
+    int64_t node = at->kind ? (int64_t)at->node
+                            : tmpfs_create(at->path, 0, 0, creation_mode(group, mode));
+    if (node < 0) return node;
+    if (at->kind && (flags & O_TRUNC) && (flags & O_ACCMODE)) {
         int64_t truncated = tmpfs_truncate((unsigned int)node, 0);
         if (truncated < 0) return truncated;
     }
-    linux_file_t *file = &files[index];
-    for (size_t i = 0; i < sizeof(*file); ++i) ((uint8_t *)file)[i] = 0;
+    linux_file_t *file = new_file(index, at, flags);
     tmpfs_ref((unsigned int)node);
     file->tmpfs = (uint32_t)node;
-    file->used = 1;
-    file->directory = (uint8_t)directory;
-    file->readable = (flags & O_ACCMODE) != O_WRONLY;
-    file->writable = (uint8_t)(writable && !directory);
-    file->flags = (uint32_t)flags;
     file->inode = (uint32_t)tmpfs_inode((unsigned int)node);
     if (flags & O_APPEND) file->position = tmpfs_size((unsigned int)node);
-    size_t n = 0;
-    while (canonical[n] && n + 1 < sizeof(file->path)) { file->path[n] = canonical[n]; ++n; }
-    file->path[n] = 0;
     return publish_file(group, descriptor, (unsigned int)index);
-}
-
-/* Returns 1 and the canonical path when user_path is inside /tmp, 0 for ext4
- * paths, or a negative errno. */
-static int tmpfs_user_path(uint64_t user_path, char canonical[LINUX_PATH_MAX])
-{
-    char path[LINUX_PATH_MAX];
-    int copied = copy_user_string(user_path, path, sizeof(path));
-    if (copied) return copied;
-    return tmpfs_canonical(path, canonical);
 }
 
 static uint32_t current_size(const linux_file_t *file)
@@ -721,10 +954,8 @@ static uint32_t current_size(const linux_file_t *file)
 
 static int64_t linux_fs_openat_unlocked(uint64_t dirfd, uint64_t user_path, uint64_t flags, uint64_t mode)
 {
-    (void)mode;
-    if ((int32_t)dirfd != -100) return -LINUX_EBADF;
     char path[LINUX_PATH_MAX];
-    int copied = copy_user_string(user_path, path, sizeof(path));
+    int copied = user_path_at(dirfd, user_path, path);
     if (copied) return copied;
     if (strcmp(path, "/proc/self/maps") == 0) return open_stack_map(flags);
     int64_t generated = open_network_config(path, flags);
@@ -763,141 +994,54 @@ static int64_t linux_fs_openat_unlocked(uint64_t dirfd, uint64_t user_path, uint
     }
     int64_t pty_fd = linux_pty_open_path(path, flags);
     if (pty_fd != -38) return pty_fd;
-    char canonical[LINUX_PATH_MAX];
-    int temporary = tmpfs_canonical(path, canonical);
-    if (temporary < 0) return temporary;
-    if (temporary) return open_tmpfs(group, canonical, flags);
-    if (!ext4_resolve_path(path, canonical, sizeof(canonical), (flags & O_CREAT) != 0))
-        return -LINUX_ENOENT;
-    char prior_directory[LINUX_PATH_MAX];
-    if (!ext4_pwd(prior_directory, sizeof(prior_directory))) return -LINUX_EIO;
-    if (ext4_chdir(canonical)) {
-        if (flags & (O_CREAT | O_TRUNC)) { (void)ext4_chdir(prior_directory); return -LINUX_EISDIR; }
-        unsigned int descriptor;
-        int index = find_file_slot(group, &descriptor);
-        if (index < 0) { (void)ext4_chdir(prior_directory); return -24; }
-        linux_file_t *file = &files[index];
-        for (size_t i = 0; i < sizeof(*file); ++i) ((uint8_t *)file)[i] = 0;
-        file->used = file->directory = 1;
-        file->readable = (flags & O_ACCMODE) != O_WRONLY;
-        file->flags = (uint32_t)flags;
-        file->write_errors = ext4_write_errors();
-        size_t n = 0; while (canonical[n] && n + 1 < sizeof(file->path)) { file->path[n] = canonical[n]; ++n; }
-        file->path[n] = 0;
-        if (!ext4_inode_number(file->path, &file->inode)) {
-            discard_file(file); (void)ext4_chdir(prior_directory); return -LINUX_EIO;
-        }
-        (void)ext4_chdir(prior_directory);
-        return publish_file(group, descriptor, (unsigned int)index);
-    }
-    (void)ext4_chdir(prior_directory);
-    if (flags & O_DIRECTORY) return -LINUX_ENOTDIR;
-    char original_directory[LINUX_PATH_MAX], basename[EXT4_NAME_MAX + 1];
-    if (!path_enter(canonical, original_directory, basename)) return -LINUX_ENOENT;
-    char absolute[LINUX_PATH_MAX];
-    size_t canonical_length = 0;
-    while (canonical[canonical_length] && canonical_length < sizeof(absolute) - 1) {
-        absolute[canonical_length] = canonical[canonical_length];
-        ++canonical_length;
-    }
-    absolute[canonical_length] = 0;
+    resolved_t at;
+    int exclusive = (flags & O_CREAT) && (flags & O_EXCL);
+    int error = resolve(path, !(flags & O_NOFOLLOW) && !exclusive, &at);
+    if (error) return error;
+    if (at.kind && exclusive) return -LINUX_EEXIST;
+    if (at.kind == KIND_SYMLINK) return -LINUX_ELOOP;
+    if (!at.kind && !(flags & O_CREAT)) return -LINUX_ENOENT;
+    if (!at.kind && path[strlen(path) - 1] == '/') return -LINUX_EISDIR;
+    if (at.kind == KIND_DIRECTORY && (flags & (O_ACCMODE | O_CREAT | O_TRUNC))) return -LINUX_EISDIR;
+    if (at.kind == KIND_FILE && (flags & O_DIRECTORY)) return -LINUX_ENOTDIR;
+    if (at.temporary) return open_tmpfs(group, &at, flags, mode);
 
-    uint32_t file_size = 0;
-    int exists = ext4_read_start(basename, &file_size);
-    if (exists) ext4_read_end();
-    if (exists && (flags & O_CREAT) && (flags & O_EXCL)) {
-        path_leave(original_directory); return -17;
-    }
-    if (!exists && !(flags & O_CREAT)) {
-        path_leave(original_directory); return -LINUX_ENOENT;
-    }
-    if (file_size > FILE_MAX_SIZE) {
-        path_leave(original_directory); return -LINUX_ENOMEM;
-    }
     unsigned int descriptor;
     int index = find_file_slot(group, &descriptor);
-    if (index < 0) { path_leave(original_directory); return -24; }
-    linux_file_t *file = &files[index];
-    for (size_t i = 0; i < sizeof(*file); ++i) ((uint8_t *)file)[i] = 0;
-    file->used = 1;
-    file->readable = (flags & O_ACCMODE) != O_WRONLY;
-    file->writable = (flags & O_ACCMODE) != 0;
-    file->flags = (uint32_t)flags;
-    file->size = file_size;
+    if (index < 0) return -24;
+    if (!at.kind) {
+        error = ext4_create_at(at.parent, leaf_name(&at), creation_mode(group, mode), &at.inode);
+        if (error) return error;
+    }
+    linux_file_t *file = new_file(index, &at, flags);
     file->write_errors = ext4_write_errors();
-    for (size_t i = 0; i < sizeof(file->path); ++i) file->path[i] = absolute[i];
+    if (at.kind != KIND_FILE) return publish_file(group, descriptor, (unsigned int)index);
 
-    if (!exists) {
-        int created = ext4_write(basename, (const uint8_t *)"", 0);
-        path_leave(original_directory);
-        if (!created) {
-            discard_file(file);
-            return -LINUX_EIO;
-        }
-        if (!ext4_inode_number(file->path, &file->inode)) {
-            discard_file(file); return -LINUX_EIO;
-        }
-        return publish_file(group, descriptor, (unsigned int)index);
+    file_share(file);
+    file->stale = 0; /* ainda não leu nada */
+    ext4_info_t info;
+    if (!ext4_inode_info(at.inode, &info)) error = -LINUX_EIO;
+    else if (info.size > FILE_MAX_SIZE) error = -LINUX_ENOMEM;
+    else if ((flags & O_TRUNC) && file->writable) mark_modified(file);
+    else if (info.size) {
+        int cached = file->writable ? -LINUX_ENOMEM : cache_acquire(at.inode, info.size);
+        if (cached >= 0) {
+            file->cache = (uint8_t)(cached + 1);
+            file->size = info.size;
+        } else error = cached == -LINUX_EIO ? cached : load_file(file);
     }
-    if (!file->writable && file_size) {
-        int cached = cache_acquire(file->path, basename, file_size);
-        if (cached == -LINUX_EIO) {
-            path_leave(original_directory);
-            discard_file(file);
-            return -LINUX_EIO;
-        }
-        if (cached >= 0) file->cache = (uint8_t)(cached + 1);
-    }
-    if (!file->cache && !(flags & O_TRUNC) && file_size) {
-        uint32_t pages = (file_size + 4095u) / 4096u;
-        if (!reserve_pages(file, pages)) {
-            path_leave(original_directory);
-            discard_file(file);
-            return -LINUX_ENOMEM;
-        }
-        if (!ext4_read_start(basename, &file_size)) {
-            path_leave(original_directory);
-            discard_file(file);
-            return -LINUX_EIO;
-        }
-        uint8_t block[FILE_BLOCK_SIZE];
-        uint32_t offset = 0;
-        int ok = 1;
-        for (uint32_t i = 0; offset < file_size; ++i) {
-            if (!ext4_read_block(i, block)) { ok = 0; break; }
-            size_t count = file_size - offset;
-            if (count > sizeof(block)) count = sizeof(block);
-            file_store(file, offset, block, count);
-            offset += (uint32_t)count;
-        }
-        ext4_read_end();
-        if (!ok) {
-            path_leave(original_directory);
-            discard_file(file);
-            return -LINUX_EIO;
-        }
-    }
-    if (flags & O_TRUNC) { file->size = 0; file->modified = 1; }
+    if (error) { discard_file(file); return error; }
+    /* Quem lê o mesmo arquivo precisa ver o tamanho zero já. */
+    if (file->shared && file->modified) (void)flush_file(file);
     if (flags & O_APPEND) file->position = file->size;
-    path_leave(original_directory);
-    if (!ext4_inode_number(file->path, &file->inode)) {
-        discard_file(file); return -LINUX_EIO;
-    }
     return publish_file(group, descriptor, (unsigned int)index);
 }
 
 static int64_t linux_fs_open_unlocked(uint64_t user_path, uint64_t flags, uint64_t mode)
 {
-    return linux_fs_openat((uint64_t)(int64_t)-100, user_path, flags, mode);
+    return linux_fs_openat((uint64_t)(int64_t)AT_FDCWD, user_path, flags, mode);
 }
 
-static linux_file_t *get_file(uint64_t fd)
-{
-    unsigned int group = files_group();
-    if (group >= MAIOS_TASK_LIMIT || fd >= FD_LIMIT) return 0;
-    uint8_t entry = file_fds[group][fd];
-    return entry_is_file(entry) ? &files[entry - 1u] : 0;
-}
 
 static int linux_fs_fd_valid_unlocked(uint64_t fd)
 {
@@ -962,6 +1106,8 @@ static int64_t linux_fs_read_unlocked(uint64_t fd, uint64_t buffer, uint64_t cou
         }
         return (int64_t)done;
     }
+    int refreshed = file_refresh(file);
+    if (refreshed) return refreshed;
     uint64_t position = positional ? offset : file->position;
     uint32_t file_size = current_size(file);
     if (position >= file_size || !count) return 0;
@@ -992,6 +1138,8 @@ static int64_t linux_fs_write_unlocked(uint64_t fd, uint64_t buffer, uint64_t co
     if (file->directory) return -LINUX_EISDIR;
     if (file->random_device) return (int64_t)count;
     if (!count) return 0;
+    int refreshed = file_refresh(file);
+    if (refreshed) return refreshed;
     uint64_t position = positional ? offset : file->position;
     if (!positional && (file->flags & O_APPEND)) position = current_size(file);
     if (file->tmpfs) {
@@ -1026,10 +1174,11 @@ static int64_t linux_fs_write_unlocked(uint64_t fd, uint64_t buffer, uint64_t co
         file_store(file, (uint32_t)(position + done), chunk, size);
         done += size;
     }
+    if (position > file->size) mark_dirty(file, file->size, (uint32_t)position);
     if (position + done > file->size) file->size = (uint32_t)(position + done);
     if (!positional) file->position = (uint32_t)(position + done);
     mark_dirty(file, (uint32_t)position, (uint32_t)(position + done));
-    file->modified = 1;
+    mark_modified(file);
     return (int64_t)done;
 }
 
@@ -1042,6 +1191,8 @@ static int64_t linux_fs_seek_unlocked(uint64_t fd, int64_t offset, uint64_t when
         file->position = (uint32_t)offset;
         return offset;
     }
+    int refreshed = whence == 2 ? file_refresh(file) : 0;
+    if (refreshed) return refreshed;
     int64_t base = whence == 0 ? 0 : whence == 1 ? (int64_t)file->position :
                    whence == 2 ? (int64_t)current_size(file) : -1;
     if (base < 0 || offset < -base || offset > (int64_t)FILE_MAX_SIZE - base)
@@ -1063,9 +1214,11 @@ static int64_t linux_fs_statfs_unlocked(uint64_t target, int is_fd, uint64_t use
         linux_file_t *file = target >= 3 ? get_file(target) : 0;
         temporary = file && file->tmpfs;
     } else {
-        char canonical[LINUX_PATH_MAX];
-        temporary = tmpfs_user_path(target, canonical);
-        if (temporary < 0) return temporary;
+        resolved_t at;
+        int error = resolve_user((uint64_t)(int64_t)AT_FDCWD, target, 1, &at);
+        if (error) return error;
+        if (!at.kind) return -LINUX_ENOENT;
+        temporary = at.temporary;
     }
     /* Real capacities matter: Firefox sizes its site-data quota (localStorage,
        IndexedDB) from the free space here, and zero makes every write fail. */
@@ -1081,6 +1234,38 @@ static int64_t linux_fs_statfs_unlocked(uint64_t target, int is_fd, uint64_t use
     info.bavail = info.bfree;
     info.namelen = 255;
     return memory_copy_to_user(user_buffer, &info, sizeof(info)) ? 0 : -LINUX_EFAULT;
+}
+
+static int stat_tmpfs(uint32_t node, linux_stat_t *stat)
+{
+    tmpfs_info_t info;
+    if (!tmpfs_info(node, &info)) return 0;
+    *stat = (linux_stat_t){ .st_dev = 2, /* the inode numbers are separate from ext4's */
+        .st_ino = info.inode, .st_nlink = info.links, .st_mode = info.mode,
+        .st_uid = info.uid, .st_gid = info.gid, .st_size = info.size, .st_blksize = 4096,
+        .st_blocks = (info.size + 511u) / 512u, .atime_sec = info.atime,
+        .mtime_sec = info.mtime, .ctime_sec = info.ctime };
+    return 1;
+}
+
+static int stat_inode(uint32_t inode, linux_stat_t *stat)
+{
+    ext4_info_t info;
+    if (!ext4_inode_info(inode, &info)) return 0;
+    *stat = (linux_stat_t){ .st_dev = 1, .st_ino = inode, .st_nlink = info.links,
+        .st_mode = info.mode, .st_uid = info.uid, .st_gid = info.gid, .st_size = info.size,
+        .st_blksize = 4096, .st_blocks = info.sectors, .atime_sec = info.atime,
+        .mtime_sec = info.mtime, .ctime_sec = info.ctime };
+    /* O que algum processo escreveu e ainda não foi ao disco. */
+    for (size_t i = 0; i < FILE_OBJECT_COUNT; ++i)
+        if (files[i].used && files[i].modified && !files[i].tmpfs && !files[i].unlinked &&
+            files[i].inode == inode) {
+            stat->st_size = files[i].size;
+            stat->st_blocks = (files[i].size + 511u) / 512u;
+            stat->mtime_sec = stat->ctime_sec = files[i].modified_time;
+            if (!stat->atime_sec) stat->atime_sec = files[i].modified_time;
+        }
+    return 1;
 }
 
 static int64_t linux_fs_fstat_unlocked(uint64_t fd, uint64_t user_stat)
@@ -1108,13 +1293,16 @@ static int64_t linux_fs_fstat_unlocked(uint64_t fd, uint64_t user_stat)
         stat.st_blksize = FILE_BLOCK_SIZE;
         return memory_copy_to_user(user_stat, &stat, sizeof(stat)) ? 0 : -LINUX_EFAULT;
     }
-    linux_stat_t stat = {0};
-    stat.st_dev = 1; stat.st_ino = file->inode; stat.st_nlink = 1;
-    uint32_t size = current_size(file);
-    if (file->tmpfs) stat.st_dev = 2; /* distinct device: tmpfs inode numbers are separate */
-    stat.st_mode = file->directory ? (file->tmpfs ? 0041777 : 0040755) : 0100644;
-    stat.st_size = size;
-    stat.st_blksize = FILE_BLOCK_SIZE; stat.st_blocks = (size + 511u) / 512u;
+    linux_stat_t stat;
+    if (file->tmpfs) {
+        if (!stat_tmpfs(file->tmpfs, &stat)) return -LINUX_EIO;
+    } else if (file->unlinked || file->inode >= 0x7ffe0000u || !file->path[0]) {
+        /* Sem inode no disco: arquivo apagado ou gerado. */
+        stat = (linux_stat_t){ .st_dev = 1, .st_ino = file->inode, .st_nlink = !file->unlinked,
+            .st_mode = file->unlinked ? 0100600 : 0100444, .st_size = (int64_t)file->size,
+            .st_blksize = FILE_BLOCK_SIZE, .st_blocks = (file->size + 511u) / 512u,
+            .atime_sec = file->modified_time, .mtime_sec = file->modified_time, .ctime_sec = file->modified_time };
+    } else if (!stat_inode(file->inode, &stat)) return -LINUX_EIO;
     return memory_copy_to_user(user_stat, &stat, sizeof(stat)) ? 0 : -LINUX_EFAULT;
 }
 
@@ -1126,108 +1314,127 @@ typedef struct __attribute__((packed)) {
     char name[];
 } linux_dirent64_t;
 
-static int64_t getdents_tmpfs(linux_file_t *file, uint64_t user_buffer, uint64_t count)
-{
-    uint8_t record[128];
-    uint64_t written = 0;
-    char name[64];
-    int kind;
-    while (tmpfs_child(file->tmpfs, file->position, name, &kind)) {
-        size_t name_length = strlen(name);
-        size_t record_length = (size_t)((offsetof(linux_dirent64_t, name) + name_length + 1 + 7) & ~7u);
-        if (record_length > count - written) break;
-        memset(record, 0, record_length);
-        linux_dirent64_t *dirent = (linux_dirent64_t *)record;
-        dirent->ino = (uint64_t)file->position + 2;
-        dirent->offset = (int64_t)file->position + 1;
-        dirent->record_length = (uint16_t)record_length;
-        dirent->type = kind == 1 ? 4 : kind == 2 ? 10 : 8;
-        memcpy(dirent->name, name, name_length + 1);
-        if (!memory_copy_to_user(user_buffer + written, record, record_length))
-            return written ? (int64_t)written : -LINUX_EFAULT;
-        written += record_length;
-        file->position++;
-    }
-    if (!written && count && tmpfs_child(file->tmpfs, file->position, name, &kind))
-        return -LINUX_EINVAL;
-    return (int64_t)written;
-}
-
 static int64_t linux_fs_getdents64_unlocked(uint64_t fd, uint64_t user_buffer, uint64_t count)
 {
     linux_file_t *file = get_file(fd);
     if (!file) return -LINUX_EBADF;
     if (!file->directory) return -LINUX_ENOTDIR;
-    if (file->tmpfs) return getdents_tmpfs(file, user_buffer, count);
-    char old_directory[LINUX_PATH_MAX];
-    if (!ext4_pwd(old_directory, sizeof(old_directory))) return -LINUX_EIO;
-    if (!ext4_chdir(file->path)) return -LINUX_ENOENT;
-    /* Estática: com nomes de 256 bytes, a lista não cabe na pilha de 64 KiB
-     * da thread Linux. Só é usada com o fs lock, como esta função. */
-    static ext4_entry_t entries[GETDENTS_ENTRIES];
-    int entry_count = ext4_list(entries, sizeof(entries) / sizeof(entries[0]));
-    (void)ext4_chdir(old_directory);
-    if (entry_count < 0) return -LINUX_EIO;
-    if (file->position >= (uint32_t)entry_count) return 0;
-    if (file->position >= GETDENTS_ENTRIES) return -75;
     uint8_t record[DIRENT_RECORD_MAX];
     uint64_t written = 0;
-    while (file->position < (uint32_t)entry_count && file->position < GETDENTS_ENTRIES) {
-        ext4_entry_t *entry = &entries[file->position];
-        size_t name_length = 0; while (entry->name[name_length]) ++name_length;
-        size_t record_length = (size_t)((offsetof(linux_dirent64_t, name) + name_length + 1 + 7) & ~7u);
-        if (record_length > sizeof(record)) return written ? (int64_t)written : -LINUX_EINVAL;
-        if (record_length > count - written) break;
-        for (size_t i = 0; i < record_length; ++i) record[i] = 0;
+    for (;;) {
+        char name[EXT4_NAME_MAX + 1];
+        uint32_t position = file->position, inode = 0;
+        int found, kind = 0;
+        uint8_t type = 0;
+        if (file->tmpfs) {
+            found = tmpfs_child(file->tmpfs, &position, name, &kind);
+            type = kind == 1 ? 4 : kind == 2 ? 10 : 8;
+            inode = position + 1u;
+        } else {
+            found = ext4_next_entry(file->inode, &position, name, &inode, &type);
+            type = type == 1 ? 8 : type == 2 ? 4 : type == 7 ? 10 : 0; /* DT_* */
+        }
+        if (found < 0) return written ? (int64_t)written : -LINUX_EIO;
+        if (!found) return (int64_t)written;
+        size_t name_length = strlen(name);
+        size_t record_length = (offsetof(linux_dirent64_t, name) + name_length + 1 + 7) & ~(size_t)7;
+        if (record_length > count - written) return written ? (int64_t)written : -LINUX_EINVAL;
+        memset(record, 0, record_length);
         linux_dirent64_t *dirent = (linux_dirent64_t *)record;
-        dirent->ino = (uint64_t)file->position + 2;
-        dirent->offset = (int64_t)file->position + 1;
+        dirent->ino = inode;
+        dirent->offset = position;
         dirent->record_length = (uint16_t)record_length;
-        dirent->type = entry->directory ? 4 : 8;
-        for (size_t i = 0; i <= name_length; ++i) dirent->name[i] = entry->name[i];
+        dirent->type = type;
+        memcpy(dirent->name, name, name_length + 1);
         if (!memory_copy_to_user(user_buffer + written, record, record_length))
             return written ? (int64_t)written : -LINUX_EFAULT;
         written += record_length;
-        file->position++;
+        file->position = position;
     }
-    if (!written && count) return -LINUX_EINVAL;
-    return (int64_t)written;
 }
 
-static int64_t linux_fs_stat_path_unlocked(uint64_t user_path, uint64_t user_stat)
+static int64_t linux_fs_stat_path_unlocked(uint64_t dirfd, uint64_t user_path, int follow, uint64_t user_stat)
 {
-    int64_t fd = linux_fs_open(user_path, 0, 0);
-    if (fd < 0) return fd;
-    int64_t result = linux_fs_fstat((uint64_t)fd, user_stat);
-    int64_t close_result = linux_fs_close((uint64_t)fd);
-    return result ? result : close_result;
+    char path[LINUX_PATH_MAX];
+    int error = user_path_at(dirfd, user_path, path);
+    if (error) return error;
+    if (is_special_path(path)) return -LINUX_ENOSYS; /* quem chama abre e usa fstat */
+    resolved_t at;
+    error = resolve(path, follow, &at);
+    if (error) return error;
+    if (!at.kind) return -LINUX_ENOENT;
+    linux_stat_t stat;
+    if (!(at.temporary ? stat_tmpfs(at.node, &stat) : stat_inode(at.inode, &stat))) return -LINUX_EIO;
+    return memory_copy_to_user(user_stat, &stat, sizeof(stat)) ? 0 : -LINUX_EFAULT;
 }
 
-static int64_t linux_fs_statx_path_unlocked(uint64_t user_path, uint64_t user_statx)
+int64_t linux_fs_stat_to_statx(uint64_t user_buffer)
 {
-    int64_t fd = linux_fs_open(user_path, 0, 0);
-    if (fd < 0) return fd;
-    linux_file_t *file = get_file((uint64_t)fd);
-    if (!file) { (void)linux_fs_close((uint64_t)fd); return -LINUX_EBADF; }
-    linux_statx_t statx = {0};
-    statx.mask = 0x7ffu; /* STATX_BASIC_STATS */
-    statx.blksize = FILE_BLOCK_SIZE;
-    statx.nlink = 1;
-    uint32_t size = current_size(file);
-    statx.mode = file->directory ? (file->tmpfs ? 0041777 : 0040755) : 0100644;
-    statx.ino = file->inode;
-    statx.size = size;
-    statx.blocks = (size + 511u) / 512u;
-    statx.dev_minor = file->tmpfs ? 2 : 1; /* same device numbers as st_dev in fstat */
-    int copied = memory_copy_to_user(user_statx, &statx, sizeof(statx));
-    int64_t closed = linux_fs_close((uint64_t)fd);
-    return copied ? closed : -LINUX_EFAULT;
+    linux_stat_t stat;
+    if (!memory_copy_from_user(&stat, user_buffer, sizeof(stat))) return -LINUX_EFAULT;
+    linux_statx_t statx = {
+        .mask = 0x7ffu, /* STATX_BASIC_STATS */
+        .blksize = (uint32_t)stat.st_blksize, .nlink = (uint32_t)stat.st_nlink,
+        .uid = stat.st_uid, .gid = stat.st_gid, .mode = (uint16_t)stat.st_mode,
+        .ino = stat.st_ino, .size = stat.st_size, .blocks = stat.st_blocks,
+        .atime = { .seconds = stat.atime_sec }, .mtime = { .seconds = stat.mtime_sec },
+        .ctime = { .seconds = stat.ctime_sec },
+        .rdev_major = (uint32_t)(stat.st_rdev >> 8), .rdev_minor = (uint32_t)(stat.st_rdev & 255u),
+        .dev_major = (uint32_t)(stat.st_dev >> 8), .dev_minor = (uint32_t)(stat.st_dev & 255u) };
+    return memory_copy_to_user(user_buffer, &statx, sizeof(statx)) ? 0 : -LINUX_EFAULT;
 }
 
-static int64_t linux_fs_access_unlocked(uint64_t user_path)
+/* mode: R_OK 4, W_OK 2, X_OK 1. Tudo roda como root, que só precisa de permissão
+ * para executar. */
+static int64_t linux_fs_access_unlocked(uint64_t dirfd, uint64_t user_path, uint64_t mode, int follow)
 {
-    int64_t fd = linux_fs_open(user_path, 0, 0);
-    return fd < 0 ? fd : linux_fs_close((uint64_t)fd);
+    char path[LINUX_PATH_MAX];
+    int error = user_path_at(dirfd, user_path, path);
+    if (error) return error;
+    if (is_special_path(path)) return -LINUX_ENOSYS;
+    resolved_t at;
+    error = resolve(path, follow, &at);
+    if (error) return error;
+    if (!at.kind) return -LINUX_ENOENT;
+    linux_stat_t stat;
+    if (!(at.temporary ? stat_tmpfs(at.node, &stat) : stat_inode(at.inode, &stat))) return -LINUX_EIO;
+    return (mode & 1u) && at.kind == KIND_FILE && !(stat.st_mode & 0111u) ? -LINUX_EACCES : 0;
+}
+
+/* Muda modo, dono ou datas de um inode (which: EXT4_SET_*). */
+static int64_t set_attributes(uint32_t node, uint32_t inode, unsigned int which, const ext4_info_t *info)
+{
+    if (node) {
+        tmpfs_info_t temporary = { .mode = info->mode, .uid = info->uid, .gid = info->gid,
+                                   .atime = info->atime, .mtime = info->mtime };
+        return tmpfs_set(node, which, &temporary) ? 0 : -LINUX_EIO;
+    }
+    /* Uma gravação posterior trocaria o mtime escolhido agora. */
+    if (which & EXT4_SET_MTIME)
+        for (size_t i = 0; i < FILE_OBJECT_COUNT; ++i)
+            if (files[i].used && !files[i].tmpfs && files[i].inode == inode) (void)flush_file(&files[i]);
+    return ext4_inode_set(inode, which, info) ? 0 : -LINUX_EIO;
+}
+
+static int64_t linux_fs_set_attributes_unlocked(uint64_t dirfd, uint64_t user_path, int follow,
+                                                unsigned int which, const ext4_info_t *info)
+{
+    if (!user_path) { /* no próprio descritor */
+        linux_file_t *file = get_file(dirfd);
+        if (!file) return linux_fs_fd_valid(dirfd) ? 0 : -LINUX_EBADF;
+        if (file->unlinked || file->random_device || !file->path[0]) return 0;
+        return set_attributes(file->tmpfs, file->inode, which, info);
+    }
+    char path[LINUX_PATH_MAX];
+    int error = user_path_at(dirfd, user_path, path);
+    if (error) return error;
+    if (is_special_path(path)) return 0;
+    resolved_t at;
+    error = resolve(path, follow, &at);
+    if (error) return error;
+    if (!at.kind) return -LINUX_ENOENT;
+    if (at.kind == KIND_SYMLINK && which == EXT4_SET_MODE) return -95; /* EOPNOTSUPP */
+    return set_attributes(at.node, at.inode, which, info);
 }
 
 /* dup e F_DUPFD de arquivos, /dev/null e do console. */
@@ -1329,6 +1536,8 @@ static int64_t linux_fs_ftruncate_unlocked(uint64_t fd, int64_t length)
     if (!file || !file->writable) return -LINUX_EBADF;
     if (length < 0 || (uint64_t)length > FILE_MAX_SIZE) return -LINUX_EINVAL;
     if (file->tmpfs) return tmpfs_truncate(file->tmpfs, (uint32_t)length);
+    int refreshed = file_refresh(file);
+    if (refreshed) return refreshed;
     uint32_t new_size = (uint32_t)length;
     uint32_t first_changed = new_size < file->size ? new_size : file->size;
     uint32_t last_changed = new_size > file->size ? new_size : file->size;
@@ -1344,106 +1553,143 @@ static int64_t linux_fs_ftruncate_unlocked(uint64_t fd, int64_t length)
         first_changed += (uint32_t)count;
     }
     file->size = new_size;
-    file->modified = 1;
+    mark_modified(file);
     return 0;
 }
 
-static int resolve_parent(uint64_t user_path, char *old_directory,
-                          char *resolved_parent, char *leaf)
+/* Último nome de um caminho que será criado, apagado ou renomeado. */
+static int resolve_entry(uint64_t dirfd, uint64_t user_path, resolved_t *at)
 {
-    char input[LINUX_PATH_MAX], parent[LINUX_PATH_MAX];
-    int copied = copy_user_string(user_path, input, sizeof(input));
-    if (copied || !split_parent(input, parent, leaf) ||
-        !ext4_pwd(old_directory, LINUX_PATH_MAX) ||
-        !ext4_resolve_path(parent, resolved_parent, LINUX_PATH_MAX, 0)) return 0;
-    return 1;
+    char path[LINUX_PATH_MAX];
+    int error = user_path_at(dirfd, user_path, path);
+    if (error) return error;
+    /* "dir/" se refere ao próprio nome, sem seguir um link que esteja ali. */
+    size_t length = strlen(path);
+    while (length > 1 && path[length - 1] == '/') path[--length] = 0;
+    error = resolve(path, 0, at);
+    if (error) return error;
+    const char *last = strrchr(path, '/') + 1;
+    if (!at->path[1]) return -16; /* EBUSY: a raiz */
+    return strcmp(last, ".") == 0 ? -LINUX_EINVAL : strcmp(last, "..") == 0 ? -39 : 0;
 }
 
-static int64_t linux_fs_unlink_unlocked(uint64_t user_path, int directory)
+/* O inode vai ser liberado: quem o tem aberto continua com o conteúdo em
+ * memória, mas nada mais pode ser gravado nele. */
+static void forget_inode(uint32_t inode)
 {
-    char canonical[LINUX_PATH_MAX];
-    int temporary = tmpfs_user_path(user_path, canonical);
-    if (temporary < 0) return temporary;
-    if (temporary) return tmpfs_unlink(canonical, directory);
-    char old_directory[LINUX_PATH_MAX], parent[LINUX_PATH_MAX], leaf[EXT4_NAME_MAX + 1];
-    if (!resolve_parent(user_path, old_directory, parent, leaf)) return -LINUX_ENOENT;
-    if (!ext4_chdir(parent)) { ext4_chdir(old_directory); return -LINUX_ENOENT; }
-    if (!directory) { /* the inode may be reused: drop cached contents */
-        char full[192];
-        size_t parent_length = strlen(parent), leaf_length = strlen(leaf);
-        uint32_t inode;
-        if (parent_length + leaf_length + 2 <= sizeof(full)) {
-            size_t n = parent_length;
-            memcpy(full, parent, n);
-            if (!n || full[n - 1] != '/') full[n++] = '/';
-            memcpy(full + n, leaf, leaf_length + 1);
-            if (ext4_inode_number(full, &inode)) cache_invalidate(inode);
+    cache_invalidate(inode);
+    for (size_t i = 0; i < FILE_OBJECT_COUNT; ++i)
+        if (files[i].used && !files[i].tmpfs && !files[i].random_device && files[i].inode == inode) {
+            (void)file_refresh(&files[i]);
+            files[i].unlinked = 1;
         }
+}
+
+static int last_link(uint32_t inode)
+{
+    ext4_info_t info;
+    return ext4_inode_info(inode, &info) && info.links <= 1;
+}
+
+static int64_t linux_fs_unlink_unlocked(uint64_t dirfd, uint64_t user_path, int directory)
+{
+    resolved_t at;
+    int error = resolve_entry(dirfd, user_path, &at);
+    if (error) return error;
+    if (!at.kind) return -LINUX_ENOENT;
+    if (at.temporary) return tmpfs_unlink(at.path, directory);
+    if (at.kind == KIND_FILE && !directory && last_link(at.inode)) forget_inode(at.inode);
+    return ext4_remove_at(at.parent, leaf_name(&at), directory);
+}
+
+static int64_t linux_fs_mkdir_unlocked(uint64_t dirfd, uint64_t user_path, uint64_t mode)
+{
+    resolved_t at;
+    unsigned int group = files_group();
+    int error = resolve_entry(dirfd, user_path, &at);
+    if (error) return error == -16 || error == -LINUX_EINVAL || error == -39 ? -LINUX_EEXIST : error;
+    if (at.kind) return -LINUX_EEXIST;
+    if (group >= MAIOS_TASK_LIMIT) return -LINUX_EIO;
+    if (at.temporary) {
+        int64_t node = tmpfs_create(at.path, 1, 0, creation_mode(group, mode));
+        return node < 0 ? node : 0;
     }
-    int ok = directory ? ext4_rmdir(leaf) : ext4_unlink(leaf);
-    ext4_chdir(old_directory);
-    return ok ? 0 : -LINUX_EIO;
+    return ext4_mkdir_at(at.parent, leaf_name(&at), creation_mode(group, mode));
 }
 
-static int64_t linux_fs_mkdir_unlocked(uint64_t user_path)
+static int64_t linux_fs_symlink_unlocked(uint64_t user_target, uint64_t dirfd, uint64_t user_path)
 {
-    char canonical[LINUX_PATH_MAX];
-    int temporary = tmpfs_user_path(user_path, canonical);
-    if (temporary < 0) return temporary;
-    if (temporary) { int64_t node = tmpfs_create(canonical, 1, 0); return node < 0 ? node : 0; }
-    char old_directory[LINUX_PATH_MAX], parent[LINUX_PATH_MAX], leaf[EXT4_NAME_MAX + 1];
-    if (!resolve_parent(user_path, old_directory, parent, leaf)) return -LINUX_ENOENT;
-    if (!ext4_chdir(parent)) { ext4_chdir(old_directory); return -LINUX_ENOENT; }
-    int exists = ext4_entry_exists(leaf);
-    int ok = exists ? 0 : ext4_mkdir(leaf);
-    ext4_chdir(old_directory);
-    return ok ? 0 : exists ? -17 : -LINUX_EIO;
+    char target[LINUX_PATH_MAX];
+    int error = copy_user_string(user_target, target, sizeof(target));
+    if (error) return error;
+    if (!*target) return -LINUX_ENOENT;
+    resolved_t at;
+    error = resolve_entry(dirfd, user_path, &at);
+    if (error) return error;
+    if (at.kind) return -LINUX_EEXIST;
+    if (at.temporary) { int64_t node = tmpfs_create(at.path, 0, target, 0); return node < 0 ? node : 0; }
+    return ext4_symlink_at(at.parent, leaf_name(&at), target);
 }
 
-static int64_t linux_fs_symlink_unlocked(uint64_t user_target, uint64_t user_path)
+static int64_t linux_fs_link_unlocked(uint64_t old_dirfd, uint64_t old_user_path,
+                                      uint64_t new_dirfd, uint64_t new_user_path, int follow)
 {
-    char target[LINUX_PATH_MAX], old_directory[LINUX_PATH_MAX], parent[LINUX_PATH_MAX], leaf[EXT4_NAME_MAX + 1];
-    int copied = copy_user_string(user_target, target, sizeof(target));
-    if (copied) return copied;
-    char canonical[LINUX_PATH_MAX];
-    int temporary = tmpfs_user_path(user_path, canonical);
-    if (temporary < 0) return temporary;
-    if (temporary) { int64_t node = tmpfs_create(canonical, 0, target); return node < 0 ? node : 0; }
-    if (!resolve_parent(user_path, old_directory, parent, leaf)) return -LINUX_ENOENT;
-    if (!ext4_chdir(parent)) { ext4_chdir(old_directory); return -LINUX_ENOENT; }
-    int exists = ext4_entry_exists(leaf);
-    int ok = exists ? 0 : ext4_symlink(target, leaf);
-    ext4_chdir(old_directory);
-    return ok ? 0 : exists ? -17 : -LINUX_EIO;
+    resolved_t source, target;
+    int error = resolve_user(old_dirfd, old_user_path, follow, &source);
+    if (!error) error = resolve_entry(new_dirfd, new_user_path, &target);
+    if (error) return error;
+    if (!source.kind) return -LINUX_ENOENT;
+    if (target.kind) return -LINUX_EEXIST;
+    if (source.temporary != target.temporary) return -LINUX_EXDEV;
+    if (source.kind == KIND_DIRECTORY || source.temporary) return -1; /* EPERM: o tmpfs não tem */
+    return ext4_link_at(source.inode, target.parent, leaf_name(&target));
 }
 
-static int64_t linux_fs_rename_unlocked(uint64_t old_user_path, uint64_t new_user_path)
+/* Um diretório mudou de nome: corrige os caminhos guardados que passam por ele. */
+static void rename_prefix(char path[LINUX_PATH_MAX], const char *old_path, const char *new_path)
 {
-    char old_directory[LINUX_PATH_MAX], old_parent[LINUX_PATH_MAX], old_leaf[EXT4_NAME_MAX + 1];
-    char new_parent[LINUX_PATH_MAX], new_leaf[EXT4_NAME_MAX + 1];
-    char old_canonical[LINUX_PATH_MAX], new_canonical[LINUX_PATH_MAX];
-    int old_temporary = tmpfs_user_path(old_user_path, old_canonical);
-    if (old_temporary < 0) return old_temporary;
-    int new_temporary = tmpfs_user_path(new_user_path, new_canonical);
-    if (new_temporary < 0) return new_temporary;
-    if (old_temporary != new_temporary) return -18; /* EXDEV: /tmp is its own filesystem */
-    if (old_temporary) return tmpfs_rename(old_canonical, new_canonical);
-    if (!resolve_parent(old_user_path, old_directory, old_parent, old_leaf) ||
-        !resolve_parent(new_user_path, old_directory, new_parent, new_leaf))
-        return -LINUX_ENOENT;
-    size_t i = 0;
-    while (old_parent[i] && old_parent[i] == new_parent[i]) ++i;
-    if (old_parent[i] != new_parent[i]) return -18; /* EXDEV */
-    if (!ext4_chdir(old_parent)) return -LINUX_ENOENT;
-    int ok = ext4_rename(old_leaf, new_leaf);
-    ext4_chdir(old_directory);
-    return ok ? 0 : -LINUX_EIO;
+    size_t old_length = strlen(old_path), new_length = strlen(new_path);
+    if (strncmp(path, old_path, old_length) || (path[old_length] && path[old_length] != '/')) return;
+    size_t rest = strlen(path + old_length);
+    if (new_length + rest >= LINUX_PATH_MAX) return;
+    memmove(path + new_length, path + old_length, rest + 1);
+    memcpy(path, new_path, new_length);
 }
 
-static int64_t linux_fs_readlink_unlocked(uint64_t user_path, uint64_t user_buffer, uint64_t count)
+static int64_t linux_fs_rename_unlocked(uint64_t old_dirfd, uint64_t old_user_path,
+                                        uint64_t new_dirfd, uint64_t new_user_path, uint64_t flags)
 {
-    char path[LINUX_PATH_MAX], target[512];
-    int copied = copy_user_string(user_path, path, sizeof(path));
+    resolved_t source, target;
+    if (flags & ~1ull) return -LINUX_EINVAL; /* só RENAME_NOREPLACE */
+    int error = resolve_entry(old_dirfd, old_user_path, &source);
+    if (!error) error = resolve_entry(new_dirfd, new_user_path, &target);
+    if (error) return error;
+    if (!source.kind) return -LINUX_ENOENT;
+    if (target.kind && (flags & 1u)) return -LINUX_EEXIST;
+    if (source.temporary != target.temporary) return -LINUX_EXDEV; /* /tmp is its own filesystem */
+    size_t length = strlen(source.path);
+    if (source.kind == KIND_DIRECTORY && strncmp(target.path, source.path, length) == 0 &&
+        target.path[length] == '/') return -LINUX_EINVAL;
+    int64_t result;
+    if (source.temporary) result = tmpfs_rename(source.path, target.path);
+    else {
+        if (target.kind == KIND_FILE && source.kind != KIND_DIRECTORY &&
+            target.inode != source.inode && last_link(target.inode)) forget_inode(target.inode);
+        result = ext4_rename_at(source.parent, leaf_name(&source), target.parent, leaf_name(&target));
+    }
+    if (!result && source.kind == KIND_DIRECTORY) {
+        for (size_t i = 0; i < FILE_OBJECT_COUNT; ++i)
+            if (files[i].used && files[i].directory) rename_prefix(files[i].path, source.path, target.path);
+        for (size_t i = 0; i < MAIOS_TASK_LIMIT; ++i)
+            if (working_directories[i][0]) rename_prefix(working_directories[i], source.path, target.path);
+    }
+    return result;
+}
+
+static int64_t linux_fs_readlink_unlocked(uint64_t dirfd, uint64_t user_path, uint64_t user_buffer, uint64_t count)
+{
+    char path[LINUX_PATH_MAX], target[LINUX_PATH_MAX];
+    int copied = user_path_at(dirfd, user_path, path);
     if (copied) return copied;
     static const char self_exe[] = "/proc/self/exe";
     size_t path_length = 0;
@@ -1462,23 +1708,15 @@ static int64_t linux_fs_readlink_unlocked(uint64_t user_path, uint64_t user_buff
         return memory_copy_to_user(user_buffer, process_executable_path, length)
             ? (int64_t)length : -LINUX_EFAULT;
     }
-    char canonical[LINUX_PATH_MAX];
-    int temporary = tmpfs_canonical(path, canonical);
-    if (temporary < 0) return temporary;
-    if (temporary) {
-        int64_t node = tmpfs_lookup(canonical, 0);
-        if (node < 0) return node;
-        int64_t linked = tmpfs_readlink(canonical, target, sizeof(target));
-        if (linked < 0) return linked;
-        if ((uint64_t)linked > count) linked = (int64_t)count;
-        return memory_copy_to_user(user_buffer, target, (size_t)linked) ? linked : -LINUX_EFAULT;
-    }
-    int length = ext4_readlink(path, target, sizeof(target));
-    if (length <= 0) {
-        uint32_t inode;
-        return ext4_inode_number(path, &inode) ? -LINUX_EINVAL : -LINUX_ENOENT;
-    }
-    if ((uint64_t)length > count) length = (int)count;
+    resolved_t at;
+    copied = resolve(path, 0, &at);
+    if (copied) return copied;
+    if (!at.kind) return -LINUX_ENOENT;
+    if (at.kind != KIND_SYMLINK) return -LINUX_EINVAL;
+    int64_t length = at.temporary ? tmpfs_readlink(at.path, target, sizeof(target))
+                                  : ext4_inode_target(at.inode, target, sizeof(target));
+    if (length <= 0) return length < 0 ? length : -LINUX_EIO;
+    if ((uint64_t)length > count) length = (int64_t)count;
     return memory_copy_to_user(user_buffer, target, (size_t)length) ? length : -LINUX_EFAULT;
 }
 
@@ -1486,6 +1724,7 @@ static int64_t linux_fs_map_file_cow_unlocked(uint64_t fd, uint64_t file_offset,
                               uint64_t length, int writable)
 {
     linux_file_t *file = get_file(fd);
+    if (file && file_refresh(file)) return -LINUX_EIO;
     if (!file || !file->cache || !file->readable || (file_offset & 4095u)) return 0;
     file_cache_t *entry = &caches[file->cache - 1u];
     for (uint64_t done = 0; done < length; done += 4096u) {
@@ -1512,6 +1751,8 @@ static int64_t linux_fs_map_file_unlocked(uint64_t fd, uint64_t file_offset,
     linux_file_t *file = get_file(fd);
     if (!file || !file->readable) return -LINUX_EBADF;
     if (file->directory) return -LINUX_EISDIR;
+    int refreshed = file_refresh(file);
+    if (refreshed) return refreshed;
     uint32_t file_size = current_size(file);
     if (file_offset > file_size) return 0;
     uint64_t count = file_size - file_offset;
@@ -1529,24 +1770,31 @@ static int64_t linux_fs_map_file_unlocked(uint64_t fd, uint64_t file_offset,
     return 0;
 }
 
-static int64_t linux_fs_chdir_unlocked(uint64_t user_path)
+/* user_path 0: fchdir(dirfd). */
+static int64_t linux_fs_chdir_unlocked(uint64_t dirfd, uint64_t user_path)
 {
-    char path[LINUX_PATH_MAX];
-    int result = copy_user_string(user_path, path, sizeof(path));
-    if (result) return result;
-    char canonical[LINUX_PATH_MAX];
-    int temporary = tmpfs_canonical(path, canonical);
-    if (temporary < 0) return temporary;
-    /* The working directory lives in the ext4 driver, which cannot point into
-     * /tmp; refuse rather than silently staying elsewhere. */
-    if (temporary) return -13; /* EACCES */
-    return ext4_chdir(path) ? 0 : -LINUX_ENOENT;
+    unsigned int group = files_group();
+    if (group >= MAIOS_TASK_LIMIT) return -LINUX_EIO;
+    if (!user_path) {
+        const linux_file_t *file = get_file(dirfd);
+        if (!file) return -LINUX_EBADF;
+        if (!file->directory) return -LINUX_ENOTDIR;
+        strcpy(working_directories[group], file->path);
+        return 0;
+    }
+    resolved_t at;
+    int error = resolve_user((uint64_t)(int64_t)AT_FDCWD, user_path, 1, &at);
+    if (error) return error;
+    if (!at.kind) return -LINUX_ENOENT;
+    if (at.kind != KIND_DIRECTORY) return -LINUX_ENOTDIR;
+    strcpy(working_directories[group], at.path);
+    return 0;
 }
 
 static int64_t linux_fs_getcwd_unlocked(uint64_t user_buffer, uint64_t size)
 {
     char path[LINUX_PATH_MAX];
-    if (!ext4_pwd(path, sizeof(path))) return -LINUX_EIO;
+    if (!working_directory(path)) return -LINUX_EIO;
     size_t length = 0;
     while (path[length]) ++length;
     ++length;
@@ -1691,26 +1939,18 @@ int64_t linux_fs_getdents64(uint64_t fd, uint64_t user_buffer, uint64_t count)
     return result;
 }
 
-int64_t linux_fs_stat_path(uint64_t user_path, uint64_t user_stat)
+int64_t linux_fs_stat_path(uint64_t dirfd, uint64_t user_path, int follow, uint64_t user_stat)
 {
     fs_lock_enter();
-    int64_t result = linux_fs_stat_path_unlocked(user_path, user_stat);
+    int64_t result = linux_fs_stat_path_unlocked(dirfd, user_path, follow, user_stat);
     fs_lock_leave();
     return result;
 }
 
-int64_t linux_fs_statx_path(uint64_t user_path, uint64_t user_statx)
+int64_t linux_fs_access(uint64_t dirfd, uint64_t user_path, uint64_t mode, int follow)
 {
     fs_lock_enter();
-    int64_t result = linux_fs_statx_path_unlocked(user_path, user_statx);
-    fs_lock_leave();
-    return result;
-}
-
-int64_t linux_fs_access(uint64_t user_path)
-{
-    fs_lock_enter();
-    int64_t result = linux_fs_access_unlocked(user_path);
+    int64_t result = linux_fs_access_unlocked(dirfd, user_path, mode, follow);
     fs_lock_leave();
     return result;
 }
@@ -1777,50 +2017,50 @@ int64_t linux_fs_map_file_cow(uint64_t fd, uint64_t file_offset, uint64_t user_a
     return result;
 }
 
-int64_t linux_fs_unlink(uint64_t user_path, int directory)
+int64_t linux_fs_unlink(uint64_t dirfd, uint64_t user_path, int directory)
 {
     fs_lock_enter();
-    int64_t result = linux_fs_unlink_unlocked(user_path, directory);
+    int64_t result = linux_fs_unlink_unlocked(dirfd, user_path, directory);
     fs_lock_leave();
     return result;
 }
 
-int64_t linux_fs_mkdir(uint64_t user_path)
+int64_t linux_fs_mkdir(uint64_t dirfd, uint64_t user_path, uint64_t mode)
 {
     fs_lock_enter();
-    int64_t result = linux_fs_mkdir_unlocked(user_path);
+    int64_t result = linux_fs_mkdir_unlocked(dirfd, user_path, mode);
     fs_lock_leave();
     return result;
 }
 
-int64_t linux_fs_symlink(uint64_t user_target, uint64_t user_path)
+int64_t linux_fs_symlink(uint64_t user_target, uint64_t dirfd, uint64_t user_path)
 {
     fs_lock_enter();
-    int64_t result = linux_fs_symlink_unlocked(user_target, user_path);
+    int64_t result = linux_fs_symlink_unlocked(user_target, dirfd, user_path);
     fs_lock_leave();
     return result;
 }
 
-int64_t linux_fs_rename(uint64_t old_path, uint64_t new_path)
+int64_t linux_fs_rename(uint64_t old_dirfd, uint64_t old_path, uint64_t new_dirfd, uint64_t new_path, uint64_t flags)
 {
     fs_lock_enter();
-    int64_t result = linux_fs_rename_unlocked(old_path, new_path);
+    int64_t result = linux_fs_rename_unlocked(old_dirfd, old_path, new_dirfd, new_path, flags);
     fs_lock_leave();
     return result;
 }
 
-int64_t linux_fs_readlink(uint64_t user_path, uint64_t user_buffer, uint64_t count)
+int64_t linux_fs_readlink(uint64_t dirfd, uint64_t user_path, uint64_t user_buffer, uint64_t count)
 {
     fs_lock_enter();
-    int64_t result = linux_fs_readlink_unlocked(user_path, user_buffer, count);
+    int64_t result = linux_fs_readlink_unlocked(dirfd, user_path, user_buffer, count);
     fs_lock_leave();
     return result;
 }
 
-int64_t linux_fs_chdir(uint64_t user_path)
+int64_t linux_fs_chdir(uint64_t dirfd, uint64_t user_path)
 {
     fs_lock_enter();
-    int64_t result = linux_fs_chdir_unlocked(user_path);
+    int64_t result = linux_fs_chdir_unlocked(dirfd, user_path);
     fs_lock_leave();
     return result;
 }
@@ -1831,4 +2071,39 @@ int64_t linux_fs_getcwd(uint64_t user_buffer, uint64_t size)
     int64_t result = linux_fs_getcwd_unlocked(user_buffer, size);
     fs_lock_leave();
     return result;
+}
+
+int64_t linux_fs_link(uint64_t old_dirfd, uint64_t old_path, uint64_t new_dirfd, uint64_t new_path, int follow)
+{
+    fs_lock_enter();
+    int64_t result = linux_fs_link_unlocked(old_dirfd, old_path, new_dirfd, new_path, follow);
+    fs_lock_leave();
+    return result;
+}
+
+int64_t linux_fs_set_attributes(uint64_t dirfd, uint64_t user_path, int follow, unsigned int which,
+                                const ext4_info_t *info)
+{
+    fs_lock_enter();
+    int64_t result = linux_fs_set_attributes_unlocked(dirfd, user_path, follow, which, info);
+    fs_lock_leave();
+    return result;
+}
+
+int64_t linux_fs_umask(uint64_t mask)
+{
+    unsigned int group = files_group();
+    if (group >= MAIOS_TASK_LIMIT) return DEFAULT_UMASK;
+    uint16_t previous = file_masks[group];
+    file_masks[group] = mask & 0777u;
+    return previous;
+}
+
+/* Leva o diretório do processo para o ext4, de onde o kernel vai lê-lo. */
+void linux_fs_export_directory(void)
+{
+    char path[LINUX_PATH_MAX];
+    fs_lock_enter();
+    if (working_directory(path)) (void)ext4_chdir(path);
+    fs_lock_leave();
 }

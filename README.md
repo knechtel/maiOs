@@ -109,7 +109,7 @@ sonames como `libisl.so`) é procurado no banco do repositório: o pacman baixa
 `core.db`/`extra.db` e grava em `/var/lib/pacman/sync/REPO.provides` qual pacote
 fornece cada nome, refazendo o índice no máximo uma vez por boot quando um nome
 não aparece nele. Metapacotes sem arquivos (`ca-certificates`) também instalam.
-Assinaturas PGP, permissões Unix, scripts `.INSTALL`, dependências opcionais,
+Dono, modo e data dos arquivos vêm do pacote. Assinaturas PGP, scripts `.INSTALL`, dependências opcionais,
 `conflicts` e o motivo de instalação (explícito ou dependência, usado
 por `-Rs`/`-Qdt`) ainda não são tratados.
 
@@ -160,8 +160,8 @@ uma atualização do gcc no Arch, `pacman -Syu` traria de volta o não-PIE.
 
 Gems do Ruby instalam com `gem install`, em `/.local/share/gem/ruby/VERSÃO`;
 os executáveis delas (`rails`, `rake`...) também são achados pelo nome, nesse
-`bin/`. Não há compilador C no maiOS, então gems com extensão nativa precisam
-vir prontas do pacman antes. Para o Rails:
+`bin/`. Gems com extensão nativa compilam com `pacman -S gcc make`, ou podem vir
+prontas do pacman. Para o Rails:
 
 ```
 pacman -S ruby-bigdecimal ruby-racc ruby-nio4r ruby-websocket-driver
@@ -169,12 +169,36 @@ gem install rails
 rails -v
 ```
 
-O `rails new` precisa do `git` (ou de `--skip-git`), e o `bundle install`
-compila extensões de gems como `puma`, o que ainda não funciona. Os programas
-Linux veem caminhos de até 511 bytes e nomes de até 255, como o ext4 em disco
-(no `/tmp`, que fica em memória, os limites continuam 127 e 63), com até 48
-níveis de diretório. `chmod` e `chown` aceitam qualquer arquivo que exista,
-mas não mudam nada: o maiOS não guarda dono nem permissões.
+O `rails new` precisa do `git` (ou de `--skip-git`). O `bundle install` funciona
+com `pacman -S ruby-bundler gcc make`, inclusive com gems que compilam extensões,
+como `puma`.
+
+### Compilar programas e usar o git
+
+```
+pacman -S gcc make git perl sed gawk grep diffutils tar gzip
+run /usr/bin/update-ca-trust
+```
+
+O segundo comando gera os certificados que `git`, `curl` e `gem` usam no HTTPS:
+no Arch quem o executa é um hook do pacman, que o maiOS não tem. Com isso foram
+testados `./configure`, `make` e `make install` do GNU hello 2.12.1, um
+repositório git (commit, merge, `gc`, `fsck` e `clone` por HTTPS) e o
+`bundle install` do `puma`. O `make -jN` avisa que não pôde criar um FIFO
+(`mkfifo` não existe no maiOS) e usa um pipe no lugar.
+
+### Arquivos e permissões
+
+- Cada processo Linux tem seu diretório atual e seu `umask`, e pode entrar em
+  `/tmp`. Caminhos têm até 511 bytes, com nomes de até 255.
+- `chmod`, `chown` e `utimensat` gravam no ext4 (datas em segundos inteiros). Como
+  tudo roda como root, só a permissão de execução tem efeito: sem nenhum bit `x`,
+  `execve` devolve `EACCES`, e o shell do maiOS recusa `./script`. O comando
+  `run ARQUIVO` continua aceitando qualquer arquivo.
+- Arquivos gravados por versões antigas do maiOS não têm permissões guardadas. Os
+  que são ELF ou começam com `#!` contam como executáveis até a primeira escrita ou
+  `chmod`.
+- `uname` responde `Linux`, porque os programas escolhem o que fazer por esse nome.
 
 Para obter Vim dos repositórios Arch, conecte a rede no maiOS e rode
 `pacman -S vim`. Abra o editor com `vi [ARQUIVO]`; o comando inicia
@@ -509,7 +533,7 @@ os kernels `build/kernel-cpython.elf` e `build/kernel-pvh.elf` e a ISO `build/ma
 ```sh
 make test       # testes em C e Python que rodam no hospedeiro
 make boot-test  # gera a ISO, sobe no QEMU com um disco vazio e confere a serial
-make guest-test # sinais, controle de jobs e scripts, dentro do maiOS no QEMU
+make guest-test # sinais, jobs, scripts e arquivos, dentro do maiOS no QEMU
 ```
 
 O GitHub Actions (`.github/workflows/ci.yml`) roda os três a cada push na

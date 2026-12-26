@@ -118,6 +118,15 @@ uint64_t memory_usable_bytes(void)
     return total;
 }
 
+uint64_t memory_free_bytes(void)
+{
+    uint64_t total = (uint64_t)free_page_count * PAGE_SIZE;
+    if (current_range >= range_count || !next_free_page) return total;
+    if (next_free_page < ranges[current_range].end) total += ranges[current_range].end - next_free_page;
+    for (unsigned int i = current_range + 1; i < range_count; ++i) total += ranges[i].end - ranges[i].base;
+    return total;
+}
+
 uint64_t memory_alloc_page(void)
 {
     uint64_t page;
