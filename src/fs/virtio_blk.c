@@ -13,6 +13,10 @@
 #define VIRTIO_STATUS_ACK 1
 #define VIRTIO_STATUS_DRIVER 2
 #define VIRTIO_STATUS_DRIVER_OK 4
+#define VIRTIO_BLK_F_FLUSH (1u << 9)
+#define VIRTIO_BLK_T_IN 0u
+#define VIRTIO_BLK_T_OUT 1u
+#define VIRTIO_BLK_T_FLUSH 4u
 #define VIRTQ_MAX_SIZE 256
 #define DESC_NEXT 1
 #define DESC_WRITE 2
@@ -24,6 +28,9 @@
 #define MSIX_TABLE_LIMIT 0x400000000ull /* fora do mapa de identidade (16 GiB) */
 #define COMPLETION_KEY 0x5649524f00000001ull /* "VIRO" */
 #define IO_TIMEOUT_TICKS 800u /* 8 seconds with the 100 Hz PIT. */
+/* O FLUSH espera o fsync do hospedeiro, que pode ter muito a gravar; esgotar
+ * o prazo desliga o disco (ver o fim de transfer), então ele é folgado. */
+#define FLUSH_TIMEOUT_TICKS 12000u /* 2 minutos */
 #define BOOT_POLL_LIMIT 100000000u
 #define RUNTIME_POLL_LIMIT 1000000000u
 
@@ -51,6 +58,7 @@ static uint8_t request_data[VIRTIO_BLK_MAX_READ_BLOCKS * 1024u] __attribute__((a
 static volatile uint8_t request_status;
 static uint16_t io_base;
 static uint8_t ready;
+static uint8_t flush_supported;
 static int last_error;
 static uint64_t stat_requests, stat_bytes, stat_cycles;
 /* Com MSI-X, cada pedido concluído gera uma interrupção que incrementa
@@ -70,6 +78,9 @@ static inline uint16_t inw(uint16_t port)
 { uint16_t value; __asm__ volatile("inw %1,%0" : "=a"(value) : "Nd"(port)); return value; }
 static inline void outl(uint16_t port, uint32_t value)
 { __asm__ volatile("outl %0,%1" : : "a"(value), "Nd"(port)); }
+
+static inline uint32_t inl(uint16_t port)
+{ uint32_t value; __asm__ volatile("inl %1,%0" : "=a"(value) : "Nd"(port)); return value; }
 
 static uint32_t pci_read(uint8_t bus, uint8_t device, uint8_t function, uint8_t offset)
 {
@@ -183,17 +194,19 @@ static void irq_setup(void)
 static uint32_t dma_address(const void *pointer)
 { return (uint32_t)(uintptr_t)pointer; }
 
-static int transfer(uint32_t sector, uint8_t *data, uint32_t length, int write)
+static int transfer(uint32_t type, uint32_t sector, uint8_t *data, uint32_t length)
 {
-    if (!ready || !length || length > sizeof(request_data) || (length & 511u)) return 0;
+    int write = type == VIRTIO_BLK_T_OUT, flush = type == VIRTIO_BLK_T_FLUSH;
+    if (!ready || length > sizeof(request_data) || (length & 511u) || !length != flush) return 0;
     last_error = 0;
-    request.type = write ? 1u : 0u;
+    request.type = type;
     request.reserved = 0;
     request.sector = sector;
     request_status = 0xFF;
     if (write) for (uint32_t i = 0; i < length; ++i) request_data[i] = data[i];
 
-    queue_desc[0] = (virtq_desc_t){ dma_address(&request), sizeof(request), DESC_NEXT, 1 };
+    queue_desc[0] = (virtq_desc_t){ dma_address(&request), sizeof(request), DESC_NEXT,
+                                    (uint16_t)(flush ? 2 : 1) }; /* FLUSH não leva dados */
     queue_desc[1] = (virtq_desc_t){ dma_address(request_data), length,
                                     (uint16_t)(DESC_NEXT | (write ? 0 : DESC_WRITE)), 2 };
     queue_desc[2] = (virtq_desc_t){ dma_address((const void *)&request_status), 1, DESC_WRITE, 0 };
@@ -219,6 +232,7 @@ static int transfer(uint32_t sector, uint8_t *data, uint32_t length, int write)
     ++stat_requests;
     stat_bytes += length;
     int timed = started != 0;
+    uint64_t timeout = flush ? FLUSH_TIMEOUT_TICKS : IO_TIMEOUT_TICKS;
     uint64_t spin_cycles = tsc_frequency() / 10000u; /* ~100 us */
     uint32_t poll_limit = timed ? RUNTIME_POLL_LIMIT : BOOT_POLL_LIMIT;
     uint32_t held = kernel_lock_release_all();
@@ -229,7 +243,7 @@ static int transfer(uint32_t sector, uint8_t *data, uint32_t length, int write)
         if (*used_index != previous) { done = 1; break; }
         if ((spins & 63u) != 63u) continue;
         tlb_poll();
-        if (timed && scheduler_ticks() - started >= IO_TIMEOUT_TICKS) break;
+        if (timed && scheduler_ticks() - started >= timeout) break;
         if (timed && spin_cycles && __builtin_ia32_rdtsc() - spin_start > spin_cycles &&
             held && scheduler_can_block()) {
             /* Dormir exige o kernel lock (o escalonador o passa adiante). Uma
@@ -237,7 +251,7 @@ static int transfer(uint32_t sector, uint8_t *data, uint32_t length, int write)
             kernel_lock_reacquire(held);
             uint64_t critical = scheduler_critical_suspend();
             while (*used_index == previous &&
-                   scheduler_ticks() - started < IO_TIMEOUT_TICKS) {
+                   scheduler_ticks() - started < timeout) {
                 if (!irq_enabled) { task_sleep_one_tick(); continue; }
                 /* Lê o contador antes de conferir o anel: uma interrupção
                    entre as duas leituras faz o bloqueio voltar na hora. O
@@ -288,8 +302,12 @@ int virtio_blk_init(void)
 
     outb(io_base + 18, 0);
     outb(io_base + 18, VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER);
-    /* Negotiate no optional features: use the baseline block request format. */
-    outl(io_base + 4, 0);
+    /* Só FLUSH é negociado: o formato básico dos pedidos não muda. Com ele o
+       dispositivo pode guardar escritas num cache volátil, que só
+       virtio_blk_flush() torna duráveis; sem ele, cada escrita já é durável. */
+    uint32_t features = inl(io_base) & VIRTIO_BLK_F_FLUSH;
+    outl(io_base + 4, features);
+    flush_supported = features != 0;
     outw(io_base + 14, 0);
     queue_size = inw(io_base + 12);
     if (queue_size < 3 || queue_size > VIRTQ_MAX_SIZE) { last_error = 3; return 0; }
@@ -315,7 +333,7 @@ static int transfer_with_retry(uint32_t sector, uint8_t *data, uint32_t length, 
     if (!irq_attempted && ready && lapic_active() && scheduler_ticks()) irq_setup();
     int result = 0;
     for (uint8_t attempt = 0; ready && attempt < 3; ++attempt) {
-        result = transfer(sector, data, length, write);
+        result = transfer(write ? VIRTIO_BLK_T_OUT : VIRTIO_BLK_T_IN, sector, data, length);
         if (result) break;
     }
     fs_lock_leave();
@@ -347,6 +365,15 @@ int virtio_blk_write_blocks(uint32_t first_sector, uint32_t count, const uint8_t
 int virtio_blk_write_block(uint32_t first_sector, const uint8_t data[1024])
 {
     return transfer_with_retry(first_sector, (uint8_t *)data, 1024, 1);
+}
+int virtio_blk_flush(void)
+{
+    fs_lock_enter();
+    /* Sem nova tentativa: depois de um FLUSH que falhou, o hospedeiro pode já
+       ter descartado os dados, e repetir daria um sucesso falso. */
+    int result = ready && (!flush_supported || transfer(VIRTIO_BLK_T_FLUSH, 0, 0, 0));
+    fs_lock_leave();
+    return result;
 }
 int virtio_blk_last_error(void) { return last_error; }
 void virtio_blk_stats(uint64_t *requests, uint64_t *bytes, uint64_t *cycles)

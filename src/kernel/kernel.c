@@ -15,6 +15,7 @@
 #include "memory.h"
 #include "linux_elf.h"
 #include "linux_compat.h"
+#include "linux_fs.h"
 #include "maios_display.h"
 #include "cpython_port.h"
 #include "scheduler.h"
@@ -3639,8 +3640,19 @@ static int run_from_path(const char *command)
     return 1;
 }
 
+/* Antes de parar a máquina. Fica com o fs lock: nenhuma outra tarefa escreve
+ * depois do sync. Se a máquina não parar, quem chamou o solta. */
+static int sync_and_hold_disk(void)
+{
+    fs_lock_enter();
+    int ok = linux_fs_sync();
+    if (!ok) print("Aviso: falha ao gravar no disco; dados recentes podem ter se perdido.\n");
+    return ok;
+}
+
 static void reboot(void)
 {
+    (void)sync_and_hold_disk();
     __asm__ volatile ("cli");
     while (inb(0x64) & 0x02) { }
     outb(0x64, 0xFE);
@@ -5198,6 +5210,7 @@ static void execute_command(char *command)
     } else if (streq(command, "https")) {
         print("Uso: https HOST [CAMINHO] (exemplo: https google.com.br /)\n");
     } else if (streq(command, "halt")) {
+        (void)sync_and_hold_disk();
         print("Sistema parado. Reinicie a maquina para continuar.\n");
         for (;;) __asm__ volatile ("cli; hlt");
     } else if (streq(command, "reboot")) {
@@ -5841,7 +5854,9 @@ static void graphical_login(int *setup)
             reboot();
             break;
         case LOGIN_SHUTDOWN:
+            (void)sync_and_hold_disk();
             platform_shutdown();
+            fs_lock_leave();
             view.status = "A plataforma n\343o concluiu o desligamento.";
             view.error = 1;
             break;

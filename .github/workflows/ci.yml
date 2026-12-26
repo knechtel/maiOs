@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - run: make test
+
+  boot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      # O configure do CPython exige um python3.11 no hospedeiro.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Instala as dependências
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential e2fsprogs grub-common grub-pc-bin mtools \
+            qemu-system-x86 xorriso
+      - name: Compila o kernel e a ISO
+        run: make grub-iso
+      - name: Libera o KVM, se houver
+        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; fi
+      - name: Boot no QEMU
+        run: make boot-test

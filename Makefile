@@ -2,8 +2,11 @@ CC = gcc
 AS = gcc
 LD = ld
 AR = ar
+# O gcc do Ubuntu liga _FORTIFY_SOURCE sozinho e passa a chamar __memcpy_chk e
+# afins, que só existem na glibc.
+NO_FORTIFY = -U_FORTIFY_SOURCE
 CFLAGS = -m64 -march=x86-64 -mno-red-zone -std=c11 -ffreestanding -fno-pie -fno-stack-protector \
-         -fno-asynchronous-unwind-tables -Wall -Wextra -O2
+         -fno-asynchronous-unwind-tables -Wall -Wextra -O2 $(NO_FORTIFY)
 # Keep compiler temporaries on the project filesystem instead of the often
 # quota-limited system /tmp (GCC and the assembler honor TMPDIR).
 export TMPDIR := $(CURDIR)/build/tmp
@@ -34,7 +37,7 @@ CPYTHON_PORT = third_party/cpython/ports/maios
 CPYTHON_BUILD = build/cpython-maios-x86_64
 CPYTHON_SYSROOT = $(CURDIR)/$(CPYTHON_PORT)/sysroot
 CPYTHON_CC = $(CC) -m64
-CPYTHON_CFLAGS = -m64 -march=x86-64 -mno-red-zone -O2 -ffreestanding -fno-pie -fno-stack-protector -I$(CURDIR)/include -I$(CURDIR)/third_party/sqlite
+CPYTHON_CFLAGS = -m64 -march=x86-64 -mno-red-zone -O2 $(NO_FORTIFY) -ffreestanding -fno-pie -fno-stack-protector -I$(CURDIR)/include -I$(CURDIR)/third_party/sqlite
 CPYTHON_STAMP = $(CPYTHON_BUILD)/.configured
 CPYTHON_ARCHIVE = $(CPYTHON_BUILD)/libpython3.11.a
 CPYTHON_RUNTIME = $(CPYTHON_BUILD)/libmaiosrt.a
@@ -96,7 +99,7 @@ QEMU_DISPLAY_FLAGS ?= -display gtk,zoom-to-fit=on
 # INIT/SIPI. Use QEMU_SMP=1 para testar o caminho de uma CPU só.
 QEMU_SMP ?= 4
 
-.PHONY: all run run-grub run-pvh grub-iso clean micropython-force install-python-stdlib firefox-package firefox-stage gcc-package gcc-stage gcc-install disk
+.PHONY: all run run-grub run-pvh grub-iso clean micropython-force install-python-stdlib firefox-package firefox-stage gcc-package gcc-stage gcc-install disk test boot-test
 
 all: $(KERNEL_IMAGE)
 
@@ -319,6 +322,24 @@ run-grub: grub-iso $(MAIOS_DISK) $(FIREFOX_PACKAGE)
 	tools/firefox/update-run-image.sh $(MAIOS_DISK) $(FIREFOX_PACKAGE) $(CURDIR)/build/maios-wayland-run-image
 	tools/install-locale.sh $(MAIOS_DISK)
 	qemu-system-x86_64 $(QEMU_ACCEL_FLAGS) $(QEMU_DISPLAY_FLAGS) -m 8192M -cpu max -smp $(QEMU_SMP) -k pt-br -cdrom $(GRUB_ISO) -boot d -drive if=none,id=maiosdisk,file=$(MAIOS_DISK),format=raw -device virtio-blk-pci,drive=maiosdisk,disable-modern=on -nic user,model=e1000,hostfwd=tcp:127.0.0.1:8070-:8070,hostfwd=tcp:127.0.0.1:2222-:22 -serial stdio -no-reboot
+
+# Testes que rodam no hospedeiro: cada test_*.c inclui o arquivo do kernel que
+# testa e o liga com os substitutos de kernel_stubs.h.
+HOST_TESTS = $(patsubst tools/tests/%.c,build/tests/%,$(wildcard tools/tests/test_*.c))
+
+build/tests/%: tools/tests/%.c tools/tests/kernel_stubs.h Makefile $(ARCH_STAMP)
+	@mkdir -p $(dir $@)
+	$(CC) $(MAIOS_CPPFLAGS) -std=gnu11 -g -Wall -Wextra -fsanitize=address,undefined -MMD -MP $< -o $@
+
+-include $(HOST_TESTS:=.d)
+
+test: $(HOST_TESTS)
+	@set -e; for t in $(HOST_TESTS); do ./$$t; echo "$$t: OK"; done
+	python3 -m unittest discover -s tools/tests -p 'test_*.py'
+
+# Sobe a ISO no QEMU com um disco vazio e confere a serial.
+boot-test: grub-iso
+	tools/tests/boot_test.sh $(GRUB_ISO)
 
 clean:
 	rm -rf $(OBJ_DIR) build/bearssl

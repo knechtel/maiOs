@@ -59,7 +59,7 @@ void fs_lock_leave(void)
         /* Ainda dono (profundidade 1): a gravação pode esperar o disco e
          * entrar no lock de novo (recursivo). */
         flushing = 1;
-        (void)flush_hook();
+        (void)flush_hook(); /* o ext4 guarda a falha para o próximo ext4_sync() */
         flushing = 0;
     }
     if (owner == task_current_id() && --depth == 0) {

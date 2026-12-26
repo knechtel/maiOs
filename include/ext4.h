@@ -49,6 +49,14 @@ int ext4_write_begin(const char *name);
 int ext4_write_block(uint32_t index, const uint8_t *data, size_t size);
 int ext4_write_finish(uint32_t size);
 int ext4_write(const char *name, const uint8_t *data, size_t size);
+/* Grava o cache de blocos e manda o disco tornar tudo durável (FLUSH). Só este
+ * retorno garante que os dados sobrevivem a uma queda: ext4_write_finish()
+ * apenas os entrega ao dispositivo.
+ * Com seen_errors (valor inicial: ext4_write_errors()), devolve 0 também se uma
+ * gravação adiada falhou desde a última chamada, e atualiza o contador: cada
+ * falha é relatada uma vez a cada interessado. Com 0, só conta esta gravação. */
+int ext4_sync(uint32_t *seen_errors);
+uint32_t ext4_write_errors(void);
 int ext4_write_private(const char *name, const uint8_t *data, size_t size);
 int ext4_mkdir(const char *name);
 int ext4_symlink(const char *target, const char *name);

@@ -70,6 +70,7 @@ typedef struct {
      * blocos desse trecho são regravados. Sem isso, cada fsync regravava o
      * arquivo inteiro, e um download com fsync frequente ficava quadrático. */
     uint32_t dirty_start, dirty_end;
+    uint32_t write_errors; /* falhas de gravação já relatadas (ext4_sync) */
     uint32_t tmpfs; /* tmpfs node handle; data lives in the node, not in pages[] */
     /* Two-level page table, allocated on demand: index page -> data pages. */
     uint64_t index_pages[FILE_INDEX_PAGES];
@@ -737,6 +738,7 @@ static int64_t linux_fs_openat_unlocked(uint64_t dirfd, uint64_t user_path, uint
         file->used = file->directory = 1;
         file->readable = (flags & O_ACCMODE) != O_WRONLY;
         file->flags = (uint32_t)flags;
+        file->write_errors = ext4_write_errors();
         size_t n = 0; while (canonical[n] && n + 1 < sizeof(file->path)) { file->path[n] = canonical[n]; ++n; }
         file->path[n] = 0;
         if (!ext4_inode_number(file->path, &file->inode)) {
@@ -779,6 +781,7 @@ static int64_t linux_fs_openat_unlocked(uint64_t dirfd, uint64_t user_path, uint
     file->writable = (flags & O_ACCMODE) != 0;
     file->flags = (uint32_t)flags;
     file->size = file_size;
+    file->write_errors = ext4_write_errors();
     for (size_t i = 0; i < sizeof(file->path); ++i) file->path[i] = absolute[i];
 
     if (!exists) {
@@ -1243,7 +1246,20 @@ static int64_t linux_fs_fsync_unlocked(uint64_t fd)
 {
     linux_file_t *file = get_file(fd);
     if (!file) return fd < 3 ? 0 : -LINUX_EBADF;
-    return flush_file(file) ? 0 : -LINUX_EIO;
+    if (file->tmpfs) return 0;
+    int flushed = flush_file(file);
+    /* Sempre os dois: o sync também consome a falha que flush_file relatou. */
+    int synced = ext4_sync(&file->write_errors);
+    return flushed && synced ? 0 : -LINUX_EIO;
+}
+
+static int linux_fs_sync_unlocked(void)
+{
+    static uint32_t seen_errors;
+    int ok = 1;
+    for (size_t i = 0; i < FILE_OBJECT_COUNT; ++i)
+        if (files[i].used && !flush_file(&files[i])) ok = 0;
+    return ext4_sync(&seen_errors) && ok;
 }
 
 static int64_t linux_fs_ftruncate_unlocked(uint64_t fd, int64_t length)
@@ -1644,6 +1660,14 @@ int64_t linux_fs_fsync(uint64_t fd)
     int64_t result = linux_fs_fsync_unlocked(fd);
     fs_lock_leave();
     return result;
+}
+
+int linux_fs_sync(void)
+{
+    fs_lock_enter();
+    int ok = linux_fs_sync_unlocked();
+    fs_lock_leave();
+    return ok;
 }
 
 void linux_fs_set_cloexec(uint64_t fd)

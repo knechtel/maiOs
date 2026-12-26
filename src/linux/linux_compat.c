@@ -2131,7 +2131,8 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
          * the Wayland server itself, so the advisory lock is a best-effort no-op. */
         return 0;
     }
-    if (nr == 74) return linux_fs_fsync(a1);
+    if (nr == 74 || nr == 75) return linux_fs_fsync(a1); /* fsync, fdatasync */
+    if (nr == 162) { (void)linux_fs_sync(); return 0; } /* sync() não relata erros */
     if (nr == 79) return linux_fs_getcwd(a1, a2);
     if (nr == 80) return linux_fs_chdir(a1);
     if (nr == 4 || nr == 6) return linux_fs_stat_path(a1, a2);

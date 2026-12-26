@@ -1,16 +1,14 @@
-#include <assert.h>
-#include <stdint.h>
 #include <string.h>
+#include "kernel_stubs.h"
 #include "../../src/net/net.c"
-
-int maios_background_ssh_context(void) { return 0; }
 
 static uint64_t ticks;
 static unsigned int frames;
-void task_yield(void) { }
 uint64_t scheduler_ticks(void) { return ticks; }
 int maios_poll_keyboard_interrupt(void) { return 0; }
 void maios_clear_keyboard_interrupt(void) { }
+int netsock_input(uint32_t source, uint8_t protocol, const uint8_t *payload, uint16_t length)
+{ (void)source; (void)protocol; (void)payload; (void)length; return 0; }
 int e1000_receive(uint8_t *frame, uint16_t capacity) { (void)frame; (void)capacity; return 0; }
 int e1000_send(const uint8_t *frame, uint16_t length) { (void)frame; (void)length; ++frames; return 1; }
 

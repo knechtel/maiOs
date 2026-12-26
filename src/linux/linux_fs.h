@@ -28,6 +28,8 @@ int64_t linux_fs_statx_path(uint64_t user_path, uint64_t user_statx);
 int64_t linux_fs_access(uint64_t user_path);
 int64_t linux_fs_fcntl(uint64_t fd, uint64_t command, uint64_t argument);
 int64_t linux_fs_fsync(uint64_t fd);
+/* Grava todos os arquivos abertos e torna o disco durável; 0 se algo falhou. */
+int linux_fs_sync(void);
 /* Marks a file descriptor close-on-exec (close_range CLOSE_RANGE_CLOEXEC). */
 void linux_fs_set_cloexec(uint64_t fd);
 /* Closes the calling process's FD_CLOEXEC file descriptors after execve. */

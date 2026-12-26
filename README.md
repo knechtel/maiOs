@@ -465,6 +465,17 @@ os kernels `build/kernel-cpython.elf` e `build/kernel-pvh.elf` e a ISO `build/ma
 - GNU `ld`, `make` e `qemu-system-x86_64`
 - `mke2fs` (pacote e2fsprogs), para criar `images/ext4-2g.img`
 - `python3`, para os scripts de build (stdlib do Python, Firefox, Dropbear)
+- `python3.11`, exigido pelo `configure` do port do CPython
+
+## Testes
+
+```sh
+make test       # testes em C e Python que rodam no hospedeiro
+make boot-test  # gera a ISO, sobe no QEMU com um disco vazio e confere a serial
+```
+
+O GitHub Actions (`.github/workflows/ci.yml`) roda os dois a cada push na
+`main` e em cada pull request.
 
 ## Compilar e executar
 

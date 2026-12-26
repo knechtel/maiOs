@@ -105,7 +105,10 @@ static block_cache_entry_t *cache_slot(uint32_t b)
     return &block_cache[(uint32_t)(b * 2654435761u) >> (32u - BLOCK_CACHE_SHIFT)];
 }
 static unsigned int dirty_count;
-static uint8_t flush_failed;
+/* Gravações do cache ou FLUSHes que falharam desde o boot. Muitas acontecem sem
+ * ninguém para receber o erro (ao soltar o fs lock); ext4_sync() compara este
+ * contador com o que cada interessado já viu. */
+static uint32_t write_errors;
 /* Estatísticas (about): blocos passados a block_write, gravações do cache,
  * gravações forçadas por falta de lugar e pedidos de escrita ao disco. */
 static uint64_t stat_block_writes, stat_flushes, stat_room_flushes, stat_write_requests;
@@ -160,7 +163,7 @@ static int cache_flush(void){
         i+=count;
     }
     dirty_count=0;
-    if(!ok)flush_failed=1;
+    if(!ok)write_errors++;
     return ok;
 }
 /* Vai reaproveitar a entrada para outro bloco: se ela tem dados ainda não
@@ -1022,6 +1025,18 @@ int ext4_write_block(uint32_t index,const uint8_t *data,size_t size){return ext4
 int ext4_write_finish(uint32_t size){
     if(!active_inode||!fs_lock_mine())return 0;
     int ok=ext4_write_finish_impl(size)&&cache_flush();fs_lock_leave();return ok;
+}
+uint32_t ext4_write_errors(void){return __atomic_load_n(&write_errors,__ATOMIC_RELAXED);}
+int ext4_sync(uint32_t *seen_errors){
+    fs_lock_enter();
+    uint32_t before=seen_errors?*seen_errors:write_errors;
+    if(mounted){
+        (void)cache_flush(); /* a falha entra em write_errors */
+        if(!virtio_blk_flush())write_errors++;
+    }
+    int ok=write_errors==before;
+    if(seen_errors)*seen_errors=write_errors;
+    fs_lock_leave();return ok;
 }
 int ext4_write(const char *name,const uint8_t *data,size_t size){
     fs_lock_enter();int ok=ext4_write_impl(name,data,size,0644);fs_lock_leave();return ok;
