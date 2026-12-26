@@ -132,10 +132,26 @@ static int writer_finish(ext4_writer_t *writer)
     return ext4_write_finish(writer->length);
 }
 
+/* Diretório do clone, absoluto: o checkout muda de diretório enquanto lê os
+ * objetos. Os caminhos "/.git/..." deste arquivo partem dele, não da raiz do
+ * disco, então cada clone tem o seu .git. */
+static char repository_root[512];
+
+static int repository_root_set(void)
+{
+    return ext4_pwd(repository_root,sizeof(repository_root));
+}
+
+static int repository_chdir(const char *path)
+{
+    while(*path=='/')path++;
+    return ext4_chdir(repository_root)&&(!*path||ext4_chdir(path));
+}
+
 static int ensure_directory(const char *path)
 {
     char original[1100],component[64];
-    if(!ext4_pwd(original,sizeof(original))||!ext4_chdir("/"))return 0;
+    if(!ext4_pwd(original,sizeof(original))||!repository_chdir("/"))return 0;
     while(*path=='/')path++;
     while(*path){
         uint8_t length=0;
@@ -162,7 +178,7 @@ static int write_file_path(const char *path,const uint8_t *data,uint32_t length)
     if(!size||size-last_slash-1>=sizeof(filename))return 0;
     for(uint16_t i=0;i<last_slash;i++)directory[i]=path[i];directory[last_slash]=0;
     for(uint16_t i=0;i<size-last_slash-1;i++)filename[i]=path[last_slash+1+i];filename[size-last_slash-1]=0;
-    if(!ext4_pwd(original,sizeof(original))||!ensure_directory(directory)||!ext4_chdir(directory))return 0;
+    if(!ext4_pwd(original,sizeof(original))||!ensure_directory(directory)||!repository_chdir(directory)){(void)ext4_chdir(original);return 0;}
     int ok=ext4_write_begin(filename);ext4_writer_t writer={0};
     if(ok&&length)ok=writer_append(&writer,data,length);
     if(ok)ok=writer_finish(&writer);else (void)ext4_write_finish(writer.length);
@@ -177,7 +193,7 @@ static int read_file_path(const char *path,uint8_t *destination,uint32_t capacit
     if(!length||length-last_slash-1>=sizeof(filename))return 0;
     for(uint16_t i=0;i<last_slash;i++)directory[i]=path[i];directory[last_slash]=0;
     for(uint16_t i=0;i<length-last_slash-1;i++)filename[i]=path[last_slash+1+i];filename[length-last_slash-1]=0;
-    if(!ext4_pwd(original,sizeof(original))||!ext4_chdir(directory))return 0;
+    if(!ext4_pwd(original,sizeof(original))||!repository_chdir(directory)){(void)ext4_chdir(original);return 0;}
     uint32_t file_size=0;int ok=ext4_read_start(filename,&file_size);
     if(!ok||file_size>capacity){if(ok)ext4_read_end();(void)ext4_chdir(original);return 0;}
     uint32_t position=0;uint8_t block[GIT_BLOCK_SIZE];
@@ -441,7 +457,7 @@ static int store_loose_object(const uint8_t oid[20],uint8_t type,const uint8_t *
     char hex[41],directory[32]="/.git/objects/00",filename[39];
     oid_to_hex(oid,hex);directory[14]=hex[0];directory[15]=hex[1];
     for(uint8_t i=0;i<38;i++)filename[i]=hex[i+2];filename[38]=0;
-    char original[1100];if(!ext4_pwd(original,sizeof(original))||!ensure_directory(directory)||!ext4_chdir(directory))return 0;
+    char original[1100];if(!ext4_pwd(original,sizeof(original))||!ensure_directory(directory)||!repository_chdir(directory)){(void)ext4_chdir(original);return 0;}
     if(!ext4_write_begin(filename)){(void)ext4_chdir(original);return 0;}
     ext4_writer_t writer={0};uint8_t zlib_header[2]={0x78,0x01};
     if(!writer_append(&writer,zlib_header,sizeof(zlib_header))){(void)ext4_write_finish(0);(void)ext4_chdir(original);return 0;}
@@ -555,6 +571,15 @@ static int ensure_child_directory(const char *name)
     return ext4_mkdir(name)&&ext4_chdir(name);
 }
 
+/* Os nomes vêm do repositório clonado: "." e ".." ou um nome com '/' levariam o
+ * checkout para fora do diretório do clone. */
+static int tree_name_safe(const char *name)
+{
+    if(!*name||text_equal(name,".")||text_equal(name,".."))return 0;
+    while(*name)if(*name++=='/')return 0;
+    return 1;
+}
+
 static int checkout_tree(const uint8_t tree_oid[20],uint8_t depth)
 {
     if(depth>=GIT_TREE_DEPTH)return 0;
@@ -573,6 +598,7 @@ static int checkout_tree(const uint8_t tree_oid[20],uint8_t depth)
         if(pos>=tree_size||!name_length||name_length>63||pos+21>tree_size||count>=GIT_TREE_ENTRIES)return 0;
         git_tree_entry_t *entry=&entries[count++];
         for(uint32_t i=0;i<name_length;i++)entry->name[i]=(char)object_data[name_start+i];entry->name[name_length]=0;
+        if(!tree_name_safe(entry->name))return 0;
         entry->mode=mode;pos++;
         for(uint8_t i=0;i<20;i++)entry->oid[i]=object_data[pos++];
     }
@@ -654,10 +680,19 @@ static int write_ref(const uint8_t commit_oid[20],const char *reference)
     return write_file_path(path,content,41);
 }
 
+static int repository_file_exists(const char *directory,const char *name)
+{
+    char original[1100];uint32_t size;
+    if(!ext4_pwd(original,sizeof(original)))return 0;
+    int found=repository_chdir(directory)&&ext4_read_start(name,&size);
+    if(found)ext4_read_end();
+    (void)ext4_chdir(original);return found;
+}
+
 int git_install_pack(const char *pack_filename,const char *commit_text,const char *reference)
 {
     uint8_t commit_oid[20],tree_oid[20],header[12],trailer[20],calculated[20];
-    if(!hex_to_oid(commit_text,commit_oid))return 0;
+    if(!hex_to_oid(commit_text,commit_oid)||!repository_root_set())return 0;
     uint32_t file_size=0;
     int started=ext4_read_start(pack_filename,&file_size);
     if(!started||file_size<32){if(started)ext4_read_end();return 0;}
@@ -681,7 +716,9 @@ int git_install_pack(const char *pack_filename,const char *commit_text,const cha
     if(!ext4_chdir(original))return 0;
     if(!checkout_tree(tree_oid,0)||!write_ref(commit_oid,reference))return 0;
     static const char config[]="[core]\n\trepositoryformatversion = 0\n\tbare = false\n";
-    (void)write_file_path("/.git/config",(const uint8_t*)config,sizeof(config)-1);
+    /* git fetch num repositório que já existe mantém a configuração dele. */
+    if(!repository_file_exists("/.git","config"))
+        (void)write_file_path("/.git/config",(const uint8_t*)config,sizeof(config)-1);
     return 1;
 }
 

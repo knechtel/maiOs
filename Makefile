@@ -331,6 +331,8 @@ build/tests/%: tools/tests/%.c tools/tests/kernel_stubs.h Makefile $(ARCH_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(MAIOS_CPPFLAGS) -std=gnu11 -g -Wall -Wextra -fsanitize=address,undefined -MMD -MP $< -o $@
 
+build/tests/test_git_checkout: private MAIOS_CPPFLAGS += -Ithird_party/bearssl/inc -Ithird_party/bearssl/src
+
 -include $(HOST_TESTS:=.d)
 
 test: $(HOST_TESTS)
