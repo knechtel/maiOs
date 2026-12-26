@@ -26,6 +26,9 @@ void task_set_current_address_space(uint64_t address_space);
 void task_set_current_cpu_context(uint64_t fs_base, uint64_t gs_base,
                                   uint64_t kernel_gs_base);
 int task_slot_available(unsigned int id);
+/* Um slot retido não recebe threads nem processos Linux novos: o pid seria o
+ * número de um grupo de processos que ainda existe. */
+void task_hold_slot(unsigned int id, int held);
 int task_is_linux_user(void);
 void task_block_on(uint64_t key);
 int task_block_on_if_unchanged(uint64_t key, volatile uint64_t *generation,

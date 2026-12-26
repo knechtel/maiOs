@@ -1,6 +1,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "linux_pty.h"
+#include "linux_job.h"
 #include "linux_signal.h"
 #include "linux_socket.h"
 #include "linux_memfd.h"
@@ -26,6 +27,9 @@
 #define ONLCR 0x4u
 #define ISIG 0x1u
 #define ECHO 0x8u
+#define TOSTOP 0x100u
+#define ENXIO 6
+#define O_NOCTTY 0x100u
 #define NOFLSH 0x80u
 
 enum { PTY_NONE, PTY_MASTER, PTY_SLAVE };
@@ -166,6 +170,7 @@ void linux_pty_process_exit(unsigned int task, int last_group_reference)
         task_fd_pty[task][fd] = PTY_NONE;
         if (pty_references[endpoint]) --pty_references[endpoint];
     }
+    if (!pty_references[PTY_MASTER]) linux_tty_hangup(&linux_pty_tty);
     if (!pty_references[PTY_MASTER] && !pty_references[PTY_SLAVE]) {
         pty_active = 0;
         pty_locked = 1;
@@ -178,7 +183,6 @@ int linux_pty_fd_valid(uint64_t fd) { return endpoint_for_fd(fd) != PTY_NONE; }
 
 int64_t linux_pty_open_path(const char *path, uint64_t flags)
 {
-    (void)flags;
     if (!path) return -EFAULT;
     if (!__builtin_strcmp(path, "/dev/ptmx")) {
         if (pty_active) return -EBUSY;
@@ -197,15 +201,13 @@ int64_t linux_pty_open_path(const char *path, uint64_t flags)
     if (!__builtin_strcmp(path, "/dev/pts/0")) {
         if (!pty_active) return -ENOENT;
         if (pty_locked) return -EIO;
-        return endpoint_allocate(PTY_SLAVE);
+        int64_t fd = endpoint_allocate(PTY_SLAVE);
+        if (fd >= 0 && !(flags & O_NOCTTY)) linux_tty_opened(&linux_pty_tty);
+        return fd;
     }
     if (!__builtin_strcmp(path, "/dev/tty")) {
-        unsigned int task = task_linux_files_group(task_current_id());
-        if (task >= MAIOS_TASK_LIMIT) return -ENOENT;
-        for (uint64_t fd = 0; fd < PTY_FD_MAX; ++fd)
-            if (task_fd_pty[task][fd] == PTY_SLAVE)
-                return endpoint_allocate(PTY_SLAVE);
-        return -ENOENT;
+        /* O console é aberto por linux_fs.c. */
+        return linux_tty_current() == &linux_pty_tty ? endpoint_allocate(PTY_SLAVE) : -ENXIO;
     }
     return -38;
 }
@@ -217,6 +219,7 @@ int64_t linux_pty_close(uint64_t fd)
     unsigned int task = task_linux_files_group(task_current_id());
     task_fd_pty[task][fd] = PTY_NONE;
     if (pty_references[endpoint]) --pty_references[endpoint];
+    if (!pty_references[PTY_MASTER]) linux_tty_hangup(&linux_pty_tty);
     if (!pty_references[PTY_MASTER] && !pty_references[PTY_SLAVE]) {
         pty_active = 0;
         pty_locked = 1;
@@ -284,6 +287,8 @@ int64_t linux_pty_read(uint64_t fd, uint64_t buffer, uint64_t count)
     if (!count) return 0;
     if (!pty_active) return -EIO;
     if (endpoint == PTY_SLAVE && !pty_references[PTY_MASTER]) return 0;
+    int64_t allowed = endpoint == PTY_SLAVE ? linux_tty_access(&linux_pty_tty, LINUX_SIGTTIN) : 0;
+    if (allowed) return allowed;
     pty_ring_t *ring = endpoint == PTY_MASTER ? &slave_to_master : &master_to_slave;
     if (!ring->size) return endpoint == PTY_MASTER && !pty_references[PTY_SLAVE] ? 0 : -EAGAIN;
     uint16_t amount = ring->size;
@@ -311,29 +316,6 @@ int64_t linux_pty_read(uint64_t fd, uint64_t buffer, uint64_t count)
     return done;
 }
 
-/* Processos do terminal: têm a ponta escrava aberta e não a mestre (que é do
- * servidor, como o dropbear). Sem sessões nem grupos, todos estão em
- * primeiro plano. */
-static void signal_foreground(uint32_t number)
-{
-    static uint8_t seen[MAIOS_TASK_LIMIT];
-    const linux_siginfo_t info = { .code = 0x80 }; /* SI_KERNEL */
-    for (unsigned int i = 0; i < MAIOS_TASK_LIMIT; ++i) seen[i] = 0;
-    for (unsigned int task = 0; task < MAIOS_TASK_LIMIT; ++task) {
-        uint32_t pid = linux_task_pid(task);
-        unsigned int group = task_linux_files_group(task);
-        if (!pid || seen[pid - 1u] || group >= MAIOS_TASK_LIMIT) continue;
-        int master = 0, slave = 0;
-        for (unsigned int fd = 0; fd < PTY_FD_MAX; ++fd) {
-            master |= task_fd_pty[group][fd] == PTY_MASTER;
-            slave |= task_fd_pty[group][fd] == PTY_SLAVE;
-        }
-        if (!slave || master) continue;
-        seen[pid - 1u] = 1;
-        (void)linux_signal_send_process(pid, number, &info);
-    }
-}
-
 /* Ctrl+C, Ctrl+\\ e Ctrl+Z (cc[VINTR], cc[VQUIT], cc[VSUSP]) com ISIG ligado. */
 static int terminal_signal(uint8_t value)
 {
@@ -347,7 +329,8 @@ static int terminal_signal(uint8_t value)
         (void)output_push('^');
         (void)output_push((uint8_t)(value + '@'));
     }
-    signal_foreground(number);
+    const linux_siginfo_t info = { .code = 0x80 }; /* SI_KERNEL */
+    (void)linux_job_signal(linux_pty_tty.foreground, number, &info);
     return 1;
 }
 
@@ -359,6 +342,10 @@ int64_t linux_pty_write(uint64_t fd, uint64_t buffer, uint64_t count)
     if (!pty_active) return -EIO;
     if (endpoint == PTY_MASTER && !pty_references[PTY_SLAVE]) return -EIO;
     if (endpoint == PTY_SLAVE && !pty_references[PTY_MASTER]) return -EIO;
+    if (endpoint == PTY_SLAVE && (termios_state.lflag & TOSTOP)) {
+        int64_t allowed = linux_tty_access(&linux_pty_tty, LINUX_SIGTTOU);
+        if (allowed) return allowed;
+    }
     pty_ring_t *ring = endpoint == PTY_MASTER ? &master_to_slave : &slave_to_master;
     uint64_t done = 0;
     while (done < count && ring->size < PTY_BUFFER_SIZE) {
@@ -391,7 +378,8 @@ int64_t linux_pty_ioctl(uint64_t fd, uint64_t request, uint64_t argument)
         pty_locked = locked != 0;
         return 0;
     }
-    if (request == 0x540eu) return 0; /* TIOCSCTTY */
+    int64_t job = linux_tty_job_ioctl(&linux_pty_tty, endpoint == PTY_MASTER, request, argument);
+    if (job <= 0) return job;
     if (request == 0x5401u || request == 0x802c542au) { /* TCGETS / TCGETS2 */
         if (request == 0x5401u)
             return memory_copy_to_user(argument, &termios_state, sizeof(termios_state)) ? 0 : -EFAULT;
@@ -403,6 +391,8 @@ int64_t linux_pty_ioctl(uint64_t fd, uint64_t request, uint64_t argument)
     }
     if (request == 0x5402u || request == 0x5403u || request == 0x5404u ||
         request == 0x402c542bu || request == 0x402c542cu || request == 0x402c542du) {
+        int64_t allowed = endpoint == PTY_SLAVE ? linux_tty_access(&linux_pty_tty, LINUX_SIGTTOU) : 0;
+        if (allowed) return allowed;
         if (request == 0x5402u || request == 0x5403u || request == 0x5404u)
             return memory_copy_from_user(&termios_state, argument, sizeof(termios_state)) ? 0 : -EFAULT;
         uint8_t state[44];
@@ -413,15 +403,14 @@ int64_t linux_pty_ioctl(uint64_t fd, uint64_t request, uint64_t argument)
     if (request == 0x5413u) /* TIOCGWINSZ */
         return memory_copy_to_user(argument, &winsize_state, sizeof(winsize_state)) ? 0 : -EFAULT;
     if (request == 0x5414u) /* TIOCSWINSZ */
-        return memory_copy_from_user(&winsize_state, argument, sizeof(winsize_state)) ? 0 : -EFAULT;
-    if (request == 0x540fu || request == 0x5429u) { /* TIOCGPGRP / TIOCGSID */
-        int32_t id = 1;
-        return memory_copy_to_user(argument, &id, sizeof(id)) ? 0 : -EFAULT;
-    }
-    if (request == 0x5410u) { /* TIOCSPGRP */
-        int32_t id;
-        if (!memory_copy_from_user(&id, argument, sizeof(id))) return -EFAULT;
-        return id == 1 ? 0 : -EINVAL;
+    {
+        pty_winsize_t size;
+        if (!memory_copy_from_user(&size, argument, sizeof(size))) return -EFAULT;
+        int changed = size.rows != winsize_state.rows || size.columns != winsize_state.columns;
+        winsize_state = size;
+        const linux_siginfo_t info = { .code = 0x80 }; /* SI_KERNEL */
+        if (changed) (void)linux_job_signal(linux_pty_tty.foreground, LINUX_SIGWINCH, &info);
+        return 0;
     }
     if (request == 0x541bu) { /* FIONREAD */
         uint32_t amount = 0;

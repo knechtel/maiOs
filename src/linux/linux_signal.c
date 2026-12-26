@@ -1,5 +1,6 @@
 #include <stddef.h>
 #include <stdint.h>
+#include "linux_job.h"
 #include "linux_signal.h"
 #include "memory.h"
 #include "scheduler.h"
@@ -12,6 +13,7 @@
 
 #define SIG_DFL 0u
 #define SIG_IGN 1u
+#define SA_NOCLDSTOP 0x00000001ull
 #define SA_NOCLDWAIT 0x00000002ull
 #define SA_RESTORER 0x04000000ull
 #define SA_ONSTACK 0x08000000ull
@@ -29,10 +31,10 @@
 #define BIT(number) (1ull << ((number) - 1u))
 /* KILL e STOP nunca são bloqueados, ignorados nem tratados. */
 #define UNBLOCKABLE (BIT(LINUX_SIGKILL) | BIT(LINUX_SIGSTOP))
-/* Ação padrão de ignorar: CHLD, CONT, URG, WINCH. Parar processos ainda não
- * existe, então TSTP, TTIN e TTOU também não fazem nada, como num grupo de
- * processos órfão no Linux. */
-#define DEFAULT_IGNORED (BIT(17) | BIT(18) | BIT(23) | BIT(28) | BIT(20) | BIT(21) | BIT(22))
+/* Ação padrão de ignorar: CHLD, CONT (o efeito dele é no envio), URG, WINCH. */
+#define DEFAULT_IGNORED (BIT(17) | BIT(18) | BIT(23) | BIT(28))
+/* Ação padrão de parar o processo: STOP, TSTP, TTIN, TTOU. */
+#define STOPPING (BIT(19) | BIT(20) | BIT(21) | BIT(22))
 /* Bits de RFLAGS que o programa pode mudar por rt_sigreturn. */
 #define USER_FLAGS 0x50DD5ull
 #define FLAG_DIRECTION 0x400ull
@@ -73,6 +75,7 @@ _Static_assert(sizeof(signal_frame_t) == 440, "rt_sigframe");
 /* Do processo: índice pid - 1, o slot do líder. */
 static signal_action_t actions[MAIOS_TASK_LIMIT][SIGNAL_COUNT];
 static uint64_t process_pending[MAIOS_TASK_LIMIT];
+static volatile uint32_t stopped[MAIOS_TASK_LIMIT]; /* também é a chave de quem dorme parado */
 /* Da thread. */
 static uint64_t thread_pending[MAIOS_TASK_LIMIT];
 static uint64_t blocked[MAIOS_TASK_LIMIT], saved_mask[MAIOS_TASK_LIMIT];
@@ -89,7 +92,7 @@ static void update_work(unsigned int task)
 {
     uint32_t pid = linux_task_pid(task);
     work[task] = valid_pid(pid) &&
-        (((thread_pending[task] | process_pending[pid - 1u]) & ~blocked[task]) != 0 ||
+        (stopped[pid - 1u] || ((thread_pending[task] | process_pending[pid - 1u]) & ~blocked[task]) != 0 ||
          restore_mask[task]);
 }
 
@@ -124,7 +127,7 @@ void linux_signal_reset(void)
 {
     for (unsigned int task = 0; task < MAIOS_TASK_LIMIT; ++task) {
         clear_thread(task);
-        process_pending[task] = 0;
+        process_pending[task] = stopped[task] = 0;
         for (unsigned int i = 0; i < SIGNAL_COUNT; ++i) actions[task][i] = (signal_action_t){0};
     }
     for (unsigned int i = 0; i < QUEUE_SIZE; ++i) queue[i].number = 0;
@@ -142,7 +145,7 @@ void linux_signal_fork(unsigned int parent, unsigned int child, int clear_handle
 {
     uint32_t parent_pid = linux_task_pid(parent), child_pid = linux_task_pid(child);
     if (!valid_pid(parent_pid) || !valid_pid(child_pid)) return;
-    process_pending[child_pid - 1u] = 0;
+    process_pending[child_pid - 1u] = stopped[child_pid - 1u] = 0;
     drop_queued(child_pid, 0, UINT64_MAX);
     for (unsigned int i = 0; i < SIGNAL_COUNT; ++i) {
         signal_action_t action = actions[parent_pid - 1u][i];
@@ -174,7 +177,7 @@ void linux_signal_task_exit(unsigned int task)
 void linux_signal_process_exit(uint32_t pid)
 {
     if (!valid_pid(pid)) return;
-    process_pending[pid - 1u] = 0;
+    process_pending[pid - 1u] = stopped[pid - 1u] = 0;
     drop_queued(pid, 0, UINT64_MAX);
 }
 
@@ -198,6 +201,31 @@ static int enqueue(uint32_t pid, unsigned int task, uint32_t number, const linux
     return 0;
 }
 
+static void drop_pending(uint32_t pid, uint64_t numbers)
+{
+    process_pending[pid - 1u] &= ~numbers;
+    drop_queued(pid, 0, numbers);
+    for (unsigned int task = 0; task < MAIOS_TASK_LIMIT; ++task) {
+        if (linux_task_pid(task) != pid) continue;
+        thread_pending[task] &= ~numbers;
+        drop_queued(0, task, numbers);
+    }
+    update_process_work(pid);
+}
+
+/* O que acontece já no envio, mesmo com o sinal bloqueado ou ignorado: parar e
+ * continuar se anulam, e SIGCONT e SIGKILL acordam um processo parado. */
+static void prepare_send(uint32_t pid, uint32_t number)
+{
+    if (STOPPING & BIT(number)) drop_pending(pid, BIT(LINUX_SIGCONT));
+    if (number == LINUX_SIGCONT) drop_pending(pid, STOPPING);
+    if ((number != LINUX_SIGCONT && number != LINUX_SIGKILL) || !stopped[pid - 1u]) return;
+    stopped[pid - 1u] = 0;
+    update_process_work(pid);
+    (void)task_wake_key((uint64_t)(uintptr_t)&stopped[pid - 1u], UINT32_MAX);
+    if (number == LINUX_SIGCONT) linux_process_job_event(pid, 0);
+}
+
 static int wants(unsigned int task, uint32_t number)
 {
     return !(blocked[task] & BIT(number)) || (waited[task] & BIT(number));
@@ -207,6 +235,7 @@ int linux_signal_send_thread(unsigned int task, uint32_t number, const linux_sig
 {
     uint32_t pid = task < MAIOS_TASK_LIMIT ? linux_task_pid(task) : 0;
     if (!valid_pid(pid) || !number || number > SIGNAL_COUNT) return -EINVAL;
+    prepare_send(pid, number);
     if (ignored(pid, number) && !(blocked[task] & BIT(number)) && !(waited[task] & BIT(number)))
         return 0;
     int result = enqueue(0, task, number, info);
@@ -218,6 +247,7 @@ int linux_signal_send_thread(unsigned int task, uint32_t number, const linux_sig
 int linux_signal_send_process(uint32_t pid, uint32_t number, const linux_siginfo_t *info)
 {
     if (!valid_pid(pid) || !number || number > SIGNAL_COUNT) return -EINVAL;
+    prepare_send(pid, number);
     unsigned int chosen = MAIOS_TASK_LIMIT;
     int held = 0; /* alguma thread bloqueia o sinal: ele fica guardado */
     for (unsigned int task = 0; task < MAIOS_TASK_LIMIT; ++task) {
@@ -240,24 +270,26 @@ int linux_signal_reaps_children(uint32_t pid)
     return action->handler == SIG_IGN || (action->flags & SA_NOCLDWAIT);
 }
 
+int linux_signal_wants_stops(uint32_t pid)
+{
+    return valid_pid(pid) && !(actions[pid - 1u][LINUX_SIGCHLD - 1u].flags & SA_NOCLDSTOP);
+}
+
+int linux_signal_stopped(uint32_t pid) { return valid_pid(pid) && stopped[pid - 1u]; }
+
+int linux_signal_refused(uint32_t number)
+{
+    unsigned int task = task_current_id();
+    uint32_t pid = linux_task_pid(task);
+    return !valid_pid(pid) || (blocked[task] & BIT(number)) || ignored(pid, number);
+}
+
 /* ---- Pendentes ------------------------------------------------------------ */
 
 int linux_signal_work(void)
 {
     unsigned int task = task_current_id();
     return task < MAIOS_TASK_LIMIT && work[task];
-}
-
-int linux_signal_interrupted(void)
-{
-    unsigned int task = task_current_id();
-    if (task >= MAIOS_TASK_LIMIT || !work[task]) return 0;
-    uint32_t pid = linux_task_pid(task);
-    if (!valid_pid(pid)) return 0;
-    uint64_t ready = (thread_pending[task] | process_pending[pid - 1u]) & ~blocked[task];
-    for (uint32_t number = 1; ready; ++number, ready >>= 1)
-        if ((ready & 1u) && !ignored(pid, number)) return 1;
-    return 0;
 }
 
 /* Tira da fila o pendente de menor número dentro de allowed: os da thread
@@ -283,6 +315,66 @@ static uint32_t dequeue(unsigned int task, uint32_t pid, uint64_t allowed, linux
         return number;
     }
     return 0;
+}
+
+static int stops(uint32_t pid, uint32_t number)
+{
+    return (STOPPING & BIT(number)) && (number == LINUX_SIGSTOP ||
+        actions[pid - 1u][number - 1u].handler == SIG_DFL);
+}
+
+/* Ação padrão de SIGSTOP, SIGTSTP, SIGTTIN e SIGTTOU. Ninguém continuaria o
+ * pid 1, cujo pai é o shell do maiOS, nem um grupo órfão. */
+static void stop_process(uint32_t pid, uint32_t number)
+{
+    if (pid == 1 || stopped[pid - 1u] ||
+        (number != LINUX_SIGSTOP && linux_job_orphaned(linux_job_group(pid)))) return;
+    stopped[pid - 1u] = 1;
+    update_process_work(pid);
+    /* As outras threads param ao voltar para o modo usuário. */
+    for (unsigned int task = 0; task < MAIOS_TASK_LIMIT; ++task)
+        if (task != task_current_id() && linux_task_pid(task) == pid) task_interrupt(task);
+    linux_process_job_event(pid, number);
+}
+
+static void wait_while_stopped(uint32_t pid)
+{
+    while (stopped[pid - 1u])
+        (void)task_block_on_if_u32_unchanged((uint64_t)(uintptr_t)&stopped[pid - 1u],
+                                             &stopped[pid - 1u], 1, UINT64_MAX);
+}
+
+int linux_signal_ready(void)
+{
+    unsigned int task = task_current_id();
+    if (task >= MAIOS_TASK_LIMIT || !work[task]) return 0;
+    uint32_t pid = linux_task_pid(task);
+    if (!valid_pid(pid)) return 0;
+    uint64_t ready = (thread_pending[task] | process_pending[pid - 1u]) & ~blocked[task];
+    for (uint32_t number = 1; ready; ++number, ready >>= 1)
+        if ((ready & 1u) && !ignored(pid, number)) return 1;
+    return 0;
+}
+
+int linux_signal_interrupted(void)
+{
+    unsigned int task = task_current_id();
+    uint32_t pid = task < MAIOS_TASK_LIMIT && work[task] ? linux_task_pid(task) : 0;
+    if (!valid_pid(pid)) return 0;
+    for (;;) {
+        wait_while_stopped(pid);
+        uint64_t ready = (thread_pending[task] | process_pending[pid - 1u]) & ~blocked[task];
+        uint32_t stopping = 0;
+        for (uint32_t number = 1; ready; ++number, ready >>= 1) {
+            if (!(ready & 1u) || ignored(pid, number)) continue;
+            if (!stops(pid, number)) return 1;
+            stopping = number;
+        }
+        if (!stopping) return 0;
+        linux_siginfo_t info;
+        (void)dequeue(task, pid, BIT(stopping), &info);
+        stop_process(pid, stopping);
+    }
 }
 
 static void put32(uint8_t *bytes, uint32_t value)
@@ -393,8 +485,11 @@ int linux_signal_deliver(linux_user_context_t *context, int64_t *result,
     if (valid_pid(pid)) {
         linux_siginfo_t info;
         uint32_t signal;
-        while ((signal = dequeue(task, pid, ~blocked[task], &info)) != 0) {
+        for (;;) {
+            wait_while_stopped(pid);
+            if (!(signal = dequeue(task, pid, ~blocked[task], &info))) break;
             if (ignored(pid, signal)) continue;
+            if (stops(pid, signal)) { stop_process(pid, signal); continue; }
             const signal_action_t *action = &actions[pid - 1u][signal - 1u];
             if (action->handler == SIG_DFL) { *fatal = signal; return LINUX_DELIVER_FATAL; }
             if (result && !delivered)
@@ -479,14 +574,7 @@ int64_t linux_signal_action(uint64_t number, uint64_t user_new, uint64_t user_ol
     replacement.mask &= ~UNBLOCKABLE;
     *action = replacement;
     if (ignored(pid, (uint32_t)number)) { /* pendentes de um sinal ignorado somem */
-        process_pending[pid - 1u] &= ~BIT(number);
-        drop_queued(pid, 0, BIT(number));
-        for (unsigned int task = 0; task < MAIOS_TASK_LIMIT; ++task) {
-            if (linux_task_pid(task) != pid) continue;
-            thread_pending[task] &= ~BIT(number);
-            drop_queued(0, task, BIT(number));
-        }
-        update_process_work(pid);
+        drop_pending(pid, BIT(number));
     }
     return 0;
 }

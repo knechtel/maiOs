@@ -13,6 +13,9 @@ int64_t linux_fs_openat(uint64_t dirfd, uint64_t user_path,
 int64_t linux_fs_close(uint64_t fd);
 int linux_fs_fd_valid(uint64_t fd);
 int linux_fs_fd_redirected(uint64_t fd);
+/* O descritor é o console (0-2 sem redirecionamento, dup deles ou /dev/tty)?
+ * Só vale para quem já descartou sockets, ptys e memfds. */
+int linux_fs_fd_console(uint64_t fd);
 int64_t linux_fs_dup_to(uint64_t source, uint64_t target);
 int64_t linux_fs_read(uint64_t fd, uint64_t user_buffer, uint64_t count,
                       uint64_t offset, int positional);

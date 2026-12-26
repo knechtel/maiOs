@@ -11,6 +11,7 @@
  * tick do escalonador (ou no IPI que linux_signal_send_* manda) ou numa
  * exceção da CPU. Tudo aqui roda com o kernel lock. */
 
+#define LINUX_SIGHUP 1u
 #define LINUX_SIGINT 2u
 #define LINUX_SIGQUIT 3u
 #define LINUX_SIGILL 4u
@@ -25,6 +26,9 @@
 #define LINUX_SIGCONT 18u
 #define LINUX_SIGSTOP 19u
 #define LINUX_SIGTSTP 20u
+#define LINUX_SIGTTIN 21u
+#define LINUX_SIGTTOU 22u
+#define LINUX_SIGWINCH 28u
 
 /* Resultado interno de uma syscall interrompida por sinal: vira -EINTR, ou a
  * syscall recomeça (SA_RESTART, ou nenhum handler rodou). Só pode ser devolvido
@@ -64,11 +68,21 @@ int linux_signal_send_process(uint32_t pid, uint32_t number, const linux_siginfo
 int linux_signal_send_thread(unsigned int task, uint32_t number, const linux_siginfo_t *info);
 /* A ação do processo para SIGCHLD dispensa o wait (SIG_IGN ou SA_NOCLDWAIT)? */
 int linux_signal_reaps_children(uint32_t pid);
+/* O processo quer SIGCHLD quando um filho para ou continua (sem SA_NOCLDSTOP)? */
+int linux_signal_wants_stops(uint32_t pid);
+/* Parado por SIGSTOP, SIGTSTP, SIGTTIN ou SIGTTOU, à espera de SIGCONT. */
+int linux_signal_stopped(uint32_t pid);
+/* A thread atual bloqueia ou ignora o sinal? */
+int linux_signal_refused(uint32_t number);
 
 /* A tarefa tem algo a entregar? Barato e sem o kernel lock (stubs de boot.s). */
 int linux_signal_work(void);
-/* A espera atual deve terminar por causa de um sinal que não é ignorado? */
+/* A espera atual deve terminar por causa de um sinal que não é ignorado? Se o
+ * sinal só para o processo, a thread dorme aqui dentro até SIGCONT e a espera
+ * continua, como no Linux: não chamar com o fs lock nem em seção crítica. */
 int linux_signal_interrupted(void);
+/* O mesmo sem parar aqui, para quem perderia um task_wake_key (futex). */
+int linux_signal_ready(void);
 
 /* Entrega os sinais pendentes montando os quadros na pilha do usuário. Numa
  * syscall, result aponta para o retorno dela e number é o seu número; numa
@@ -95,5 +109,7 @@ int64_t linux_signal_wait(uint64_t user_set, uint64_t user_info, uint64_t deadli
 
 /* Fornecidos por linux_compat.c. */
 uint32_t linux_task_pid(unsigned int task);      /* 0: não é uma thread viva */
+/* O processo parou (number é o sinal) ou continuou (0): avisa o pai. */
+void linux_process_job_event(uint32_t pid, uint32_t number);
 
 #endif

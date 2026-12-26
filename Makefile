@@ -119,7 +119,7 @@ KERNEL_OBJECTS = \
     $(CPYTHON_KERNEL_OBJECT) \
     $(OBJ_DIR)/linux/linux_compat.o $(OBJ_DIR)/linux/linux_socket.o $(OBJ_DIR)/linux/linux_pty.o \
     $(OBJ_DIR)/linux/linux_memfd.o $(OBJ_DIR)/linux/linux_tmpfs.o $(OBJ_DIR)/linux/linux_elf.o \
-    $(OBJ_DIR)/linux/linux_fs.o $(OBJ_DIR)/linux/linux_signal.o \
+    $(OBJ_DIR)/linux/linux_fs.o $(OBJ_DIR)/linux/linux_signal.o $(OBJ_DIR)/linux/linux_job.o \
     $(OBJ_DIR)/packages/archpkg.o $(OBJ_DIR)/packages/archrepo.o $(OBJ_DIR)/packages/pacman.o \
     $(OBJ_DIR)/packages/gitpack.o $(OBJ_DIR)/packages/syncdb.o \
     $(OBJ_DIR)/ui/terminal_auth.o $(OBJ_DIR)/ui/login_screen.o $(OBJ_DIR)/ui/desktop_theme.o \

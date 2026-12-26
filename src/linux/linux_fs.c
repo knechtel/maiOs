@@ -7,6 +7,7 @@
 #include "linux_fs.h"
 #include "linux_memfd.h"
 #include "linux_pty.h"
+#include "linux_job.h"
 #include "linux_socket.h"
 #include "linux_tmpfs.h"
 #include "net.h"
@@ -33,7 +34,7 @@
 #define FD_LIMIT 512
 #define FD_COUNT ((FD_LOW_END - FD_FIRST) + (FD_LIMIT - FD_HIGH_FIRST))
 /* Open file objects shared by all processes (descriptor entries are uint8_t,
- * with UINT8_MAX reserved for /dev/null). Firefox and its child processes
+ * with the two highest values reserved). Firefox and its child processes
  * together keep far more than one process's 32 descriptors open. */
 #define FILE_OBJECT_COUNT 192u
 /* Caminhos de até 511 bytes, como o ext4 aceita (o Linux vai a 4095). Com 128,
@@ -44,6 +45,10 @@
 #define GETDENTS_ENTRIES 1024u
 #define DIRENT_RECORD_MAX 280u
 #define FD_DEVNULL UINT8_MAX
+/* O console num descritor que não é 0-2 (dup, /dev/tty). Em 0-2 ele é a
+ * entrada vazia. */
+#define FD_CONSOLE (UINT8_MAX - 1u)
+_Static_assert(FILE_OBJECT_COUNT < FD_CONSOLE, "entradas reservadas");
 #define FILE_PAGE_COUNT 65536u
 #define FILE_MAX_SIZE (FILE_PAGE_COUNT * 4096u)
 #define FILE_INDEX_SLOTS 512u /* page addresses per index page */
@@ -157,6 +162,15 @@ static void linux_fs_set_executable_path_unlocked(const char *path)
     destination[i] = 0;
 }
 
+/* A entrada aponta para files[]? */
+static int entry_is_file(uint8_t entry) { return entry && entry < FD_CONSOLE; }
+
+static int is_console(unsigned int group, uint64_t fd)
+{
+    return group < MAIOS_TASK_LIMIT && fd < FD_LIMIT &&
+           (file_fds[group][fd] == FD_CONSOLE || (fd < 3 && !file_fds[group][fd]));
+}
+
 static int is_devnull(unsigned int group, uint64_t fd)
 {
     if (group >= MAIOS_TASK_LIMIT) return 0;
@@ -168,7 +182,8 @@ static int is_devnull(unsigned int group, uint64_t fd)
 static int linux_fs_fd_redirected_unlocked(uint64_t fd)
 {
     unsigned int group = files_group();
-    return group < MAIOS_TASK_LIMIT && fd < FD_LIMIT && file_fds[group][fd] != 0;
+    return group < MAIOS_TASK_LIMIT && fd < FD_LIMIT && file_fds[group][fd] != 0 &&
+           file_fds[group][fd] != FD_CONSOLE;
 }
 
 static int copy_user_string(uint64_t source, char *destination, size_t capacity)
@@ -499,7 +514,7 @@ static void linux_fs_process_fork_unlocked(unsigned int parent, unsigned int chi
         uint8_t entry = file_fds[source][i];
         file_fds[target][i] = entry;
         file_cloexec[target][i] = file_cloexec[source][i];
-        if (entry && entry != FD_DEVNULL) ++file_refs[entry - 1u];
+        if (entry_is_file(entry)) ++file_refs[entry - 1u];
     }
     memcpy(devnull_fds[target], devnull_fds[source], sizeof(devnull_fds[0]));
     memcpy(executable_paths[target], executable_paths[source], sizeof(executable_paths[0]));
@@ -512,10 +527,21 @@ static void linux_fs_process_exit_unlocked(unsigned int group, int last_group_re
         uint8_t entry = file_fds[group][i];
         if (!entry) continue;
         file_fds[group][i] = 0;
-        if (entry != FD_DEVNULL) (void)release_file(entry - 1u);
+        if (entry_is_file(entry)) (void)release_file(entry - 1u);
     }
     memset(devnull_fds[group], 0, sizeof(devnull_fds[0]));
     executable_paths[group][0] = 0;
+}
+
+/* Menor descritor livre a partir de minimum, ou -1. */
+static int find_descriptor(unsigned int group, uint64_t minimum)
+{
+    for (uint64_t fd = minimum < FD_FIRST ? FD_FIRST : minimum; fd < FD_LIMIT; ++fd) {
+        if (fd >= FD_LOW_END && fd < FD_HIGH_FIRST) fd = FD_HIGH_FIRST;
+        if (!file_fds[group][fd] && !linux_socket_fd_valid(fd) && !linux_memfd_fd_valid(fd))
+            return (int)fd;
+    }
+    return -1;
 }
 
 static int find_file_slot(unsigned int group, unsigned int *descriptor)
@@ -727,6 +753,14 @@ static int64_t linux_fs_openat_unlocked(uint64_t dirfd, uint64_t user_path, uint
         file->inode = path[5] == 'u' ? 0x7ffe0009u : 0x7ffe0008u;
         return publish_file(group, descriptor, (unsigned int)index);
     }
+    if (strcmp(path, "/dev/console") == 0 ||
+        (strcmp(path, "/dev/tty") == 0 && linux_tty_current() == &linux_console_tty)) {
+        int descriptor = find_descriptor(group, FD_FIRST);
+        if (descriptor < 0) return -24;
+        file_fds[group][descriptor] = FD_CONSOLE;
+        file_cloexec[group][descriptor] = (flags & 0x80000u) != 0; /* O_CLOEXEC */
+        return descriptor;
+    }
     int64_t pty_fd = linux_pty_open_path(path, flags);
     if (pty_fd != -38) return pty_fd;
     char canonical[LINUX_PATH_MAX];
@@ -862,12 +896,13 @@ static linux_file_t *get_file(uint64_t fd)
     unsigned int group = files_group();
     if (group >= MAIOS_TASK_LIMIT || fd >= FD_LIMIT) return 0;
     uint8_t entry = file_fds[group][fd];
-    return entry && entry != FD_DEVNULL ? &files[entry - 1u] : 0;
+    return entry_is_file(entry) ? &files[entry - 1u] : 0;
 }
 
 static int linux_fs_fd_valid_unlocked(uint64_t fd)
 {
-    return fd < 3 || get_file(fd) != 0 || is_devnull(files_group(), fd);
+    return fd < 3 || get_file(fd) != 0 || is_devnull(files_group(), fd) ||
+           is_console(files_group(), fd);
 }
 
 static int64_t linux_fs_close_unlocked(uint64_t fd)
@@ -883,7 +918,7 @@ static int64_t linux_fs_close_unlocked(uint64_t fd)
     uint8_t entry = file_fds[group][fd];
     file_fds[group][fd] = 0;
     file_cloexec[group][fd] = 0;
-    return entry == FD_DEVNULL || release_file(entry - 1u) ? 0 : -LINUX_EIO;
+    return !entry_is_file(entry) || release_file(entry - 1u) ? 0 : -LINUX_EIO;
 }
 
 static int64_t linux_fs_dup_to_unlocked(uint64_t source, uint64_t target)
@@ -891,16 +926,17 @@ static int64_t linux_fs_dup_to_unlocked(uint64_t source, uint64_t target)
     unsigned int group = files_group();
     if (group >= MAIOS_TASK_LIMIT) return -LINUX_EBADF;
     uint8_t entry = is_devnull(group, source) ? FD_DEVNULL :
+                    is_console(group, source) ? FD_CONSOLE :
                     source < FD_LIMIT ? file_fds[group][source] : 0;
     if (!entry) return -LINUX_EBADF;
     if (source == target) return (int64_t)target;
     if (target >= FD_LIMIT) return -LINUX_EBADF;
-    if (entry != FD_DEVNULL) ++file_refs[entry - 1u];
+    if (entry_is_file(entry)) ++file_refs[entry - 1u];
     if (linux_memfd_fd_valid(target)) (void)linux_memfd_close(target);
     else if (linux_socket_fd_valid(target)) (void)linux_socket_close(target);
     else if (linux_pty_fd_valid(target)) (void)linux_pty_close(target);
     else (void)linux_fs_close(target);
-    file_fds[group][target] = entry;
+    file_fds[group][target] = entry == FD_CONSOLE && target < 3 ? 0 : entry;
     file_cloexec[group][target] = 0; /* dup2 clears FD_CLOEXEC on the new descriptor */
     return (int64_t)target;
 }
@@ -1000,7 +1036,7 @@ static int64_t linux_fs_write_unlocked(uint64_t fd, uint64_t buffer, uint64_t co
 static int64_t linux_fs_seek_unlocked(uint64_t fd, int64_t offset, uint64_t whence)
 {
     linux_file_t *file = get_file(fd);
-    if (!file) return -LINUX_EBADF;
+    if (!file) return is_console(files_group(), fd) ? -29 : -LINUX_EBADF; /* ESPIPE */
     if (file->directory) {
         if (whence != 0 || offset < 0 || offset > 0x7fffffffu) return -LINUX_EINVAL;
         file->position = (uint32_t)offset;
@@ -1050,9 +1086,9 @@ static int64_t linux_fs_statfs_unlocked(uint64_t target, int is_fd, uint64_t use
 static int64_t linux_fs_fstat_unlocked(uint64_t fd, uint64_t user_stat)
 {
     if (linux_memfd_fd_valid(fd)) return linux_memfd_fstat(fd, user_stat);
-    if (fd < 3 && !linux_fs_fd_redirected(fd)) {
+    if (is_console(files_group(), fd)) {
         linux_stat_t stat = {0};
-        stat.st_dev = 1; stat.st_ino = fd + 1; stat.st_nlink = 1;
+        stat.st_dev = 1; stat.st_ino = 1; stat.st_nlink = 1;
         stat.st_mode = 0020600; /* console descriptors are character terminals */
         stat.st_rdev = 0x880; stat.st_blksize = FILE_BLOCK_SIZE;
         return memory_copy_to_user(user_stat, &stat, sizeof(stat)) ? 0 : -LINUX_EFAULT;
@@ -1194,8 +1230,23 @@ static int64_t linux_fs_access_unlocked(uint64_t user_path)
     return fd < 0 ? fd : linux_fs_close((uint64_t)fd);
 }
 
+/* dup e F_DUPFD de arquivos, /dev/null e do console. */
+static int64_t linux_fs_dup_min_unlocked(uint64_t source, uint64_t minimum, int cloexec)
+{
+    unsigned int group = files_group();
+    if (minimum >= FD_LIMIT) return -LINUX_EINVAL;
+    if (group >= MAIOS_TASK_LIMIT || !linux_fs_fd_valid_unlocked(source)) return -LINUX_EBADF;
+    int target = find_descriptor(group, minimum);
+    if (target < 0) return -24;
+    int64_t result = linux_fs_dup_to_unlocked(source, (uint64_t)target);
+    if (result >= 0) file_cloexec[group][target] = cloexec != 0;
+    return result;
+}
+
 static int64_t linux_fs_fcntl_unlocked(uint64_t fd, uint64_t command, uint64_t argument)
 {
+    if (command == 0 || command == 1030) /* F_DUPFD, F_DUPFD_CLOEXEC */
+        return linux_fs_dup_min_unlocked(fd, argument, command == 1030);
     linux_file_t *file = get_file(fd);
     unsigned int group = files_group();
     if (!file && is_devnull(group, fd)) {
@@ -1216,7 +1267,8 @@ static int64_t linux_fs_fcntl_unlocked(uint64_t fd, uint64_t command, uint64_t a
     }
     /* The console behind 0-2 is a terminal opened read-write, like a tty:
      * Ruby's IO.open(1, "w") refuses a descriptor reported as read-only. */
-    if (!file) return fd >= 3 ? -LINUX_EBADF : command == 3 ? (int64_t)O_RDWR : 0;
+    if (!file && !is_console(group, fd)) return -LINUX_EBADF;
+    if (!file && command != 1 && command != 2) return command == 3 ? (int64_t)O_RDWR : 0;
     if (command == 1) /* F_GETFD */
         return group < MAIOS_TASK_LIMIT && fd < FD_LIMIT ? file_cloexec[group][fd] : 0;
     if (command == 2) { /* F_SETFD */
@@ -1563,6 +1615,14 @@ int linux_fs_fd_valid(uint64_t fd)
 {
     fs_lock_enter();
     int result = linux_fs_fd_valid_unlocked(fd);
+    fs_lock_leave();
+    return result;
+}
+
+int linux_fs_fd_console(uint64_t fd)
+{
+    fs_lock_enter();
+    int result = is_console(files_group(), fd);
     fs_lock_leave();
     return result;
 }

@@ -452,16 +452,29 @@ fim da chamada de sistema ou no tick do escalonador
 (`src/linux/linux_signal.c`). `nanosleep`, `select` e `pselect6` agora esperam de
 verdade e são interrompidos por sinais.
 
-No console e no terminal do desktop, Ctrl+C envia `SIGINT` e Ctrl+\ envia
-`SIGQUIT` ao programa em execução, a não ser que ele desligue `ISIG` no termios
-(como fazem o Vim e o nano). Um programa morto por sinal termina com o código
-128 + número do sinal: 130 para Ctrl+C.
+### Sessões e controle de jobs
 
-Limites atuais: não há sessões nem grupos de processos, então o Ctrl+C vai para
-todos os processos do programa em execução, `kill` com pid 0 ou negativo falha
-com `ESRCH` e o bash avisa que está sem controle de jobs. Também não há parada
-de processos (`SIGSTOP`, Ctrl+Z), nem `ITIMER_VIRTUAL` e `ITIMER_PROF`. O
-`accept` do servidor SSH, na pilha TCP antiga, não é interrompido por sinais.
+Cada processo tem um grupo e uma sessão (`setpgid`, `setsid`), e cada terminal
+tem uma sessão dona e um grupo em primeiro plano (`tcsetpgrp`), em
+`src/linux/linux_job.c`. Com isso o bash tem controle de jobs: Ctrl+Z, `jobs`,
+`fg`, `bg` e `kill %1`, também com pipelines.
+
+- Ctrl+C (`SIGINT`), Ctrl+\ (`SIGQUIT`) e Ctrl+Z (`SIGTSTP`) vão só para o grupo
+  em primeiro plano, a não ser que ele desligue `ISIG` no termios (como fazem o
+  Vim e o nano). Um programa morto por sinal termina com o código 128 + número
+  do sinal: 130 para Ctrl+C.
+- Um processo parado continua com `SIGCONT`, e o pai fica sabendo por `SIGCHLD`
+  e por `waitpid` com `WUNTRACED` e `WCONTINUED`.
+- Quem lê o terminal em segundo plano recebe `SIGTTIN`; quem o configura,
+  `SIGTTOU`. Quando o terminal some ou o líder da sessão sai, os processos dela
+  recebem `SIGHUP`.
+- `/dev/tty` e `dup` de um descritor do console funcionam.
+
+Limites atuais: o programa iniciado direto pelo shell do maiOS (`run`, `vi`) não
+para com Ctrl+Z, porque esse shell não tem `fg`; use o bash para isso. Há um
+único pty, e a leitura dele não bloqueia. Não há `ITIMER_VIRTUAL` nem
+`ITIMER_PROF`. O `accept` do servidor SSH, na pilha TCP antiga, não é
+interrompido por sinais.
 
 ## Organização do código
 
@@ -495,7 +508,7 @@ os kernels `build/kernel-cpython.elf` e `build/kernel-pvh.elf` e a ISO `build/ma
 ```sh
 make test       # testes em C e Python que rodam no hospedeiro
 make boot-test  # gera a ISO, sobe no QEMU com um disco vazio e confere a serial
-make guest-test # roda os testes de sinais e de Ctrl+C dentro do maiOS, no QEMU
+make guest-test # sinais e controle de jobs, dentro do maiOS no QEMU
 ```
 
 O GitHub Actions (`.github/workflows/ci.yml`) roda os três a cada push na

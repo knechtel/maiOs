@@ -56,6 +56,14 @@ class Guest:
             if select.select([self.serial], [], [], min(left, 1))[0]:
                 self.log += self.serial.recv(65536)
 
+    def pause(self, seconds):
+        """Dorme lendo a serial: o socket enche com umas 300 escritas de 1 byte e
+        a UART passa a segurar o maiOS."""
+        deadline = time.monotonic() + seconds
+        while (left := deadline - time.monotonic()) > 0:
+            if select.select([self.serial], [], [], left)[0]:
+                self.log += self.serial.recv(65536)
+
     def send(self, text):
         for byte in text.encode():  # a UART emulada guarda poucos bytes
             self.serial.sendall(bytes([byte]))
@@ -75,7 +83,7 @@ def scenario(guest):
         guest.send(PASSWORD + "\n")
     guest.expect("Verificando credenciais")
     for attempt in range(20):  # Esc no desktop, assim que ele abrir
-        time.sleep(1)
+        guest.pause(1)
         guest.send("\x1b")
         try:
             guest.expect("maiOs:.*# ", 1)
@@ -94,7 +102,7 @@ def scenario(guest):
     for mode in ("spin", "sleep", "read"):
         guest.send(f"run /signals {mode}\n")
         guest.expect(f"PRONTO {mode}")
-        time.sleep(0.3)
+        guest.pause(0.3)
         started = time.monotonic()
         guest.send("\x03")
         guest.expect("codigo 130", 10)
@@ -102,10 +110,23 @@ def scenario(guest):
         guest.expect("maiOs:.*# ")
     guest.send("run /signals catch\n")
     guest.expect("PRONTO catch")
-    time.sleep(0.3)
+    guest.pause(0.3)
     guest.send("\x03")
     guest.expect("PEGOU[^S]*SEGUIU")
     guest.expect("codigo 5")
+    # Ctrl+Z e Ctrl+C vão só para o job em primeiro plano, não para o shell dele.
+    guest.expect("maiOs:.*# ")
+    guest.send("run /signals job\n")
+    guest.expect("JOB pronto")
+    guest.pause(0.3)
+    guest.send("\x1a")
+    guest.expect("JOB parou 20", 10)
+    guest.expect("JOB continua")
+    guest.pause(0.3)
+    guest.send("\x03")
+    guest.expect("JOB morreu 2, shell viu 0", 10)
+    guest.expect("codigo 4")
+    print("Ctrl+Z e Ctrl+C num job: ok")
     # O processo raiz encerrado por outra thread e por uma falha.
     guest.send("run /signals thread\n")
     guest.expect("codigo 9")

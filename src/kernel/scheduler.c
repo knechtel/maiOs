@@ -36,6 +36,7 @@ typedef struct {
 } task_t;
 
 static task_t tasks[MAIOS_TASK_LIMIT];
+static uint8_t slot_held[MAIOS_TASK_LIMIT];
 static uint8_t linux_file_groups[MAIOS_TASK_LIMIT];
 static uint8_t linux_file_group_refs[MAIOS_TASK_LIMIT];
 static unsigned int next_id = 1;
@@ -261,7 +262,7 @@ int task_create_linux_user(const uint64_t registers[15], uint64_t rip,
     uint64_t flags = kernel_lock_irqsave();
     int id = -1;
     for (unsigned int i = 1; i < MAIOS_TASK_LIMIT; ++i) {
-        if (tasks[i].state != TASK_UNUSED || tasks[i].on_cpu) continue;
+        if (tasks[i].state != TASK_UNUSED || tasks[i].on_cpu || slot_held[i]) continue;
         unsigned int group;
         for (group = 0; group < MAIOS_TASK_LIMIT; ++group)
             if (!linux_file_group_refs[group]) break;
@@ -381,7 +382,11 @@ void task_set_current_cpu_context(uint64_t fs_base, uint64_t gs_base,
 int task_slot_available(unsigned int id)
 {
     return id > 0 && id < MAIOS_TASK_LIMIT && tasks[id].state == TASK_UNUSED &&
-           !tasks[id].on_cpu;
+           !tasks[id].on_cpu && !slot_held[id];
+}
+void task_hold_slot(unsigned int id, int held)
+{
+    if (id < MAIOS_TASK_LIMIT) slot_held[id] = held != 0;
 }
 int task_is_linux_user(void)
 {
