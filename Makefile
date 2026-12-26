@@ -346,8 +346,8 @@ build/tests/guest-%: tools/tests/guest/%.c
 	@mkdir -p $(dir $@)
 	$(CC) -O1 -Wall -Wextra -Wno-infinite-recursion -static-pie -fPIE $< -o $@
 
-guest-test: grub-iso build/tests/guest-signals build/tests/guest-files
-	python3 tools/tests/guest_test.py $(GRUB_ISO) build/tests/guest-signals build/tests/guest-files
+guest-test: grub-iso build/tests/guest-signals build/tests/guest-files build/tests/guest-network
+	python3 tools/tests/guest_test.py $(GRUB_ISO) build/tests/guest-signals build/tests/guest-files build/tests/guest-network
 
 clean:
 	rm -rf $(OBJ_DIR) build/bearssl

@@ -862,7 +862,8 @@ static int64_t open_network_config(const char *path, uint64_t flags)
     char text[128];
     size_t length = 0;
     if (strcmp(path, "/etc/hosts") == 0) {
-        static const char hosts[] = "127.0.0.1 localhost\n::1 localhost\n";
+        /* Sem ::1: não há IPv6. */
+        static const char hosts[] = "127.0.0.1 localhost\n";
         return open_generated(flags, (const uint8_t *)hosts, sizeof(hosts) - 1);
     }
     if (strcmp(path, "/etc/resolv.conf") != 0) return -38;

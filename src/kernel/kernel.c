@@ -628,6 +628,10 @@ static int ensure_ssh_filesystem(void)
     return passwd_ok && shell_ok;
 }
 
+/* O Dropbear ainda usa a pilha TCP antiga (net.c); os outros programas, o netsock. */
+static int ssh_server_task = -1;
+int maios_ssh_server_context(void) { return ssh_server_task == (int)task_current_id(); }
+
 static int run_ssh_server(uint16_t port)
 {
     char port_buffer[6];
@@ -640,9 +644,12 @@ static int run_ssh_server(uint16_t port)
     }
     port_buffer[digits] = '\0';
     const char *arguments[] = {"dropbear", "-F", "-R", "-p", port_buffer};
-    return linux_elf_run(_binary_ssh_server_start,
+    ssh_server_task = (int)task_current_id();
+    int status = linux_elf_run(_binary_ssh_server_start,
                          (size_t)(_binary_ssh_server_end - _binary_ssh_server_start),
                          arguments, sizeof(arguments) / sizeof(arguments[0]));
+    ssh_server_task = -1;
+    return status;
 }
 
 static void background_ssh_worker(void *argument)

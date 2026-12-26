@@ -13,6 +13,8 @@
 
 /* Cria a tarefa e liga a interrupção. Chamar depois de smp_init(). */
 void net_thread_start(void);
+/* Acorda a tarefa agora: há um pacote no laço local do net.c. */
+void net_thread_kick(void);
 /* Interrupção do e1000 (stub em boot.s). */
 void net_irq_handler(void);
 /* Estatísticas (about): interrupções, passadas da tarefa e se a

@@ -853,6 +853,9 @@ uint64_t *scheduler_tick(uint64_t *saved_stack, uint64_t hardware_irq)
     unsigned int next = pick_next(cpu, previous, hardware_irq == 1);
     if (next == previous) {
         if (outgoing) outgoing->state = TASK_RUNNING;
+        /* Uma tarefa de kernel roda com o lock; sozinha nesta CPU, nunca o
+         * soltava, e as chamadas de sistema nas outras esperavam para sempre. */
+        if (hardware_irq == 1) kernel_lock_pass();
         kernel_lock_release();
         return saved_stack;
     }

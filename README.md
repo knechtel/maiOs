@@ -219,7 +219,12 @@ pelo desktop e seus filhos). O perfil do Firefox fica em `/tmp/firefox-profile`,
 então ele é recriado a cada vez que o Firefox é aberto.
 Programas Linux têm rede IPv4: sockets TCP (vários simultâneos, não
 bloqueantes) e UDP usam portas 40000-48999, e o resolvedor do glibc lê um
-`/etc/resolv.conf` gerado com o DNS do kernel. Não há IPv6 nem loopback.
+`/etc/resolv.conf` gerado com o DNS do kernel. Não há IPv6.
+Servidores Linux escutam em qualquer porta, com várias conexões ao mesmo tempo, e
+`127.0.0.1` (`localhost`) funciona em TCP e UDP. O Django do maiOS
+(`django-admin runserver &`) também atende em `http://127.0.0.1:8070/`, inclusive
+no Firefox. Só roda uma sessão Linux por vez: um servidor Linux e seus clientes
+precisam estar no mesmo `bash`.
 `/dev/urandom` e `/dev/random` existem. Arquivos ext4 abertos só para leitura
 ficam num cache de páginas compartilhado (mapeado copy-on-write), e `mmap`
 anônimo recebe páginas físicas só no primeiro acesso.
@@ -533,7 +538,7 @@ os kernels `build/kernel-cpython.elf` e `build/kernel-pvh.elf` e a ISO `build/ma
 ```sh
 make test       # testes em C e Python que rodam no hospedeiro
 make boot-test  # gera a ISO, sobe no QEMU com um disco vazio e confere a serial
-make guest-test # sinais, jobs, scripts e arquivos, dentro do maiOS no QEMU
+make guest-test # sinais, jobs, scripts, arquivos e rede, dentro do maiOS no QEMU
 ```
 
 O GitHub Actions (`.github/workflows/ci.yml`) roda os três a cada push na

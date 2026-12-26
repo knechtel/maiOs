@@ -57,6 +57,9 @@ void kernel_lock_kick_when_free(unsigned int cpu);
 
 /* Uso exclusivo do escalonador, com o lock em mãos: profundidade atual e
  * troca de profundidade ao alternar tarefas. */
+/* Se outra CPU espera o lock, deixa ela passar e o pega de volta com a mesma
+ * profundidade. Equivale a uma troca de tarefa: só onde uma seria permitida. */
+void kernel_lock_pass(void);
 uint32_t kernel_lock_depth(void);
 void kernel_lock_set_depth(uint32_t depth);
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Roda programas de teste DENTRO do maiOS, comandado pela serial.
 
-uso: guest_test.py ISO SIGNALS FILES
+uso: guest_test.py ISO SIGNALS FILES NETWORK
 
 Sobe a ISO no QEMU com um disco vazio (não toca em images/), cria a conta, sai do
 desktop para o console de texto, roda os programas de tools/tests/guest e confere também o
@@ -25,12 +25,15 @@ class Guest:
         path = os.path.join(work, "serial.sock")
         self.log = b""
         self.position = 0
+        with socket.socket() as probe:  # porta livre no hospedeiro para a 9000 do maiOS
+            probe.bind(("127.0.0.1", 0))
+            self.port = probe.getsockname()[1]
         self.qemu = subprocess.Popen([
             "qemu-system-x86_64", "-accel", "kvm", "-accel", "tcg", "-display", "none",
             "-m", "4096M", "-cpu", "max", "-smp", CPUS, "-cdrom", iso, "-boot", "d",
             "-drive", f"if=none,id=d,file={disk},format=raw",
             "-device", "virtio-blk-pci,drive=d,disable-modern=on",
-            "-nic", "user,model=e1000", "-monitor", "none", "-no-reboot",
+            "-nic", f"user,model=e1000,hostfwd=tcp:127.0.0.1:{self.port}-:9000", "-monitor", "none", "-no-reboot",
             "-serial", f"unix:{path},server=on,wait=off"])
         self.serial = socket.socket(socket.AF_UNIX)
         for _ in range(100):
@@ -104,6 +107,34 @@ def scenario(guest):
     failed |= result.group(1) != b"0"
     guest.expect("maiOs:.*# ")
 
+    guest.send("run network\n")
+    result = guest.expect(r"REDE: (\d+) falhas em (\d+) verificacoes", 120)
+    print(re.search(rb"20 MiB em .* s", guest.log).group().decode())
+    print(result.group().decode())
+    failed |= result.group(1) != b"0"
+    guest.expect("maiOs:.*# ")
+
+    # Conexões de fora: várias abertas ao mesmo tempo num servidor Linux.
+    guest.send("run network servidor 9000\n")
+    guest.expect("SERVIDOR pronto")
+    clients = [socket.create_connection(("127.0.0.1", guest.port), 20) for _ in range(8)]
+    payload = bytes(range(256)) * 400
+    for number, client in reversed(list(enumerate(clients))):
+        client.sendall(bytes([number]) + payload)
+    for number, client in enumerate(clients):
+        reply = b""
+        while len(reply) <= len(payload):
+            piece = client.recv(65536)
+            assert piece, "conexão de fora encerrada antes da hora"
+            reply += piece
+        assert reply == bytes([number]) + payload, "eco de fora com dados errados"
+    clients[0].sendall(b"fim")
+    guest.expect("SERVIDOR encerrado")
+    for client in clients:
+        client.close()
+    print("Conexoes de fora: ok")
+    guest.expect("maiOs:.*# ")
+
     # Ctrl+C num programa que calcula, num que dorme e num que lê o teclado.
     for mode in ("spin", "sleep", "read"):
         guest.send(f"run /signals {mode}\n")
@@ -154,7 +185,7 @@ def scenario(guest):
 
 
 def main():
-    iso, signals, files = sys.argv[1:4]
+    iso, signals, files, network = sys.argv[1:5]
     with tempfile.TemporaryDirectory() as work:
         disk = os.path.join(work, "disk.img")
         with open(disk, "wb") as image:
@@ -162,7 +193,7 @@ def main():
         subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-b", "1024", "-O",
                         "^has_journal,^metadata_csum,^64bit,^extent,^flex_bg,^dir_index", disk],
                        check=True)
-        for program, name in ((signals, "signals"), (files, "files")):
+        for program, name in ((signals, "signals"), (files, "files"), (network, "network")):
             subprocess.run(["debugfs", "-w", "-R", f"write {program} {name}", disk],
                            check=True, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
         guest = Guest(iso, disk, work)

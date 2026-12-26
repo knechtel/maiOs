@@ -34,6 +34,8 @@ void net_background_http_interrupt(void);
 void net_background_ssh_reset(uint16_t port);
 void net_background_ssh_interrupt(void);
 int net_tcp_listen_port_available(uint16_t port);
+/* A kernel server (webserver, Django) listens on this port. */
+int net_tcp_kernel_server(uint16_t port);
 int net_ping(uint32_t destination);
 int net_dhcp_configure(void);
 int net_dns_resolve(const char *name, uint32_t *address);

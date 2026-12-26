@@ -199,6 +199,19 @@ void kernel_lock_wait_interrupt(void)
     irq_restore(flags);
 }
 
+void kernel_lock_pass(void)
+{
+    uint64_t flags = irq_save();
+    if (kernel_lock_held() && __atomic_load_n(&kernel_lock.next, __ATOMIC_RELAXED) !=
+                              __atomic_load_n(&kernel_lock.serving, __ATOMIC_RELAXED) + 1u) {
+        uint32_t depth = kernel_lock.depth;
+        lock_drop();
+        lock_take(cpu_current_index());
+        kernel_lock.depth = depth;
+    }
+    irq_restore(flags);
+}
+
 uint32_t kernel_lock_depth(void)
 {
     return kernel_lock_held() ? kernel_lock.depth : 0;

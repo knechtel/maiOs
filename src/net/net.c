@@ -1,5 +1,6 @@
 #include "net.h"
 #include "netsock.h"
+#include "netthread.h"
 #include "scheduler.h"
 
 extern int maios_poll_keyboard_interrupt(void);
@@ -135,7 +136,13 @@ static uint16_t background_ssh_route_port;
 int net_tcp_listen_port_available(uint16_t port)
 {
     return primary_tcp.port != port && background_http_tcp.port != port &&
+           !netsock_tcp_port_taken(port) &&
            (maios_background_ssh_context() || background_ssh_route_port != port);
+}
+
+int net_tcp_kernel_server(uint16_t port)
+{
+    return port && (primary_tcp.port == port || background_http_tcp.port == port);
 }
 
 void net_background_ssh_reset(uint16_t port)
@@ -273,6 +280,26 @@ static void handle_arp(const uint8_t *frame,uint16_t length)
     }
 }
 
+/* Entrega um datagrama a quem o espera; 0 se a fila de destino está cheia. */
+static int deliver_ipv4(uint32_t source,uint32_t destination,uint8_t protocol,const uint8_t *payload,uint16_t length)
+{
+    /* Linux program sockets (netsock) consume their own ports directly. */
+    if(netsock_input(source,protocol,payload,length))return 1;
+    ipv4_queue_t *queue = &primary_queue;
+    if (protocol == 6 && length >= 4) {
+        uint16_t port = be16(payload + 2);
+        if (port && port == background_ssh_route_port) queue = &background_ssh_queue;
+        else if (port && port == background_http_tcp.port) queue = &background_http_queue;
+    }
+    if(length>IPV4_PAYLOAD_MAX||queue->count==IPV4_QUEUE_SIZE)return 0;
+    ipv4_queue_entry_t *entry=&queue->entries[queue->tail];
+    entry->source=source;entry->destination=destination;entry->protocol=protocol;entry->length=length;
+    bytes_copy(entry->data,payload,length);
+    queue->tail=(uint8_t)((queue->tail+1)%IPV4_QUEUE_SIZE);queue->count++;
+    if(queue==&background_http_queue)io_event_signal();
+    return 1;
+}
+
 static void handle_ipv4(const uint8_t *frame,uint16_t length)
 {
     if(length<14+IPV4_HEADER_MIN)return;
@@ -286,20 +313,38 @@ static void handle_ipv4(const uint8_t *frame,uint16_t length)
     uint32_t destination=be32(ip+16);
     int dhcp_unicast=ip[9]==17&&total>=ihl+8&&be16(ip+ihl+2)==68;
     if(destination!=local_ip&&destination!=0xFFFFFFFFu&&destination!=(local_ip|~subnet_mask)&&!dhcp_unicast)return;
-    uint16_t payload_length=total-ihl;
-    /* Linux program sockets (netsock) consume their own ports directly. */
-    if(netsock_input(be32(ip+12),ip[9],ip+ihl,payload_length))return;
-    ipv4_queue_t *queue = &primary_queue;
-    if (ip[9] == 6 && payload_length >= 4) {
-        uint16_t port = be16(ip + ihl + 2);
-        if (port && port == background_ssh_route_port) queue = &background_ssh_queue;
-        else if (port && port == background_http_tcp.port) queue = &background_http_queue;
+    (void)deliver_ipv4(be32(ip+12),destination,ip[9],ip+ihl,total-ihl);
+}
+
+/* Pacotes que enviamos ao nosso próprio endereço: a placa não os devolveria.
+ * Só são entregues no próximo net_poll, porque quem envia pode estar no meio
+ * do tratamento de outro pacote. */
+#define LOOP_QUEUE_SIZE 64u
+static ipv4_queue_entry_t loop_queue[LOOP_QUEUE_SIZE];
+static uint8_t loop_head, loop_count;
+
+static int loop_send(uint32_t source,uint8_t protocol,const uint8_t *payload,uint16_t length)
+{
+    scheduler_critical_enter();
+    if(loop_count<LOOP_QUEUE_SIZE){
+        ipv4_queue_entry_t *entry=&loop_queue[(loop_head+loop_count++)%LOOP_QUEUE_SIZE];
+        entry->source=source;entry->destination=local_ip;entry->protocol=protocol;entry->length=length;
+        bytes_copy(entry->data,payload,length);
+    } /* cheia: perdido, como na rede; o TCP retransmite */
+    net_thread_kick();
+    scheduler_critical_leave();
+    return 1;
+}
+
+static void loop_deliver(void)
+{
+    for(uint8_t left=loop_count;left;--left){
+        const ipv4_queue_entry_t *entry=&loop_queue[loop_head];
+        /* Fila do servidor cheia: espera ele esvaziar em vez de perder o pacote. */
+        if(!deliver_ipv4(entry->source,entry->destination,entry->protocol,entry->data,entry->length)&&
+           entry->length>=4&&net_tcp_kernel_server(be16(entry->data+2)))return;
+        loop_head=(uint8_t)((loop_head+1u)%LOOP_QUEUE_SIZE);loop_count--;
     }
-    if(payload_length>IPV4_PAYLOAD_MAX||queue->count==IPV4_QUEUE_SIZE)return;
-    ipv4_queue_entry_t *entry=&queue->entries[queue->tail];
-    entry->source=be32(ip+12);entry->destination=destination;entry->protocol=ip[9];entry->length=payload_length;
-    bytes_copy(entry->data,ip+ihl,payload_length);
-    queue->tail=(uint8_t)((queue->tail+1)%IPV4_QUEUE_SIZE);queue->count++;
 }
 
 void net_init(const uint8_t mac[6])
@@ -325,6 +370,7 @@ static void net_poll_frames(int poll_keyboard)
         keyboard_poll_divider = 0;
         if (maios_poll_keyboard_interrupt()) interrupt_pending = 1;
     }
+    if(loop_count)loop_deliver();
     uint8_t frame[ETH_FRAME_MAX];
     for(uint8_t i=0;i<64;i++){
         int length=e1000_receive(frame,sizeof(frame));
@@ -357,6 +403,7 @@ void net_poll_without_keyboard(void)
 static int ipv4_send_from(uint32_t source,uint32_t destination,uint8_t protocol,const uint8_t *payload,uint16_t length)
 {
     if((length&&!payload)||length>IPV4_PAYLOAD_MAX)return 0;
+    if(destination==local_ip&&source==local_ip)return loop_send(source,protocol,payload,length);
     uint8_t target_mac[6];
     if(destination==0xFFFFFFFFu||destination==(local_ip|~subnet_mask)){
         for(uint8_t i=0;i<6;i++)target_mac[i]=0xFF;
@@ -772,9 +819,11 @@ static void tcp_server_dispatch(const ipv4_packet_t *ip,const uint8_t *data)
     slot->tcp=tcp_state;tcp_state=active;
 }
 
-/* Progress output without waiting for any single peer's ACK or receive window. */
-static void tcp_server_progress(void)
+/* Progress output without waiting for any single peer's ACK or receive window.
+   Returns how many segments went out. */
+static unsigned int tcp_server_progress(void)
 {
+    unsigned int sent=0;
     uint64_t now=scheduler_ticks();
     for(unsigned int i=0;i<TCP_SERVER_BACKLOG;i++){
         tcp_backlog_entry_t *slot=&tcp_backlog[i];
@@ -815,9 +864,11 @@ static void tcp_server_progress(void)
             if(slot->tx_sent==slot->tx_acked)slot->sent_at=now;
             slot->tx_sent+=amount;
             slot->tcp.send_sequence=slot->tx_base+slot->tx_sent;
+            sent++;
         }
         tcp_state=active;
     }
+    return sent;
 }
 
 /* Returns 1 for a matching valid TCP segment, 0 while no match is queued. */
@@ -848,6 +899,7 @@ int net_tcp_accept(uint16_t port)
     if(tcp_server_port!=port&&!net_tcp_listen_port_available(port))return -1;
     uint8_t data[IPV4_PAYLOAD_MAX];ipv4_packet_t ip;
     for(uint32_t wait=0;wait<100000000u;wait++){
+        uint32_t seen=io_event_generation();
         net_poll();
         if(interrupt_pending){tcp_state.connected=0;return -1;}
         if(tcp_server_port==port){
@@ -865,7 +917,8 @@ int net_tcp_accept(uint16_t port)
                     item->tx_length=0;return 1;
                 }
             }
-            tcp_server_progress();
+            /* Em segundo plano, dorme até chegar um pacote (ou o próximo tick). */
+            if(!tcp_server_progress()&&is_background_http_task())io_event_wait(seen,scheduler_ticks()+1u);
             continue;
         }
         while(net_ipv4_receive(&ip,data,sizeof(data))==1){
@@ -947,6 +1000,7 @@ int net_tcp_connect(uint32_t destination,uint16_t port)
 {
     tcp_connect_error=NET_TCP_CONNECT_ERROR_NONE;
     if(!destination||!port||net_client_busy())return 0;
+    if(destination>>24==127)destination=local_ip; /* loopback: ver loop_send */
     tcp_state.address=destination;tcp_state.remote_port=port;
     tcp_state.local_port=tcp_port_seed++;if(tcp_port_seed<49152)tcp_port_seed=49152;
     tcp_state.send_sequence=++tcp_sequence_seed;tcp_state.connected=0;

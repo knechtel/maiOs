@@ -27,6 +27,8 @@
 #define LOCAL_CONTROL_RECV_SIZE ((16u + LINUX_SCM_MAX_FD * 4u + 7u) & ~7u)
 #define AF_UNIX 1
 #define AF_INET 2
+#define AF_NETLINK 16
+#define SOCK_RAW 3
 #define SOCK_STREAM 1
 #define SOCK_DGRAM 2
 #define SOCK_SEQPACKET 5
@@ -119,13 +121,16 @@ static void trace_local_eagain(const char *where)
     ++socket_eagain_trace_count;
 }
 
+/* Só o servidor SSH embutido ainda escuta pela pilha TCP antiga (net.c). */
+extern int maios_ssh_server_context(void);
+
 enum { SOCKET_FREE, SOCKET_CREATED, SOCKET_BOUND, SOCKET_LISTENING, SOCKET_CONNECTED };
 
 typedef struct {
     uint16_t port;
     uint16_t peer_port;
     uint32_t peer_address;
-    uint8_t state, is_server, is_local, is_pipe, type, local_peer, peer_closed, nonblock;
+    uint8_t state, is_server, is_local, is_pipe, is_netlink, type, local_peer, peer_closed, nonblock;
     uint32_t local_head, local_size;
     char local_path[LOCAL_PATH_MAX];
     uint8_t local_pending[LOCAL_PENDING_MAX], local_pending_head, local_pending_count;
@@ -256,8 +261,8 @@ static int socket_allocate(void)
     return -1;
 }
 
-static int sockaddr_read(uint64_t address, uint64_t length, uint16_t *port,
-                         uint32_t *ip)
+/* Lê um sockaddr_in; em bind a porta pode ser 0. */
+static int sockaddr_in_read(uint64_t address, uint64_t length, uint16_t *port, uint32_t *ip)
 {
     uint8_t data[16];
     if (length < sizeof(data) || !memory_copy_from_user(data, address, sizeof(data))) return 0;
@@ -265,7 +270,12 @@ static int sockaddr_read(uint64_t address, uint64_t length, uint16_t *port,
     *port = (uint16_t)((uint16_t)data[2] << 8 | data[3]);
     *ip = (uint32_t)data[4] << 24 | (uint32_t)data[5] << 16 |
           (uint32_t)data[6] << 8 | data[7];
-    return *port != 0;
+    return 1;
+}
+
+static int sockaddr_read(uint64_t address, uint64_t length, uint16_t *port, uint32_t *ip)
+{
+    return sockaddr_in_read(address, length, port, ip) && *port != 0;
 }
 
 static int sockaddr_un_read(uint64_t address, uint64_t length,
@@ -603,9 +613,9 @@ static int64_t inet_send(linux_socket_t *socket, uint64_t buffer, uint64_t count
         if (!memory_copy_from_user(data, buffer + done, length)) return done ? (int64_t)done : -EFAULT;
         int sent = netsock_tcp_send(socket->net_tcp - 1, data, length);
         if (sent > 0) { done += (uint64_t)sent; continue; }
-        if (sent != -EAGAIN || done) return done ? (int64_t)done : sent;
-        if (nonblock) return -EAGAIN;
-        if (linux_signal_interrupted()) return -LINUX_ERESTARTSYS;
+        /* No modo bloqueante, send só volta depois de aceitar tudo. */
+        if (sent != -EAGAIN || nonblock) return done ? (int64_t)done : sent;
+        if (linux_signal_interrupted()) return done ? (int64_t)done : -LINUX_ERESTARTSYS;
         uint32_t seen = io_event_generation();
         netsock_service();
         io_event_wait(seen, scheduler_ticks() + 1u);
@@ -669,7 +679,7 @@ int64_t linux_socket_read(uint64_t fd, uint64_t buffer, uint64_t count)
     }
     if (socket->net_tcp || socket->net_udp) return inet_receive(socket, buffer, count, 0, 0, 0);
     if (socket->state != SOCKET_CONNECTED || active_socket != socket_index(fd))
-        return -ENOTSOCK;
+        return -ENOTCONN;
     if (!count) return 0;
     if (count > 65535u) count = 65535u;
     uint8_t data[1460];
@@ -732,7 +742,7 @@ int64_t linux_socket_write(uint64_t fd, uint64_t buffer, uint64_t count)
     if (socket->is_local) return local_write(fd, buffer, count);
     if (socket->net_tcp || socket->net_udp) return inet_send(socket, buffer, count, 0, 0, 0);
     if (socket->state != SOCKET_CONNECTED || active_socket != socket_index(fd))
-        return -ENOTSOCK;
+        return -ENOTCONN;
     if (!count) return 0;
     if (count > 65535u) count = 65535u;
     uint8_t data[1460];
@@ -809,6 +819,127 @@ static int64_t udp_message(linux_socket_t *socket, uint64_t user_message,
     return (int64_t)copied;
 }
 
+/* Netlink de rotas, só com o que getifaddrs() e if_nameindex() perguntam: as
+ * interfaces (RTM_GETLINK) e os endereços (RTM_GETADDR). O Puma e o Rails
+ * descobrem por aí em que endereços fica "localhost". As respostas ficam no
+ * buffer local do socket. */
+static void netlink_put(linux_socket_t *socket, const void *data, uint32_t length)
+{
+    if (length > LOCAL_SOCKET_BUFFER_SIZE - socket->local_size) return;
+    memcpy(local_buffer(socket) + socket->local_size, data, length);
+    socket->local_size += length;
+}
+
+static void netlink_attribute(linux_socket_t *socket, uint16_t type, const void *data, uint16_t length)
+{
+    static const uint8_t padding[4];
+    uint16_t header[2] = { (uint16_t)(4u + length), type };
+    netlink_put(socket, header, sizeof(header));
+    netlink_put(socket, data, length);
+    netlink_put(socket, padding, (4u - (length & 3u)) & 3u);
+}
+
+static void netlink_reply(linux_socket_t *socket, uint16_t type, uint8_t family, uint32_t sequence, uint32_t pid)
+{
+    enum { GETLINK = 18, GETADDR = 22, NEWLINK = 16, NEWADDR = 20, DONE = 3, MULTI = 2 };
+    uint32_t own, mask;
+    net_get_config(&own, &mask, 0);
+    for (unsigned int i = 0; i < 2; ++i) {
+        const char *name = i ? "eth0" : "lo";
+        uint32_t address = i ? own : NETSOCK_LOOPBACK, netmask = i ? mask : 0xff000000u;
+        uint32_t start = socket->local_size;
+        uint32_t header[4] = { 0, (uint32_t)MULTI << 16, sequence, pid };
+        if (type == GETLINK) {
+            static const uint8_t none[6], broadcast[6] = { 255, 255, 255, 255, 255, 255 };
+            /* ifi_type (ARPHRD), índice e flags: UP, RUNNING, LOWER_UP e LOOPBACK ou BROADCAST */
+            uint32_t info[4] = { (i ? 1u : 772u) << 16, i + 1u, i ? 0x10043u : 0x10049u, 0 };
+            uint32_t mtu = i ? 1500u : 65536u;
+            header[1] |= NEWLINK;
+            netlink_put(socket, header, sizeof(header));
+            netlink_put(socket, info, sizeof(info));
+            netlink_attribute(socket, 3, name, (uint16_t)(strlen(name) + 1u));
+            netlink_attribute(socket, 1, none, sizeof(none));
+            netlink_attribute(socket, 2, i ? broadcast : none, sizeof(none));
+            netlink_attribute(socket, 4, &mtu, sizeof(mtu));
+        } else if (type == GETADDR && (!family || family == AF_INET)) {
+            uint8_t prefix = 0;
+            while (prefix < 32 && (netmask & (0x80000000u >> prefix))) ++prefix;
+            uint32_t wire = __builtin_bswap32(address), broadcast = __builtin_bswap32(address | ~netmask);
+            uint8_t info[8] = { AF_INET, prefix, 0x80, i ? 0 : 254, (uint8_t)(i + 1u) };
+            header[1] |= NEWADDR;
+            netlink_put(socket, header, sizeof(header));
+            netlink_put(socket, info, sizeof(info));
+            netlink_attribute(socket, 1, &wire, sizeof(wire));
+            netlink_attribute(socket, 2, &wire, sizeof(wire));
+            if (i) netlink_attribute(socket, 4, &broadcast, sizeof(broadcast));
+            netlink_attribute(socket, 3, name, (uint16_t)(strlen(name) + 1u));
+        } else continue;
+        uint32_t length = socket->local_size - start;
+        memcpy(local_buffer(socket) + start, &length, sizeof(length));
+    }
+    uint32_t done[5] = { sizeof(done), (uint32_t)MULTI << 16 | DONE, sequence, pid, 0 };
+    netlink_put(socket, done, sizeof(done));
+    io_event_signal();
+}
+
+static int64_t netlink_send(linux_socket_t *socket, uint64_t buffer, uint64_t count)
+{
+    uint8_t request[64] = {0};
+    uint32_t header[4];
+    if (count < sizeof(header) || count > 4096u) return -EINVAL;
+    if (!memory_copy_from_user(request, buffer, count < sizeof(request) ? (size_t)count : sizeof(request)))
+        return -EFAULT;
+    memcpy(header, request, sizeof(header));
+    /* As leituras são inteiras: só acumula se ninguém leu a resposta anterior. */
+    if (LOCAL_SOCKET_BUFFER_SIZE - socket->local_size < 1024u) return -105; /* ENOBUFS */
+    netlink_reply(socket, (uint16_t)header[1], request[16], header[2], socket->peer_address);
+    return (int64_t)count;
+}
+
+/* Espera e entrega as respostas acumuladas como um datagrama. */
+static int64_t netlink_receive(uint64_t fd, const linux_iovec_t *vectors, uint64_t vector_count,
+                               uint64_t flags, int *truncated)
+{
+    linux_socket_t *socket;
+    for (;;) {
+        uint32_t seen = io_event_generation();
+        socket = socket_get(fd);
+        if (!socket) return -EBADF;
+        if (socket->local_size) break;
+        if (socket->nonblock || (flags & MSG_DONTWAIT)) return -EAGAIN;
+        if (linux_signal_interrupted()) return -LINUX_ERESTARTSYS;
+        io_event_wait(seen, scheduler_ticks() + 1u);
+    }
+    uint32_t copied = 0, size = socket->local_size;
+    for (uint64_t i = 0; i < vector_count && copied < size; ++i) {
+        uint32_t chunk = vectors[i].length < size - copied ? (uint32_t)vectors[i].length : size - copied;
+        if (chunk && !memory_copy_to_user(vectors[i].base, local_buffer(socket) + copied, chunk)) return -EFAULT;
+        copied += chunk;
+    }
+    if (!(flags & MSG_PEEK)) socket->local_size = 0;
+    if (truncated) *truncated = copied < size;
+    return flags & 0x20u ? size : copied; /* MSG_TRUNC pede o tamanho real */
+}
+
+static int64_t netlink_message(uint64_t fd, linux_socket_t *socket, uint64_t user_message,
+                               linux_msghdr_t *message, const linux_iovec_t *vectors,
+                               int receive, uint64_t flags)
+{
+    if (!receive) return message->vector_count == 1
+        ? netlink_send(socket, vectors[0].base, vectors[0].length) : -EINVAL;
+    int truncated = 0;
+    int64_t result = netlink_receive(fd, vectors, message->vector_count, flags, &truncated);
+    if (result < 0) return result;
+    static const uint32_t kernel_name[3] = { AF_NETLINK, 0, 0 };
+    if (message->name && message->name_length >= sizeof(kernel_name)) {
+        if (!memory_copy_to_user(message->name, kernel_name, sizeof(kernel_name))) return -EFAULT;
+        message->name_length = sizeof(kernel_name);
+    }
+    message->control_length = 0;
+    message->flags = truncated ? 0x20u : 0; /* MSG_TRUNC */
+    return memory_copy_to_user(user_message, message, sizeof(*message)) ? result : -EFAULT;
+}
+
 static int64_t linux_socket_message(uint64_t fd, uint64_t address, int receive,
                                     uint64_t flags)
 {
@@ -821,6 +952,7 @@ static int64_t linux_socket_message(uint64_t fd, uint64_t address, int receive,
     linux_iovec_t vectors[LINUX_IOV_MAX];
     if (message.vector_count && !memory_copy_from_user(vectors, message.vectors,
             (size_t)message.vector_count * sizeof(vectors[0]))) return -EFAULT;
+    if (socket->is_netlink) return netlink_message(fd, socket, address, &message, vectors, receive, flags);
     if (socket->net_udp) return udp_message(socket, address, &message, vectors, receive, flags);
     uint64_t rights[LINUX_SCM_MAX_FD]; unsigned int right_count = 0;
     if (!receive && message.control_length) {
@@ -957,6 +1089,36 @@ static int64_t linux_socket_message(uint64_t fd, uint64_t address, int receive,
     return result;
 }
 
+static int64_t inet_accept(uint64_t fd, uint64_t address, uint64_t address_length, int nonblock)
+{
+    /* O descritor vem antes: sem ele a conexão continua na fila. */
+    int accepted_fd = socket_allocate();
+    if (accepted_fd < 0) return -EMFILE;
+    int64_t result;
+    for (;;) {
+        uint32_t seen = io_event_generation();
+        netsock_service();
+        /* Outra thread pode ter fechado o socket durante a espera. */
+        linux_socket_t *server = socket_get(fd);
+        result = !server || !server->net_tcp ? -EBADF : netsock_tcp_accept(server->net_tcp - 1);
+        if (result != -EAGAIN || server->nonblock) break;
+        if (linux_signal_interrupted()) { result = -LINUX_ERESTARTSYS; break; }
+        io_event_wait(seen, scheduler_ticks() + 1u);
+    }
+    if (result >= 0) {
+        linux_socket_t *connection = socket_get((uint64_t)accepted_fd);
+        uint32_t local_ip, remote_ip; uint16_t local_port, remote_port;
+        netsock_tcp_endpoints((int)result, &local_ip, &local_port, &remote_ip, &remote_port);
+        connection->net_tcp = (uint8_t)(result + 1);
+        connection->state = SOCKET_CONNECTED;
+        connection->nonblock = nonblock != 0;
+        result = address ? sockaddr_write(address, address_length, remote_port, remote_ip) : 0;
+        if (!result) return accepted_fd;
+    }
+    (void)linux_socket_close((uint64_t)accepted_fd);
+    return result;
+}
+
 int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
                              uint64_t a3, uint64_t a4, uint64_t a5,
                              uint64_t a6)
@@ -975,6 +1137,18 @@ int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
             socket->nonblock = (a2 & 0x800u) != 0;
             return fd;
         }
+        if (family == AF_NETLINK) {
+            if (protocol) return -EPROTONOSUPPORT;
+            if (type != SOCK_RAW && type != SOCK_DGRAM) return -EOPNOTSUPP;
+            int fd = socket_allocate();
+            if (fd < 0) return -EMFILE;
+            linux_socket_t *socket = socket_get((uint64_t)fd);
+            socket->is_local = socket->is_netlink = 1;
+            socket->type = (uint8_t)type;
+            socket->nonblock = (a2 & 0x800u) != 0;
+            socket->peer_address = linux_process_pids[task_current_id()]; /* nl_pid */
+            return fd;
+        }
         if (family != AF_INET) return -EAFNOSUPPORT;
         if (type != SOCK_STREAM && type != SOCK_DGRAM) return -EOPNOTSUPP;
         if (protocol && protocol != (type == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP))
@@ -988,13 +1162,13 @@ int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
             int handle = netsock_udp_open();
             if (handle < 0) { (void)linux_socket_close((uint64_t)fd); return handle; }
             socket->net_udp = (uint8_t)(handle + 1);
-            socket->port = netsock_udp_port(handle);
         }
         return fd;
     }
     if (number == 49) { /* bind */
         linux_socket_t *socket = socket_get(a1);
         if (!socket) return -EBADF;
+        if (socket->is_netlink) return 0;
         if (socket->is_local) {
             char path[LOCAL_PATH_MAX] = {0};
             int error = sockaddr_un_read(a2, a3, path);
@@ -1012,11 +1186,17 @@ int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
         uint16_t port; uint32_t ip;
         if (socket->state != SOCKET_CREATED) return -EINVAL;
         if (socket->net_udp) {
-            /* UDP sockets get an ephemeral port when created; only port 0
-             * (let the kernel choose) can be honoured. */
-            uint8_t data[8] = {0};
-            if (a3 < sizeof(data) || !memory_copy_from_user(data, a2, sizeof(data))) return -EFAULT;
-            return (data[2] || data[3]) ? -EADDRNOTAVAIL : 0;
+            /* The port chosen when the socket was created serves for port 0. */
+            if (!sockaddr_in_read(a2, a3, &port, &ip)) return -EINVAL;
+            return netsock_udp_bind(socket->net_udp - 1, ip, port);
+        }
+        if (!maios_ssh_server_context()) {
+            if (!sockaddr_in_read(a2, a3, &port, &ip) || socket->net_tcp) return -EINVAL;
+            int handle = netsock_tcp_bind(ip, port);
+            if (handle < 0) return handle;
+            socket->net_tcp = (uint8_t)(handle + 1);
+            socket->state = SOCKET_BOUND;
+            return 0;
         }
         if (!sockaddr_read(a2, a3, &port, &ip)) return -EFAULT;
         uint32_t local_ip; net_get_config(&local_ip, 0, 0);
@@ -1033,6 +1213,17 @@ int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
             socket->is_server = 1;
             trace_local_path("listen", socket->local_path);
             return 0;
+        }
+        if (socket->net_udp) return -EOPNOTSUPP;
+        if (!maios_ssh_server_context()) {
+            if (!socket->net_tcp) { /* listen sem bind: porta escolhida pelo kernel */
+                int handle = netsock_tcp_bind(0, 0);
+                if (handle < 0) return handle;
+                socket->net_tcp = (uint8_t)(handle + 1);
+            }
+            int error = netsock_tcp_listen(socket->net_tcp - 1, (uint32_t)a2);
+            if (!error) socket->state = SOCKET_LISTENING;
+            return error;
         }
         if (socket->state != SOCKET_BOUND || listening_socket >= 0 || active_socket >= 0 ||
             net_tcp_server_busy() || !net_tcp_listen_port_available(socket->port))
@@ -1069,6 +1260,7 @@ int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
             }
             return accepted;
         }
+        if (server->net_tcp) return inet_accept(a1, a2, a3, number == 288 && (a4 & 0x800u));
         int fd = socket_allocate();
         if (fd < 0) return -EMFILE;
         int accepted = net_tcp_accept(server->port);
@@ -1135,6 +1327,7 @@ int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
             }
             uint16_t port; uint32_t ip;
             if (!sockaddr_read(a2, a3, &port, &ip)) return -EINVAL;
+            if (!ip) ip = NETSOCK_LOOPBACK;
             netsock_udp_connect(socket->net_udp - 1, ip, port);
             socket->state = SOCKET_CONNECTED;
             socket->peer_address = ip;
@@ -1144,16 +1337,15 @@ int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
         if (socket->net_tcp) {
             int state = netsock_tcp_state(socket->net_tcp - 1);
             if (state == NETSOCK_CONNECTING) return -EALREADY;
-            if (state == NETSOCK_CONNECTED) return -EISCONN;
-            int error = netsock_tcp_take_error(socket->net_tcp - 1);
-            return error ? -error : -ECONNREFUSED;
-        }
-        if (socket->state != SOCKET_CREATED) return -EISCONN;
+            if (state == NETSOCK_CONNECTED || state == NETSOCK_LISTENING) return -EISCONN;
+            if (state != NETSOCK_BOUND) {
+                int error = netsock_tcp_take_error(socket->net_tcp - 1);
+                return error ? -error : -ECONNREFUSED;
+            }
+        } else if (socket->state != SOCKET_CREATED) return -EISCONN;
         uint16_t port; uint32_t ip;
         if (!sockaddr_read(a2, a3, &port, &ip)) return -EINVAL;
-        /* There is no loopback interface; fail fast instead of timing out. */
-        if ((ip >> 24) == 127 || !ip) return -ECONNREFUSED;
-        int handle = netsock_tcp_connect(ip, port);
+        int handle = netsock_tcp_connect(socket->net_tcp - 1, ip, port);
         if (handle < 0) return handle;
         socket->net_tcp = (uint8_t)(handle + 1);
         socket->state = SOCKET_CONNECTED;
@@ -1176,6 +1368,7 @@ int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
         linux_socket_t *socket = socket_get(a1);
         if (socket && (socket->net_tcp || socket->net_udp))
             return inet_send(socket, a2, a3, a4, socket->net_udp ? a5 : 0, a6);
+        if (socket && socket->is_netlink) return netlink_send(socket, a2, a3);
         return linux_socket_write(a1, a2, a3);
     }
     if (number == 45 || number == 47) { /* recvfrom / recvmsg */
@@ -1183,19 +1376,30 @@ int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
         linux_socket_t *socket = socket_get(a1);
         if (socket && (socket->net_tcp || socket->net_udp))
             return inet_receive(socket, a2, a3, a4, a5, a6);
+        if (socket && socket->is_netlink) {
+            linux_iovec_t vector = { a2, a3 };
+            return netlink_receive(a1, &vector, 1, a4, 0);
+        }
         return linux_socket_read(a1, a2, a3);
     }
     if (number == 51 || number == 52) { /* getsockname / getpeername */
         linux_socket_t *socket = socket_get(a1);
         if (!socket) return -EBADF;
+        if (socket->is_netlink) {
+            uint32_t name[3] = { AF_NETLINK, number == 51 ? socket->peer_address : 0, 0 }, length;
+            if (!memory_copy_from_user(&length, a3, sizeof(length))) return -EFAULT;
+            if (length > sizeof(name)) length = sizeof(name);
+            if (!memory_copy_to_user(a2, name, length)) return -EFAULT;
+            length = sizeof(name);
+            return memory_copy_to_user(a3, &length, sizeof(length)) ? 0 : -EFAULT;
+        }
         if (socket->net_tcp) {
-            uint16_t local_port, remote_port; uint32_t remote_ip;
-            netsock_tcp_endpoints(socket->net_tcp - 1, &local_port, &remote_ip, &remote_port);
+            uint16_t local_port, remote_port; uint32_t local_ip, remote_ip;
+            netsock_tcp_endpoints(socket->net_tcp - 1, &local_ip, &local_port, &remote_ip, &remote_port);
             if (number == 52) {
                 if (netsock_tcp_state(socket->net_tcp - 1) != NETSOCK_CONNECTED) return -ENOTCONN;
                 return sockaddr_write(a2, a3, remote_port, remote_ip);
             }
-            uint32_t local_ip; net_get_config(&local_ip, 0, 0);
             return sockaddr_write(a2, a3, local_port, local_ip);
         }
         if (socket->net_udp) {
@@ -1203,10 +1407,11 @@ int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
                 if (socket->state != SOCKET_CONNECTED) return -ENOTCONN;
                 return sockaddr_write(a2, a3, socket->peer_port, socket->peer_address);
             }
-            uint32_t local_ip; net_get_config(&local_ip, 0, 0);
-            return sockaddr_write(a2, a3, socket->port, local_ip);
+            uint32_t local_ip; uint16_t local_port;
+            netsock_udp_local(socket->net_udp - 1, &local_ip, &local_port);
+            return sockaddr_write(a2, a3, local_port, local_ip);
         }
-        if (number == 52 && socket->state != SOCKET_CONNECTED) return -ENOTSOCK;
+        if (number == 52 && socket->state != SOCKET_CONNECTED) return -ENOTCONN;
         uint32_t ip = 0; uint16_t port = socket->port;
         if (number == 52) { ip = socket->peer_address; port = socket->peer_port; }
         else if (socket->is_server) ip = 0;
@@ -1218,6 +1423,9 @@ int64_t linux_socket_syscall(uint64_t number, uint64_t a1, uint64_t a2,
         if (!socket) return -EBADF;
         if (a2 > 2) return -EINVAL;
         if (socket->net_tcp) {
+            int state = netsock_tcp_state(socket->net_tcp - 1);
+            if (state == NETSOCK_BOUND || state == NETSOCK_CONNECTING) return -ENOTCONN;
+            if (a2 != 1) netsock_tcp_shutdown_read(socket->net_tcp - 1);
             if (a2 != 0) netsock_tcp_shutdown_write(socket->net_tcp - 1);
             return 0;
         }

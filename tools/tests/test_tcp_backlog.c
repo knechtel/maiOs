@@ -9,6 +9,11 @@ int maios_poll_keyboard_interrupt(void) { return 0; }
 void maios_clear_keyboard_interrupt(void) { }
 int netsock_input(uint32_t source, uint8_t protocol, const uint8_t *payload, uint16_t length)
 { (void)source; (void)protocol; (void)payload; (void)length; return 0; }
+int netsock_tcp_port_taken(uint16_t port) { (void)port; return 0; }
+void net_thread_kick(void) { }
+void io_event_signal(void) { }
+uint32_t io_event_generation(void) { return 0; }
+int io_event_wait(uint32_t seen, uint64_t deadline) { (void)seen; (void)deadline; return 0; }
 int e1000_receive(uint8_t *frame, uint16_t capacity) { (void)frame; (void)capacity; return 0; }
 int e1000_send(const uint8_t *frame, uint16_t length) { (void)frame; (void)length; ++frames; return 1; }
 

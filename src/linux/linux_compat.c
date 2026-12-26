@@ -312,11 +312,12 @@ static uint8_t task_event_fds[MAIOS_TASK_LIMIT][EVENTFD_COUNT];
 #define EPOLL_FD_FIRST 136u
 #define EPOLL_COUNT 8u
 #define EPOLL_OBJECT_COUNT 64u
-#define EPOLL_WATCH_COUNT 32u
+#define EPOLL_WATCH_COUNT 256u
+#define EPOLL_DISARMED 0x40000000u /* só EPOLLONESHOT: já avisou, espera EPOLL_CTL_MOD */
 static int linux_fd_valid(uint64_t fd);
 static int eventfd_index(uint64_t fd);
 typedef struct __attribute__((packed)) { uint32_t events; uint64_t data; } linux_epoll_event_t;
-typedef struct { int32_t fd; uint32_t events; uint64_t data; uint8_t used; } linux_epoll_watch_t;
+typedef struct { int32_t fd; uint32_t events; uint64_t data; uint8_t used, owner; } linux_epoll_watch_t;
 typedef struct {
     linux_epoll_watch_t watches[EPOLL_WATCH_COUNT];
     uint16_t references;
@@ -389,6 +390,20 @@ static int64_t epoll_close_linux(uint64_t fd)
     return 0;
 }
 
+/* Um descritor fechado sai dos epolls em que este processo o registrou; a cópia
+ * herdada por um filho não conta (owner). */
+static void epoll_forget(uint64_t fd)
+{
+    unsigned int group = task_linux_files_group(task_current_id());
+    for (unsigned int e = 0; e < EPOLL_OBJECT_COUNT; ++e) {
+        if (!epolls[e].used) continue;
+        for (unsigned int i = 0; i < EPOLL_WATCH_COUNT; ++i) {
+            linux_epoll_watch_t *watch = &epolls[e].watches[i];
+            if (watch->used && watch->owner == group && watch->fd == (int32_t)fd) watch->used = 0;
+        }
+    }
+}
+
 static int epoll_fd_event(uint64_t fd, uint32_t requested, uint32_t *ready)
 {
     *ready = 0;
@@ -434,9 +449,6 @@ static int64_t epoll_ctl_linux(uint64_t epfd, uint64_t operation,
     if (!event_address) return -14;
     linux_epoll_event_t event;
     if (!memory_copy_from_user(&event, event_address, sizeof(event))) return -14;
-    if (event.events & ~(0x001u | 0x004u | 0x008u | 0x010u | 0x2000u |
-                         0x20000000u | 0x40000000u | 0x80000000u))
-        return -22;
     if (operation == 1) { /* EPOLL_CTL_ADD */
         if (found >= 0) return -17;
         if (free_slot < 0) return -28;
@@ -444,7 +456,8 @@ static int64_t epoll_ctl_linux(uint64_t epfd, uint64_t operation,
     } else if (operation != 3) return -22; /* EPOLL_CTL_MOD */
     else if (found < 0) return -2;
     epoll->watches[found] = (linux_epoll_watch_t){
-        .fd = (int32_t)fd, .events = event.events, .data = event.data, .used = 1
+        .fd = (int32_t)fd, .events = event.events, .data = event.data, .used = 1,
+        .owner = (uint8_t)task_linux_files_group(task_current_id())
     };
     return 0;
 }
@@ -454,24 +467,31 @@ static int64_t epoll_wait_linux(uint64_t epfd, uint64_t output, uint64_t maximum
 {
     int index = epoll_index(epfd);
     if (index < 0) return -LINUX_EBADF;
-    if (!output || !maximum || maximum > EPOLL_WATCH_COUNT || timeout_ms < -1) return -22;
+    if (!output || (int32_t)maximum <= 0) return -22;
+    if (maximum > EPOLL_WATCH_COUNT) maximum = EPOLL_WATCH_COUNT;
     uint64_t start = scheduler_ticks();
     uint64_t timeout_ticks = timeout_ms < 0 ? UINT64_MAX : ((uint64_t)timeout_ms + 9u) / 10u;
     for (;;) {
         uint32_t seen = io_event_generation();
         linux_epoll_event_t ready_events[EPOLL_WATCH_COUNT];
+        uint16_t reported[EPOLL_WATCH_COUNT];
         unsigned int count = 0;
         linux_epoll_t *epoll = &epolls[index];
         for (unsigned int i = 0; i < EPOLL_WATCH_COUNT && count < maximum; ++i) {
             linux_epoll_watch_t *watch = &epoll->watches[i];
-            if (!watch->used) continue;
+            if (!watch->used || watch->events == EPOLL_DISARMED) continue;
             uint32_t ready;
             if (!epoll_fd_event((uint32_t)watch->fd, watch->events, &ready)) continue;
+            reported[count] = (uint16_t)i;
             ready_events[count++] = (linux_epoll_event_t){ .events = ready, .data = watch->data };
         }
         if (count) {
             size_t bytes = count * sizeof(ready_events[0]);
-            return memory_copy_to_user(output, ready_events, bytes) ? (int64_t)count : -14;
+            if (!memory_copy_to_user(output, ready_events, bytes)) return -14;
+            for (unsigned int i = 0; i < count; ++i) /* EPOLLONESHOT: até o próximo CTL_MOD */
+                if (epoll->watches[reported[i]].events & 0x40000000u)
+                    epoll->watches[reported[i]].events = EPOLL_DISARMED;
+            return count;
         }
         if (!timeout_ticks || (timeout_ticks != UINT64_MAX &&
             scheduler_ticks() - start >= timeout_ticks)) return 0;
@@ -642,6 +662,7 @@ static int64_t linux_duplicate_fd(uint64_t source, uint64_t target)
     int source_pty = linux_pty_fd_valid(source);
     int source_eventfd = eventfd_index(source);
     if (source == target && linux_fd_valid(source)) return (int64_t)source;
+    if (linux_fd_valid(source)) epoll_forget(target);
     if (source_eventfd >= 0) return eventfd_dup_to(source, target);
     if (!source_memfd && !source_socket && !source_pty) return linux_fs_dup_to(source, target);
     if ((source_memfd && !linux_memfd_dup_target_valid(target)) ||
@@ -1839,6 +1860,7 @@ extern int64_t maios_display_syscall(uint64_t number, uint64_t argument, uint64_
 /* close() for any kind of descriptor. */
 static int64_t linux_close_any(uint64_t fd)
 {
+    epoll_forget(fd);
     if (eventfd_index(fd) >= 0) return eventfd_close(fd);
     if (epoll_index(fd) >= 0) return epoll_close_linux(fd);
     if (linux_memfd_fd_valid(fd)) return linux_memfd_close(fd);
@@ -2023,13 +2045,13 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
     if (nr == 213) return a1 ? epoll_create_linux(0) : -22;
     if (nr == 291) return epoll_create_linux(a1);
     if (nr == 233) return epoll_ctl_linux(a1, a2, a3, a4);
-    if (nr == 232) return epoll_wait_linux(a1, a2, a3, (int64_t)a4);
+    if (nr == 232) return epoll_wait_linux(a1, a2, a3, (int32_t)a4);
     if (nr == 281) { /* epoll_pwait */
         if (a5) {
             int64_t error = linux_signal_temporary_mask(a5, a6);
             if (error) return error;
         }
-        return epoll_wait_linux(a1, a2, a3, (int64_t)a4);
+        return epoll_wait_linux(a1, a2, a3, (int32_t)a4);
     }
     if (nr == MAIOS_SYS_DJANGO_RUNSERVER || nr == MAIOS_SYS_DJANGO_STOP) {
         if (!linux_pty_fd_valid(0) || !linux_pty_fd_valid(1)) return -LINUX_EBADF;
@@ -2264,11 +2286,10 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
     }
     if (nr == 7 || nr == 271) { /* poll / ppoll */
         typedef struct { int32_t fd; int16_t events, revents; } linux_pollfd_t;
-        if (a2 > 64) return -22;
+        if (a2 > 1024) return -22; /* RLIMIT_NOFILE */
         uint64_t timeout_ticks = UINT64_MAX;
         if (nr == 7) {
-            int64_t timeout_ms = (int64_t)a3;
-            if (timeout_ms < -1) return -22;
+            int64_t timeout_ms = (int32_t)a3;
             if (timeout_ms >= 0) timeout_ticks = ((uint64_t)timeout_ms + 9u) / 10u;
         } else if (a3) {
             int64_t timeout[2];

@@ -49,6 +49,12 @@ void net_irq_handler(void)
     __asm__ volatile("fxrstor %0" : : "m"(cpu->fpu_scratch));
 }
 
+void net_thread_kick(void)
+{
+    __atomic_add_fetch(&irq_count, 1, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&task_waiting, __ATOMIC_ACQUIRE)) (void)task_wake_key(NET_WAKE_KEY, 1);
+}
+
 static void net_task(void *argument)
 {
     (void)argument;
