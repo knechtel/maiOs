@@ -514,7 +514,8 @@ Os módulos C agrupados em `src/` seguem o subsistema responsável por eles.
 - `src/fs/` reúne o ext4 e o driver de bloco VirtIO.
 - `src/linux/` reúne a camada de compatibilidade Linux, o carregador ELF e os adaptadores de arquivos, PTY e sockets.
 - `src/packages/` reúne o gerenciador de pacotes e a integração com os repositórios do Arch.
-- `src/ui/` reúne a tela de login e a autenticação local.
+- `src/ui/` reúne o console (`console.c`, `ansi.c`), o teclado, a tela de login, a autenticação local e o desktop (`desktop.c` e `gui_*.c`).
+- `src/shell/` reúne o terminal: linha de comando (`shell.c`), Tab (`autocomplete.c`), execução de programas (`run.c`) e um `cmd_*.c` por família de comandos. Para criar um comando, escreva a função e acrescente uma linha à tabela no fim do `cmd_*.c`.
 
 - `src/kernel/` reúne o ponto de entrada do kernel, o escalonador, a memória, o LAPIC/timer (`apic.c`), a leitura da MADT (`acpi.c`), a partida dos APs (`smp.c`), o lock global (`klock.c`), os dados por CPU (`percpu.c`), o TLB shootdown (`tlb.c`), o controle de energia e a libc freestanding.
 - `src/arch/x86_64/` reúne o código de boot, o trampolim dos APs (`ap_trampoline.s`), os linker scripts e o `grub.cfg`.

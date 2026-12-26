@@ -1,0 +1,212 @@
+/* Navegador HTTP simples embutido no desktop. */
+#include "console.h"
+#include "desktop_theme.h"
+#include "gui.h"
+#include "net.h"
+#include "system.h"
+
+#define GUI_BROWSER_COLUMNS 80
+#define GUI_BROWSER_ROWS 23
+
+char gui_browser_url[256];
+char gui_browser_response[16385];
+char gui_browser_text[16385];
+size_t gui_browser_length, gui_browser_scroll;
+const char *gui_browser_status = "Digite um endereco HTTP e pressione Enter.";
+static char gui_browser_http_status[9] = "HTTP 000";
+
+void gui_browser_fetch(void)
+{
+ const char *url=gui_browser_url;
+ char host[256], authority[256], request[640];
+ uint32_t address;
+ uint16_t port=80;
+ size_t n=0;
+ gui_browser_scroll=0;
+ gui_browser_text[0]=0;
+ gui_browser_status="Endereco HTTP invalido.";
+ if(starts_with(url,"https://")){
+  gui_browser_status="Este navegador aceita apenas HTTP.";
+  return;
+ }
+ if(starts_with(url,"http://"))url+=7;
+ while(url[n]&&url[n]!='/'&&url[n]!='?'&&url[n]!='#'){
+  char c=url[n];
+  if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||
+       c=='.'||c=='-'||c==':'))return;
+  authority[n]=host[n]=c;
+  ++n;
+ }
+ if(!n||host[0]==':')return;
+ authority[n]=host[n]=0;
+ for(size_t i=0;i<n;++i){
+  if(host[i]!=':')continue;
+  host[i]=0;
+  if(!parse_port(host+i+1,&port))return;
+  break;
+ }
+ const char *path=url+n;
+ size_t length=0;
+ const char *part="GET ";
+ while(*part)request[length++]=*part++;
+ if(*path!='/')request[length++]='/';
+ while(*path&&*path!='#'){
+  if((unsigned char)*path<=32||(unsigned char)*path>=127)return;
+  request[length++]=*path++;
+ }
+ part=" HTTP/1.0\r\nHost: ";
+ while(*part)request[length++]=*part++;
+ part=authority;
+ while(*part)request[length++]=*part++;
+ part="\r\nConnection: close\r\nAccept: text/html, text/plain\r\n\r\n";
+ while(*part)request[length++]=*part++;
+
+ gui_browser_status="Rede indisponivel.";
+ if(!network_stack_ready)return;
+ gui_browser_status="A rede esta ocupada.";
+ if(net_tcp_server_busy())return;
+ net_clear_interrupt();
+ gui_browser_status="Falha ao resolver o endereco.";
+ if(!parse_ipv4(host,&address)&&!net_dns_resolve(host,&address))return;
+ gui_browser_status="Falha na conexao HTTP.";
+ if(!net_tcp_connect(address,port))return;
+
+ size_t used=0;
+ int complete=0;
+ if(net_tcp_send((const uint8_t *)request,(uint16_t)length)){
+  while(used<sizeof(gui_browser_response)-1){
+   uint16_t received=0;
+   int result=net_tcp_receive((uint8_t *)gui_browser_response+used,
+                             sizeof(gui_browser_response)-1-used,&received);
+   if(result!=1){
+    complete=net_tcp_last_read_error()==NET_TCP_READ_ERROR_FIN;
+    break;
+   }
+   used+=received;
+  }
+ }
+ (void)net_tcp_close();
+ net_clear_interrupt();
+ if(!used)return;
+
+ char *response=gui_browser_response;
+ response[used]=0;
+ gui_browser_status="Resposta HTTP invalida.";
+ if(used<12||!starts_with(response,"HTTP/1.")||response[8]!=' ')return;
+ for(int i=0;i<3;++i){
+  if(response[9+i]<'0'||response[9+i]>'9')return;
+  gui_browser_http_status[5+i]=response[9+i];
+ }
+ char *body=response;
+ while(*body&&!starts_with(body,"\r\n\r\n"))++body;
+ if(!*body)return;
+ *body=0;
+ body+=4;
+ int html=0, unsupported=0;
+ for(char *line=response;*line;){
+  char *end=line;
+  while(*end&&*end!='\r')++end;
+  char *value=line;
+  while(value<end&&*value!=':'){
+   if(*value>='A'&&*value<='Z')*value+='a'-'A';
+   ++value;
+  }
+  if(value<end){
+   ++value;
+   while(value<end&&(*value==' '||*value=='\t'))++value;
+   if(starts_with(line,"content-type:")){
+    html=starts_with(value,"text/html");
+    if(!html&&!starts_with(value,"text/plain"))unsupported=1;
+   }
+   if(starts_with(line,"transfer-encoding:")||
+      (starts_with(line,"content-encoding:")&&!starts_with(value,"identity")))
+    unsupported=1;
+  }
+  if(!*end)break;
+  if(end[1]!='\n')return;
+  line=end+2;
+ }
+ if(unsupported){
+  gui_browser_status="Formato HTTP nao suportado.";
+  return;
+ }
+
+ size_t out=0;
+ const char *hidden=0;
+ while(*body){
+  if(html&&*body=='<'){
+   if(starts_with(body,"<!--")){
+    body+=4;
+    while(*body&&!starts_with(body,"-->"))++body;
+    if(*body)body+=3;
+    continue;
+   }
+   if(hidden){
+    if(starts_with(body,hidden))hidden=0;
+   }else if(starts_with(body,"<script"))hidden="</script";
+   else if(starts_with(body,"<style"))hidden="</style";
+   else if(starts_with(body,"<head>"))hidden="</head";
+   else if(out&&gui_browser_text[out-1]!='\n'&&
+           (starts_with(body,"</p>")||starts_with(body,"</div>")||
+            starts_with(body,"</li>")||starts_with(body,"</h")||
+            starts_with(body,"<br")))gui_browser_text[out++]='\n';
+   while(*body&&*body!='>')++body;
+   if(*body)++body;
+   continue;
+  }
+  unsigned char c=*body++;
+  if(hidden||c=='\r')continue;
+  if(html&&(c==' '||c=='\t'||c=='\n')){
+   if(out&&gui_browser_text[out-1]!=' '&&gui_browser_text[out-1]!='\n')
+    gui_browser_text[out++]=' ';
+  }else if(c=='\n'||c=='\t'||(c>=32&&c<127)){
+   gui_browser_text[out++]=c=='\t'?' ':c;
+  }else if(c>=192)gui_browser_text[out++]='?';
+ }
+ gui_browser_text[out]=0;
+ gui_browser_status=complete?gui_browser_http_status:
+                    used==sizeof(gui_browser_response)-1?"Limite de 16 KiB atingido.":
+                    "Resposta HTTP incompleta.";
+}
+
+void gui_browser_draw(int x,int y)
+{
+ size_t offset=gui_browser_length>GUI_BROWSER_ADDRESS_COLUMNS?
+               gui_browser_length-GUI_BROWSER_ADDRESS_COLUMNS:0;
+ theme_fill(x+8,y+38,442,24,8,0xf1eef3,256);
+ theme_outline(x+8,y+38,442,24,8,0xd5d1da,256);
+ theme_fill(x+GUI_BROWSER_SLASH_X,y+GUI_BROWSER_SLASH_Y,
+            GUI_BROWSER_SLASH_WIDTH,GUI_BROWSER_SLASH_HEIGHT,7,THEME_ACCENT,256);
+ gui_char(x+GUI_BROWSER_SLASH_X+13,y+GUI_BROWSER_SLASH_Y+3,'/',0x00ffffff,2);
+ gui_text(x+10,y+45,gui_browser_url+offset,0x002e242d,1);
+ gui_text(x+10,y+66,gui_browser_status,0x002e242d,1);
+ theme_text(x+10,y+318,"Enter abre   \342\206\225 rolam   Esc fecha",12,THEME_TEXT_MUTED);
+ size_t row=0, col=0;
+ for(const char *p=gui_browser_text;*p;++p){
+  if(*p!='\n'){
+   if(col==GUI_BROWSER_COLUMNS){++row;col=0;}
+   if(row>=gui_browser_scroll+GUI_BROWSER_ROWS)break;
+   if(row>=gui_browser_scroll)
+    gui_char(x+10+(int)col*6,y+84+(int)(row-gui_browser_scroll)*10,*p,0x002e242d,1);
+   ++col;
+  }else{++row;col=0;}
+ }
+}
+
+void gui_browser_key(char key)
+{
+ if(key=='\b'&&gui_browser_length)gui_browser_url[--gui_browser_length]=0;
+ else if((uint8_t)key==0x80&&gui_browser_scroll)--gui_browser_scroll;
+ else if((uint8_t)key==0x81){
+  size_t row=0,col=0;
+  for(const char *p=gui_browser_text;*p;++p){
+   if(*p=='\n'){++row;col=0;}
+   else if(++col>GUI_BROWSER_COLUMNS){++row;col=1;}
+  }
+  if(gui_browser_scroll+GUI_BROWSER_ROWS<=row)++gui_browser_scroll;
+ }else if((uint8_t)key>=32&&(uint8_t)key<127&&
+          gui_browser_length<sizeof(gui_browser_url)-1){
+  gui_browser_url[gui_browser_length++]=key;
+  gui_browser_url[gui_browser_length]=0;
+ }
+}

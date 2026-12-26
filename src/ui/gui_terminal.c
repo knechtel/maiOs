@@ -1,0 +1,261 @@
+/* Janelas de terminal do desktop: cada uma com tela, histórico e diretório. */
+#include "console.h"
+#include "desktop_theme.h"
+#include "gui.h"
+#include "scheduler.h"
+#include "system.h"
+
+uint8_t gui_terminal_active;
+
+/* Each terminal window has its own screen, cursor, command line and working
+ * directory. Only one of them lives in the console globals (term_shadow,
+ * cursor_x...) at a time: the others wait here until they get the focus. */
+const int gui_terminal_ids[GUI_TERMINALS] = {1, 8, 9, 10, 11};
+gui_terminal_t gui_terminals[GUI_TERMINALS];
+int gui_terminal_current = -1; /* slot whose state is in the globals */
+char gui_command[INPUT_SIZE];
+size_t gui_command_length;
+char gui_history[GUI_HISTORY][INPUT_SIZE];
+size_t gui_history_count, gui_history_position;
+
+int gui_terminal_slot(int window)
+{
+ for (int i = 0; i < GUI_TERMINALS; ++i) if (gui_terminal_ids[i] == window) return i;
+ return -1;
+}
+
+int gui_is_terminal(int window) { return gui_terminal_slot(window) >= 0; }
+
+int gui_terminal_window(void)
+{
+ return gui_terminal_current >= 0 ? gui_terminal_ids[gui_terminal_current] : 1;
+}
+
+int gui_terminal_maximized(int window)
+{
+ int slot = gui_terminal_slot(window);
+ return slot >= 0 && gui_terminals[slot].maximized;
+}
+
+/* The terminal repaints changed cells straight to the screen, which is only
+ * right when no window in front of it covers them. */
+static int gui_terminal_drawable(void)
+{
+ if(gui_terminal_painting)return 1;
+ int i=0;
+ while(i<gui_stack_count&&gui_stack[i]!=gui_terminal_window())++i;
+ if(i==gui_stack_count)return 0;
+ int tx,ty,tw,th;gui_terminal_bounds(&tx,&ty,&tw,&th);
+ for(++i;i<gui_stack_count;++i){
+  int wx,wy,ww,wh;gui_window_bounds(gui_stack[i],&wx,&wy,&ww,&wh);
+  if(gui_rects_overlap(tx,ty,tw,th,wx,wy,ww,wh))return 0;
+ }
+ return 1;
+}
+
+const uint32_t gui_terminal_background=0x00300a24;
+static const uint32_t gui_terminal_foreground=0x00f7f2f5;
+
+/* The terminal window shows the console grid (VGA_MEMORY) cell by cell.
+ * term_shown remembers what is on screen, so only changed cells are drawn. */
+enum { TERM_CELL_W = 9, TERM_CELL_H = 18 }; /* logical units */
+
+static uint32_t term_shown[TERM_MAX_COLS * TERM_MAX_ROWS];
+static int term_view_x = -1, term_view_y, term_view_cols, term_view_cell;
+uint8_t gui_terminal_started;
+static const uint32_t term_palette[16] = {
+ 0x4a4452, 0xe5574b, 0x6fbf4a, 0xe8b93a, 0x5a8fe0, 0xb16fd6, 0x3fb8c4, 0xd3d0d8,
+ 0x8a8494, 0xff7b6e, 0x9ae070, 0xffd866, 0x84b4ff, 0xd59bf5, 0x6fe0ea, 0xf7f2f5
+};
+
+/* Text area of the terminal window in physical pixels, and the cell size. */
+static void gui_terminal_area_of(int window,int *x,int *y,int *w,int *h,int *cw,int *ch){
+ int wx,wy,ww,wh; gui_window_bounds(window,&wx,&wy,&ww,&wh);
+ gui_theme();
+ *x=gui_scaled(wx+16);*y=gui_scaled(wy+40);
+ *w=gui_scaled(wx+ww-16)-*x;*h=gui_scaled(wy+wh-12)-*y;
+ *cw=gui_scaled(TERM_CELL_W);*ch=gui_scaled(TERM_CELL_H);
+ if(*cw<6)*cw=6;
+ if(*ch<12)*ch=12;
+}
+
+static void gui_terminal_area(int *x,int *y,int *w,int *h,int *cw,int *ch){
+ gui_terminal_area_of(gui_terminal_window(),x,y,w,h,cw,ch);
+}
+
+/* Resizes the grid to fit the window, keeping the lines around the cursor. */
+static void term_resize(size_t cols,size_t rows){
+ static uint16_t previous[TERM_MAX_COLS*TERM_MAX_ROWS];
+ if(term_cells!=term_shadow||linux_alt_screen_active)return;
+ if(cols<20)cols=20;
+ if(rows<5)rows=5;
+ if(cols>TERM_MAX_COLS)cols=TERM_MAX_COLS;
+ if(rows>TERM_MAX_ROWS)rows=TERM_MAX_ROWS;
+ if(cols==term_cols&&rows==term_rows)return;
+ size_t old_cols=term_cols,old_rows=term_rows;
+ for(size_t i=0;i<old_cols*old_rows;++i)previous[i]=term_shadow[i];
+ size_t skip=cursor_y+1>rows?cursor_y+1-rows:0;
+ term_cols=cols;term_rows=rows;
+ for(size_t i=0;i<cols*rows;++i)term_shadow[i]=(uint16_t)((VGA_COLOR<<8)|' ');
+ for(size_t y=0;y<rows&&y+skip<old_rows;++y)
+  for(size_t x=0;x<cols&&x<old_cols;++x)term_shadow[y*cols+x]=previous[(y+skip)*old_cols+x];
+ cursor_y-=skip;
+ if(cursor_x>=cols)cursor_x=cols-1;
+ ansi_scroll_top=0;ansi_scroll_bottom=rows-1;
+ term_view_x=-1;
+}
+
+void gui_terminal_sync_size(void){
+ if(linux_process_active)return;
+ int x,y,w,h,cw,ch; gui_terminal_area(&x,&y,&w,&h,&cw,&ch);
+ term_resize((size_t)(w/cw),(size_t)(h/ch));
+}
+
+static void term_fill(int x,int y,int w,int h,uint32_t c){
+ if(x<0){w+=x;x=0;}
+ if(y<0){h+=y;y=0;}
+ if(x+w>(int)gui_width)w=(int)gui_width-x;
+ if(y+h>(int)gui_height)h=(int)gui_height-y;
+ for(int j=0;j<h;++j){
+  volatile uint32_t *row=(volatile uint32_t*)((uintptr_t)gui_fb+(uint32_t)(y+j)*gui_pitch)+x;
+  for(int i=0;i<w;++i)row[i]=c;
+ }
+}
+
+static void term_draw_cell(int px,int py,int cw,int ch,uint32_t value){
+ uint8_t attribute=(uint8_t)(value>>8),glyph=(uint8_t)value;
+ uint8_t fg=attribute&15,bg=attribute>>4;
+ uint32_t background=bg?term_palette[bg]:gui_terminal_background;
+ uint32_t foreground=fg?term_palette[fg]:bg?gui_terminal_background:term_palette[0];
+ if(fg==15)foreground=gui_terminal_foreground;
+ if(value&0x10000u){uint32_t swap=background;background=foreground;foreground=swap;}
+ term_fill(px,py,cw,ch,background);
+ if(glyph>' ')theme_mono_char_px(px,py,glyph,cw,ch,foreground);
+}
+
+/* Draws the cells that changed since the last call (all of them when forced). */
+void gui_terminal_flush(int force){
+ if(!gui_fb||!gui_desktop_active||!gui_terminal_drawable()||gui_netsurf_active||term_defer_flush)return;
+ if(term_cells!=term_shadow)return;
+ int x,y,w,h,cw,ch; gui_terminal_area(&x,&y,&w,&h,&cw,&ch);
+ if(x!=term_view_x||y!=term_view_y||(int)term_cols!=term_view_cols||cw!=term_view_cell){
+  force=1;term_view_x=x;term_view_y=y;term_view_cols=(int)term_cols;term_view_cell=cw;
+ }
+ size_t cursor=ansi_cursor_visible&&cursor_x<term_cols&&cursor_y<term_rows?cursor_y*term_cols+cursor_x:(size_t)-1;
+ int pointer_hidden=0;
+ for(size_t row=0;row<term_rows;++row){
+  int py=y+(int)row*ch;
+  if(py+ch>y+h)break;
+  for(size_t col=0;col<term_cols;++col){
+   int px=x+(int)col*cw;
+   if(px+cw>x+w)break;
+   size_t i=row*term_cols+col;
+   uint32_t value=term_shadow[i]|(i==cursor?0x10000u:0u);
+   if(!force&&term_shown[i]==value)continue;
+   /* gui_draw draws the pointer itself once the whole frame is painted. */
+   if(!pointer_hidden&&!gui_terminal_painting){gui_cursor_restore();pointer_hidden=1;}
+   term_draw_cell(px,py,cw,ch,value);
+   term_shown[i]=value;
+  }
+ }
+ if(pointer_hidden)gui_cursor_draw();
+}
+
+void gui_console_char(char c){put_char(c);}
+
+void gui_terminal_prompt(void){
+ gui_terminal_started=1;
+ print("MAIOS:/# ");
+}
+
+/* Guarda o comando digitado (sem repetir o último) e volta ao fim do histórico. */
+void gui_history_add(void){
+ if(gui_command_length&&(!gui_history_count||!streq(gui_command,gui_history[(gui_history_count-1)%GUI_HISTORY]))){
+  char *slot=gui_history[gui_history_count%GUI_HISTORY];
+  for(size_t i=0;i<=gui_command_length;++i)slot[i]=gui_command[i];
+  ++gui_history_count;
+ }
+ gui_history_position=gui_history_count;
+}
+
+/* Troca a linha digitada pelo comando anterior (-1) ou seguinte (+1). */
+void gui_history_move(int direction){
+ size_t oldest=gui_history_count>GUI_HISTORY?gui_history_count-GUI_HISTORY:0;
+ if(direction<0){if(gui_history_position<=oldest)return;--gui_history_position;}
+ else{if(gui_history_position>=gui_history_count)return;++gui_history_position;}
+ while(gui_command_length){--gui_command_length;put_char('\b');}
+ if(gui_history_position==gui_history_count)return;
+ const char *entry=gui_history[gui_history_position%GUI_HISTORY];
+ while(entry[gui_command_length]&&gui_command_length<sizeof(gui_command)-1){
+  gui_command[gui_command_length]=entry[gui_command_length];put_char(entry[gui_command_length]);++gui_command_length;
+ }
+}
+
+/* First time the window opens: empty screen and a prompt. */
+void gui_terminal_begin(void){
+ if(gui_terminal_started)return;
+ ansi_reset_attributes();clear_screen();gui_terminal_sync_size();
+ gui_terminal_prompt();
+}
+
+void gui_terminal_close(void){
+ gui_terminal_started=0;clear_screen();gui_command_length=0;
+ if(gui_terminal_current>=0)gui_terminals[gui_terminal_current].open=0;
+}
+
+/* Moves the live console state into the current terminal's slot. */
+static void gui_terminal_save(void){
+ if(gui_terminal_current<0||term_cells!=term_shadow)return;
+ gui_terminal_t *t=&gui_terminals[gui_terminal_current];
+ t->cols=term_cols;t->rows=term_rows;
+ for(size_t i=0;i<term_cols*term_rows;++i)t->cells[i]=term_shadow[i];
+ t->cursor_x=cursor_x;t->cursor_y=cursor_y;t->saved_x=saved_cursor_x;t->saved_y=saved_cursor_y;
+ t->scroll_top=ansi_scroll_top;t->scroll_bottom=ansi_scroll_bottom;
+ t->color=color;t->sgr_fg=sgr_fg;t->sgr_bg=sgr_bg;t->sgr_bold=sgr_bold;t->sgr_reverse=sgr_reverse;
+ t->cursor_visible=ansi_cursor_visible;t->started=gui_terminal_started;
+ t->command_length=gui_command_length;
+ for(size_t i=0;i<gui_command_length;++i)t->command[i]=gui_command[i];
+ t->cwd[0]=0;
+ if(disk_ready){scheduler_critical_enter();if(!ext4_pwd(t->cwd,sizeof(t->cwd)))t->cwd[0]=0;scheduler_critical_leave();}
+}
+
+/* Makes another terminal the live one. */
+void gui_terminal_switch(int slot){
+ if(slot<0||slot==gui_terminal_current||term_cells!=term_shadow||linux_alt_screen_active)return;
+ gui_terminal_save();
+ gui_terminal_t *t=&gui_terminals[slot];
+ gui_terminal_current=slot;
+ term_view_x=-1;
+ if(!t->started){
+  /* A new terminal: gui_terminal_begin clears it; it keeps the directory. */
+  gui_terminal_started=0;gui_command_length=0;
+  return;
+ }
+ term_cols=t->cols;term_rows=t->rows;
+ for(size_t i=0;i<term_cols*term_rows;++i)term_shadow[i]=t->cells[i];
+ cursor_x=t->cursor_x;cursor_y=t->cursor_y;saved_cursor_x=t->saved_x;saved_cursor_y=t->saved_y;
+ ansi_scroll_top=t->scroll_top;ansi_scroll_bottom=t->scroll_bottom;
+ color=t->color;sgr_fg=t->sgr_fg;sgr_bg=t->sgr_bg;sgr_bold=t->sgr_bold;sgr_reverse=t->sgr_reverse;
+ ansi_cursor_visible=t->cursor_visible;gui_terminal_started=1;
+ gui_command_length=t->command_length;
+ for(size_t i=0;i<gui_command_length;++i)gui_command[i]=t->command[i];
+ if(disk_ready&&t->cwd[0]){scheduler_critical_enter();(void)ext4_chdir(t->cwd);scheduler_critical_leave();}
+}
+
+/* Paints a terminal that is not the live one from its saved cells. */
+void gui_terminal_paint_saved(int window){
+ int slot=gui_terminal_slot(window);
+ if(slot<0)return;
+ gui_terminal_t *t=&gui_terminals[slot];
+ if(!t->started)return;
+ int x,y,w,h,cw,ch; gui_terminal_area_of(window,&x,&y,&w,&h,&cw,&ch);
+ for(size_t row=0;row<t->rows;++row){
+  int py=y+(int)row*ch;
+  if(py+ch>y+h)break;
+  for(size_t col=0;col<t->cols;++col){
+   int px=x+(int)col*cw;
+   if(px+cw>x+w)break;
+   term_draw_cell(px,py,cw,ch,t->cells[row*t->cols+col]);
+  }
+ }
+}

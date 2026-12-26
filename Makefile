@@ -18,7 +18,9 @@ ASFLAGS = -m64 -ffreestanding -fno-pie
 # Layout do projeto:
 #   src/arch/x86_64  boot.s, linker scripts e grub.cfg
 #   src/kernel       núcleo (kernel.c, scheduler, memória, energia, libc freestanding)
-#   src/{fs,net,linux,packages,ui}  subsistemas
+#   src/shell        terminal: linha de comando e um cmd_*.c por família de comandos
+#   src/ui           console, teclado, login e desktop (gui_*.c)
+#   src/{fs,net,linux,packages}  subsistemas
 #   include/         cabeçalhos públicos usados também pelos ports em third_party
 #   images/          imagens de disco ext4 (não versionadas)
 #   build/           todas as saídas de compilação (objetos, kernels, ISO)
@@ -53,7 +55,6 @@ CPYTHON_EXT4_OBJECTS = $(CPYTHON_BUILD)/ports/maios/maiosposix.o $(CPYTHON_BUILD
 	$(CPYTHON_BUILD)/ports/maios/webserver.o $(CPYTHON_BUILD)/ports/maios/maios_signal.o \
 	$(CPYTHON_BUILD)/ports/maios/maios_time.o third_party/sqlite/maios_vfs.o third_party/sqlite/sqlite3_maios.o
 CPYTHON_LIBGCC = $(shell $(CC) -m64 -print-libgcc-file-name)
-CPYTHON_KERNEL_OBJECT = $(OBJ_DIR)/kernel/kernel.o
 PYTHON_STDLIB_ZIP = build/python311.zip
 PYTHON311 ?= python3.11
 PYTHON_WHEELS := $(wildcard third_party/django_wheels/*.whl)
@@ -111,12 +112,16 @@ $(ARCH_STAMP): $(TMPDIR)/.ready
 	@mkdir -p $(dir $@) $(TMPDIR)
 	@touch $@
 
-MAIOS_CPPFLAGS = -Iinclude -Isrc/kernel -Isrc/net -Isrc/fs -Isrc/linux -Isrc/packages -Isrc/ui
+MAIOS_CPPFLAGS = -Iinclude -Isrc/kernel -Isrc/net -Isrc/fs -Isrc/linux -Isrc/packages -Isrc/ui -Isrc/shell
 KERNEL_OBJECTS = \
     $(OBJ_DIR)/arch/x86_64/boot.o $(OBJ_DIR)/arch/x86_64/ap_trampoline.o \
     $(OBJ_DIR)/kernel/scheduler.o $(OBJ_DIR)/kernel/memory.o $(OBJ_DIR)/kernel/platform_power.o \
     $(OBJ_DIR)/kernel/apic.o $(OBJ_DIR)/kernel/acpi.o $(OBJ_DIR)/kernel/smp.o $(OBJ_DIR)/kernel/klock.o $(OBJ_DIR)/kernel/percpu.o $(OBJ_DIR)/kernel/tlb.o $(OBJ_DIR)/kernel/fslock.o $(OBJ_DIR)/kernel/ioapic.o \
-    $(CPYTHON_KERNEL_OBJECT) \
+    $(OBJ_DIR)/kernel/kernel.o $(OBJ_DIR)/kernel/rtc.o \
+    $(addprefix $(OBJ_DIR)/shell/,shell.o autocomplete.o run.o text.o cmd_files.o cmd_git.o cmd_https.o cmd_net.o \
+        cmd_pacman.o cmd_python.o cmd_ssh.o cmd_system.o) \
+    $(addprefix $(OBJ_DIR)/ui/,console.o ansi.o keyboard.o login.o desktop.o gui_draw.o gui_terminal.o gui_mouse.o \
+        gui_files.o gui_apps.o gui_browser.o gui_dock.o) \
     $(OBJ_DIR)/linux/linux_compat.o $(OBJ_DIR)/linux/linux_socket.o $(OBJ_DIR)/linux/linux_pty.o \
     $(OBJ_DIR)/linux/linux_memfd.o $(OBJ_DIR)/linux/linux_tmpfs.o $(OBJ_DIR)/linux/linux_elf.o \
     $(OBJ_DIR)/linux/linux_fs.o $(OBJ_DIR)/linux/linux_signal.o $(OBJ_DIR)/linux/linux_job.o \
@@ -138,7 +143,7 @@ $(KERNEL_PVH_IMAGE): $(KERNEL_OBJECTS) $(KERNEL_LIBRARIES) $(LINKER_SCRIPT_PVH)
 	$(LD) -m elf_x86_64 -T $(LINKER_SCRIPT_PVH) -o $@ $(KERNEL_OBJECTS) $(KERNEL_LIBRARIES) $(CPYTHON_LIBGCC)
 
 # Flags extras por objeto
-$(OBJ_DIR)/kernel/kernel.o: private CPPFLAGS += -I$(CPYTHON_PORT)
+$(OBJ_DIR)/shell/cmd_python.o: private CPPFLAGS += -I$(CPYTHON_PORT)
 $(OBJ_DIR)/kernel/freestanding.o: private CFLAGS += -fno-builtin
 $(OBJ_DIR)/packages/archpkg.o: private CPPFLAGS += -Ithird_party/zstd
 $(OBJ_DIR)/packages/gitpack.o $(OBJ_DIR)/net/https.o $(OBJ_DIR)/net/https_roots.o: private CPPFLAGS += -Ithird_party/bearssl/port -Ithird_party/bearssl/inc

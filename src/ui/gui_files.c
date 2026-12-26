@@ -1,0 +1,204 @@
+/* Janelas de arquivos e do editor de texto. */
+#include "console.h"
+#include "desktop_theme.h"
+#include "gui.h"
+#include "scheduler.h"
+#include "system.h"
+
+int gui_editor_maximized,gui_editor_return_window=2;
+ext4_entry_t gui_files_entries[GUI_FILES_CAPACITY];
+char gui_files_path[512]="/";
+int gui_files_count, gui_files_selected, gui_files_scroll;
+static int gui_files_total, gui_files_error;
+
+void gui_files_refresh(const char *destination){
+ char previous[512];
+ if(!disk_ready){gui_files_error=1;return;}
+ scheduler_critical_enter();
+ if(!ext4_pwd(previous,sizeof(previous))){gui_files_error=1;scheduler_critical_leave();return;}
+ if(!ext4_chdir(gui_files_path)||!ext4_chdir(destination))gui_files_error=1;
+ else if(!ext4_pwd(gui_files_path,sizeof(gui_files_path)))gui_files_error=1;
+ else {
+  int count=ext4_list(gui_files_entries,GUI_FILES_CAPACITY);
+  gui_files_error=count<0;
+  gui_files_total=count<0?0:count;
+  gui_files_count=gui_files_total>GUI_FILES_CAPACITY?GUI_FILES_CAPACITY:gui_files_total;
+  for(int i=1;i<gui_files_count;++i){ext4_entry_t item=gui_files_entries[i];int j=i;
+   while(j>0&&item.directory&&!gui_files_entries[j-1].directory){gui_files_entries[j]=gui_files_entries[j-1];--j;}
+   gui_files_entries[j]=item;
+  }
+  gui_files_selected=0;gui_files_scroll=0;
+ }
+ (void)ext4_chdir(previous);
+ scheduler_critical_leave();
+}
+
+void gui_files_select(int delta){
+ if(gui_files_count==0)return;
+ gui_files_selected+=delta;
+ if(gui_files_selected<0)gui_files_selected=0;
+ if(gui_files_selected>=gui_files_count)gui_files_selected=gui_files_count-1;
+ if(gui_files_selected<gui_files_scroll)gui_files_scroll=gui_files_selected;
+ if(gui_files_selected>=gui_files_scroll+GUI_FILES_ROWS)gui_files_scroll=gui_files_selected-GUI_FILES_ROWS+1;
+}
+
+void gui_files_open_selected(void){
+ if(gui_files_count>0&&gui_files_entries[gui_files_selected].directory){
+  char name[64];for(int i=0;i<64;++i)name[i]=gui_files_entries[gui_files_selected].name[i];
+  gui_files_refresh(name);
+ }
+}
+
+char gui_editor_text[GUI_EDITOR_CAPACITY], gui_editor_name[64];
+static char gui_editor_path[512];
+size_t gui_editor_length;
+static size_t gui_editor_cursor, gui_editor_scroll;
+int gui_editor_dirty, gui_editor_new, gui_editor_ask_close;
+static int gui_editor_existing;
+
+static void gui_editor_bounds(int *x,int *y,int *w,int *h){gui_window_bounds(4,x,y,w,h);}
+static int gui_editor_columns(void){int x,y,w,h;gui_editor_bounds(&x,&y,&w,&h);return (w-36)/12;}
+
+const char *gui_editor_status;
+
+static int gui_editor_enter_directory(char previous[512]){
+ return ext4_pwd(previous,512)&&ext4_chdir(gui_editor_path);
+}
+
+int gui_editor_open(int create,const char *path,const char *name){
+ char previous[512];uint32_t size=0;uint8_t block[1024];int ok=1;
+ for(int i=0;i<512;++i){gui_editor_path[i]=path[i];if(!path[i])break;}
+ gui_editor_length=gui_editor_cursor=gui_editor_scroll=0;gui_editor_dirty=gui_editor_ask_close=0;gui_editor_new=create;gui_editor_existing=!create;
+ gui_editor_status=create?"DIGITE O NOME E PRESSIONE ENTER":"CTRL S SALVA   ESC VOLTA";
+ if(create){gui_editor_name[0]=0;return 1;}
+ for(int i=0;i<64;++i){gui_editor_name[i]=name[i];if(!name[i])break;}
+ scheduler_critical_enter();
+ if(!gui_editor_enter_directory(previous)){scheduler_critical_leave();return 0;}
+ if(ext4_entry_type(gui_editor_name)!=1||!ext4_read_start(gui_editor_name,&size))ok=0;
+ else {
+  if(size>GUI_EDITOR_CAPACITY)ok=0;
+  for(uint32_t offset=0;ok&&offset<size;offset+=1024){
+   if(!ext4_read_block(offset/1024,block)){ok=0;break;}
+   uint32_t n=size-offset;if(n>1024)n=1024;
+   for(uint32_t i=0;i<n;++i){uint8_t c=block[i];if(c==0||(c<32&&c!='\n'&&c!='\r'&&c!='\t')){ok=0;break;}gui_editor_text[offset+i]=(char)c;}
+  }
+  ext4_read_end();
+ }
+ (void)ext4_chdir(previous);scheduler_critical_leave();
+ if(ok)gui_editor_length=size;
+ return ok;
+}
+
+static void gui_editor_save(void){
+ char previous[512];int ok=0;
+ if(gui_editor_new){gui_editor_status="INFORME O NOME DO ARQUIVO";return;}
+ scheduler_critical_enter();
+ if(gui_editor_enter_directory(previous)){
+  int type=ext4_entry_type(gui_editor_name);
+  if((gui_editor_existing&&type==1)||(!gui_editor_existing&&type==0))
+   ok=ext4_write(gui_editor_name,(const uint8_t*)gui_editor_text,gui_editor_length);
+  (void)ext4_chdir(previous);
+ }
+ scheduler_critical_leave();
+ if(ok){gui_editor_existing=1;gui_editor_dirty=0;gui_editor_ask_close=0;gui_editor_status="ARQUIVO SALVO";}
+ else gui_editor_status="ERRO AO SALVAR";
+}
+
+int gui_editor_close(void){
+ if(gui_editor_dirty&&!gui_editor_ask_close){gui_editor_ask_close=1;gui_editor_status="NAO SALVO: ESC NOVAMENTE DESCARTA";return 0;}
+ gui_editor_ask_close=0;gui_minimized[4]=0;gui_editor_maximized=0;if(gui_editor_return_window==2)gui_files_refresh(".");return 1;
+}
+
+void gui_editor_draw(int x,int y,int w,int h){
+ int columns=(w-36)/12,rows=(h-96)/18;
+ int label=theme_text(x+15,y+38,gui_editor_new?"Novo arquivo:":"Arquivo:",13,THEME_TEXT_MUTED);
+ theme_text(x+21+label,y+38,gui_editor_name,13,THEME_TEXT);
+ theme_fill(x+1,y+h-26,w-2,1,0,0xe0dce4,256);
+ theme_text(x+15,y+h-22,gui_editor_status,12,THEME_TEXT_MUTED);
+ if(gui_editor_new)return;
+ int row=0,col=0,cursor_row=0,cursor_col=0;
+ for(size_t i=0;i<=gui_editor_length;++i){
+  if(i==gui_editor_cursor){cursor_row=row;cursor_col=col;}
+  if(i==gui_editor_length)break;
+  unsigned char c=(unsigned char)gui_editor_text[i];
+  if(c=='\n'){++row;col=0;}else if(c!='\r'){if(++col>=columns){++row;col=0;}}
+ }
+ if(cursor_row<(int)gui_editor_scroll)gui_editor_scroll=(size_t)cursor_row;
+ if(cursor_row>=(int)gui_editor_scroll+rows)gui_editor_scroll=(size_t)(cursor_row-rows+1);
+ row=col=0;
+ for(size_t i=0;i<gui_editor_length;++i){unsigned char c=(unsigned char)gui_editor_text[i];
+  if(c=='\n'){++row;col=0;continue;}if(c=='\r')continue;
+  if(row>=(int)gui_editor_scroll&&row<(int)gui_editor_scroll+rows)gui_char(x+18+col*12,y+67+(row-(int)gui_editor_scroll)*18,(c>=32&&c<127)?(char)c:'?',0x00263d66,2);
+  if(++col>=columns){++row;col=0;}
+ }
+ theme_fill(x+18+cursor_col*12,y+66+(cursor_row-(int)gui_editor_scroll)*18,2,17,1,THEME_ACCENT,256);
+}
+
+void gui_editor_key(char key){
+ if(gui_editor_new){size_t n=0;while(gui_editor_name[n])++n;
+  if(key=='\b'&&n)gui_editor_name[n-1]=0;
+  else if(key=='\n'&&n&&!streq(gui_editor_name,".")&&!streq(gui_editor_name,"..")){
+   char previous[512];int exists=1;scheduler_critical_enter();
+   if(gui_editor_enter_directory(previous)){exists=ext4_entry_type(gui_editor_name);(void)ext4_chdir(previous);}scheduler_critical_leave();
+   if(exists)gui_editor_status="NOME JA EXISTE OU DISCO INDISPONIVEL";
+   else {gui_editor_new=0;gui_editor_dirty=1;gui_editor_status="CTRL S SALVA   ESC VOLTA";}
+  }else if((uint8_t)key>=32&&(uint8_t)key<127&&key!='/'&&n<63){gui_editor_name[n]=key;gui_editor_name[n+1]=0;}
+  return;
+ }
+ gui_editor_ask_close=0;
+ if(key==19){gui_editor_save();return;}
+ if((uint8_t)key==0x82){if(gui_editor_cursor)--gui_editor_cursor;return;}
+ if((uint8_t)key==0x83){if(gui_editor_cursor<gui_editor_length)++gui_editor_cursor;return;}
+ if((uint8_t)key==0x80||(uint8_t)key==0x81){
+  int columns=gui_editor_columns();
+  int row=0,col=0,target_row,target_col;size_t best=gui_editor_cursor;int best_distance=1000;
+  for(size_t i=0;i<gui_editor_cursor;++i){unsigned char c=(unsigned char)gui_editor_text[i];if(c=='\n'){++row;col=0;}else if(c!='\r'&&++col>=columns){++row;col=0;}}
+  target_row=row+((uint8_t)key==0x80?-1:1);target_col=col;row=col=0;
+  if(target_row<0)return;
+  for(size_t i=0;i<=gui_editor_length;++i){
+   if(row==target_row){int distance=col-target_col;if(distance<0)distance=-distance;if(distance<best_distance){best=i;best_distance=distance;}}
+   if(i==gui_editor_length||row>target_row)break;
+   unsigned char c=(unsigned char)gui_editor_text[i];if(c=='\n'){++row;col=0;}else if(c!='\r'&&++col>=columns){++row;col=0;}
+  }
+  gui_editor_cursor=best;return;
+ }
+ if(key=='\b'){if(!gui_editor_cursor)return;--gui_editor_cursor;for(size_t i=gui_editor_cursor;i+1<gui_editor_length;++i)gui_editor_text[i]=gui_editor_text[i+1];--gui_editor_length;}
+ else if((uint8_t)key==0x86){if(gui_editor_cursor==gui_editor_length)return;for(size_t i=gui_editor_cursor;i+1<gui_editor_length;++i)gui_editor_text[i]=gui_editor_text[i+1];--gui_editor_length;}
+ else if(key=='\n'||((uint8_t)key>=32&&(uint8_t)key<127)){
+  if(gui_editor_length==GUI_EDITOR_CAPACITY){gui_editor_status="LIMITE DE 8192 BYTES";return;}
+  for(size_t i=gui_editor_length;i>gui_editor_cursor;--i)gui_editor_text[i]=gui_editor_text[i-1];
+  gui_editor_text[gui_editor_cursor++]=key;++gui_editor_length;
+ }else return;
+ gui_editor_dirty=1;gui_editor_status="ALTERADO   CTRL S SALVA";
+}
+
+void gui_files_draw(int x,int y){
+ /* Sidebar (hit boxes: Inicio y+62..93, Voltar y+93..123, x+4..129). */
+ theme_fill(x+1,y+33,128,295,0,THEME_WINDOW_ALT,256);
+ theme_fill(x+1,y+316,128,23,11,THEME_WINDOW_ALT,256);
+ theme_fill(x+129,y+33,1,306,0,0xdcd8e0,256);
+ theme_text(x+16,y+40,"Locais",12,THEME_TEXT_MUTED);
+ theme_fill(x+8,y+63,116,28,8,0xe3dfe7,256);
+ theme_icon(THEME_ICON_HOME,x+14,y+67,20);
+ theme_text(x+40,y+68,"In\355cio",14,THEME_TEXT);
+ theme_icon(THEME_ICON_BACK,x+14,y+97,20);
+ theme_text(x+40,y+98,"Voltar",14,THEME_TEXT);
+ const char *hints[]={"Setas navegam","Enter abre","Backspace volta","F4 novo texto"};
+ for(int i=0;i<4;++i)theme_text(x+16,y+150+i*20,hints[i],12,THEME_TEXT_MUTED);
+ /* Location bar. */
+ theme_fill(x+138,y+38,350,26,8,0xffffff,256);
+ theme_outline(x+138,y+38,350,26,8,0xd5d1da,256);
+ theme_icon(THEME_ICON_FOLDER,x+144,y+41,20);
+ char path[44];int n=0;while(gui_files_path[n]&&n<43){path[n]=gui_files_path[n];++n;}path[n]=0;
+ theme_text(x+170,y+42,path,14,THEME_TEXT);
+ if(gui_files_error){theme_text(x+145,y+84,"Disco ou pasta indispon\355vel",14,THEME_DANGER);return;}
+ if(!gui_files_count)theme_text(x+145,y+84,"Pasta vazia",14,THEME_TEXT_MUTED);
+ for(int row=0;row<GUI_FILES_ROWS;++row){int index=gui_files_scroll+row;if(index>=gui_files_count)break;
+  int ry=y+70+row*27;
+  if(index==gui_files_selected)theme_fill(x+135,ry,352,25,7,THEME_SELECTION,256);
+  theme_icon(gui_files_entries[index].directory?THEME_ICON_FOLDER:THEME_ICON_FILE,x+143,ry+2,21);
+  char name[44];int j=0;while(gui_files_entries[index].name[j]&&j<43){name[j]=gui_files_entries[index].name[j];++j;}name[j]=0;
+  theme_text(x+172,ry+3,name,14,THEME_TEXT);
+ }
+ if(gui_files_total>GUI_FILES_CAPACITY)theme_text(x+140,y+304,"Lista limitada a 128 itens",12,THEME_DANGER);
+}
