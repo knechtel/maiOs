@@ -46,6 +46,9 @@ extern char console_reply[24];
 extern size_t console_reply_offset, console_reply_length;
 void ansi_reset_attributes(void);
 void maios_linux_console_write(const char *text, size_t length);
+/* Manda a saída dos programas Linux para put, em texto simples (Latin-1), sem
+ * tocar na tela nem no teclado; 0 volta ao normal. */
+extern void (*volatile linux_console_capture)(char c);
 
 /* keyboard.c */
 extern volatile uint8_t linux_process_active;

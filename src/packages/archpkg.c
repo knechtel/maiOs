@@ -28,6 +28,12 @@ static int last_filesystem_error;
 static char last_failed_path[PATH_CAP];
 static archpkg_progress_fn progress_callback;
 static int ensure_directory(const char *path);
+#define TEMPORARY_TAR ".archpkg-unpack.tar"
+#define TEMPORARY_TAR_PATH "/var/lib/pacman/" TEMPORARY_TAR
+static char opened_archive[512]; /* vazio: nenhum */
+static int opened_compressed;
+static char scriptlet[64u * 1024u]; /* .INSTALL; vazio: o pacote não tem */
+static uint32_t scriptlet_size;
 extern void maios_busy_pump(void); /* keeps the desktop pointer and clock alive */
 
 int archpkg_last_error(void) { return last_error; }
@@ -153,6 +159,12 @@ static int store_package_manifest(const char *previous_directory)
     if (!ext4_write_finish(ok ? package_manifest_size : offset)) ok = 0;
     if (ok) ok = store_package_dependencies(manifest_name, n);
     if (ok) ok = store_package_provides(manifest_name, n);
+    if (ok) { /* o .INSTALL fica guardado para a remoção */
+        static const char install_suffix[] = ".install";
+        for (size_t i = 0; i < sizeof(install_suffix); ++i) manifest_name[n + i] = install_suffix[i];
+        if (scriptlet_size) ok = ext4_write(manifest_name, (const uint8_t *)scriptlet, scriptlet_size);
+        else if (ext4_entry_exists(manifest_name) == 1) ok = ext4_unlink(manifest_name);
+    }
     (void)ext4_chdir(previous_directory);
     return ok;
 }
@@ -443,15 +455,22 @@ static void apply_attributes(const char *path, const uint8_t *header)
     if (valid) (void)ext4_set_attributes(path, (uint16_t)(mode & 07777u), uid, gid, time);
 }
 
-int archpkg_install_tar(const char *archive_path)
+/* As passagens pelo tar: só .PKGINFO e .INSTALL, só os nomes, ou a extração. */
+enum { TAR_METADATA, TAR_LIST, TAR_EXTRACT };
+
+static int walk_tar(const char *archive_path, int pass, archpkg_path_fn visit, void *context)
 {
     last_error = ARCHPKG_ERROR_TAR_FORMAT;
     last_filesystem_error = ARCHPKG_FS_ERROR_NONE;
     last_failed_path[0] = 0;
-    installed_package_name[0] = installed_package_version[0] = 0;
-    installed_dependency_count = 0;
-    installed_provides_count = 0;
     package_manifest_size = 0;
+    if (pass == TAR_METADATA) {
+        installed_package_name[0] = installed_package_version[0] = 0;
+        installed_dependency_count = 0;
+        installed_provides_count = 0;
+        scriptlet_size = 0;
+        scriptlet[0] = 0;
+    }
     char previous_directory[256];
     if (!ext4_pwd(previous_directory, sizeof(previous_directory))) {
         last_error = ARCHPKG_ERROR_ARCHIVE_READ;
@@ -514,7 +533,12 @@ int archpkg_install_tar(const char *archive_path)
         int root_metadata = path[0] == '.' && path[1] != '/';
         for (size_t i = 0; path[i]; ++i) if (path[i] == '/') root_metadata = 0;
         if (root_metadata) {
-            if (text_equal(path, ".PKGINFO") && size <= 8192) {
+            if (pass == TAR_METADATA && text_equal(path, ".INSTALL")) {
+                if (size >= sizeof(scriptlet) || !tar_read(&reader, payload, scriptlet, size)) { result = 0; break; }
+                scriptlet[size] = 0;
+                scriptlet_size = size;
+            }
+            if (pass == TAR_METADATA && text_equal(path, ".PKGINFO") && size <= 8192) {
                 uint8_t metadata[8192];
                 if (!tar_read(&reader, payload, metadata, size) ||
                     !pkginfo_field(metadata, size, "pkgname", installed_package_name,
@@ -559,6 +583,13 @@ int archpkg_install_tar(const char *archive_path)
                 }
                 if (!result) break;
             }
+        } else if (pass == TAR_METADATA) {
+            /* Os metadados vêm antes dos arquivos em todo pacote do makepkg. */
+            if (installed_package_name[0]) { saw_end = 1; break; }
+        } else if (pass == TAR_LIST) {
+            size_t n = 0; while (path[n]) ++n;
+            if (type == '5' && n && path[n - 1] != '/' && n + 1 < sizeof(path)) { path[n] = '/'; path[n + 1] = 0; }
+            if (type != 'g') visit(path, context);
         } else if (type == '5') {
             size_t n = 0; while (path[n]) ++n;
             if (n && path[n - 1] == '/') path[n - 1] = 0;
@@ -668,9 +699,9 @@ int archpkg_install_tar(const char *archive_path)
         pax_has_size = 0;
     }
     /* Metapacotes (ca-certificates) só têm .PKGINFO: valem sem nenhum arquivo. */
-    if (!saw_end || (!installed_entries && !installed_package_name[0])) result = 0;
+    if (!saw_end || (pass == TAR_EXTRACT && !installed_entries && !installed_package_name[0])) result = 0;
     ext4_read_end();
-    if (result && installed_package_name[0] && !store_package_manifest(previous_directory)) {
+    if (result && pass == TAR_EXTRACT && installed_package_name[0] && !store_package_manifest(previous_directory)) {
         last_error = ARCHPKG_ERROR_MANIFEST; result = 0;
     }
     (void)ext4_chdir(previous_directory);
@@ -678,7 +709,8 @@ int archpkg_install_tar(const char *archive_path)
     return result;
 }
 
-int archpkg_install_zstd(const char *archive_path)
+/* Descompacta o pacote em TEMPORARY_TAR. */
+static int unpack_zstd(const char *archive_path)
 {
     last_error = ARCHPKG_ERROR_ARCHIVE_READ;
     last_failed_path[0] = 0;
@@ -698,7 +730,7 @@ int archpkg_install_zstd(const char *archive_path)
     if (ok && !ext4_chdir("var") && (!ext4_mkdir("var") || !ext4_chdir("var"))) ok = 0;
     if (ok && !ext4_chdir("lib") && (!ext4_mkdir("lib") || !ext4_chdir("lib"))) ok = 0;
     if (ok && !ext4_chdir("pacman") && (!ext4_mkdir("pacman") || !ext4_chdir("pacman"))) ok = 0;
-    const char *temporary_tar = ".archpkg-unpack.tar";
+    const char *temporary_tar = TEMPORARY_TAR;
     if (ok) last_error = ARCHPKG_ERROR_TEMP_WRITE;
     if (ok && !ext4_write_begin(temporary_tar)) ok = 0;
     if (ok) last_error = ARCHPKG_ERROR_ZSTD_DECODE;
@@ -793,11 +825,78 @@ int archpkg_install_zstd(const char *archive_path)
 
     ext4_read_end();
     if (decoder) (void)ZSTD_freeDStream(decoder);
-    if (ok) ok = archpkg_install_tar("/var/lib/pacman/.archpkg-unpack.tar");
-    (void)ext4_chdir("/var/lib/pacman");
-    (void)ext4_unlink(temporary_tar);
+    if (!ok && ext4_chdir("/var/lib/pacman")) (void)ext4_unlink(temporary_tar);
     (void)ext4_chdir(previous_directory);
     return ok;
+}
+
+int archpkg_open(const char *archive_path)
+{
+    if (opened_archive[0] && text_equal(opened_archive, archive_path)) return 1;
+    archpkg_close();
+    size_t length = 0;
+    while (archive_path[length]) ++length;
+    last_error = ARCHPKG_ERROR_ARCHIVE_READ;
+    if (!length || length >= sizeof(opened_archive)) return 0;
+    opened_compressed = length >= 4 && text_equal(archive_path + length - 4, ".zst");
+    if (opened_compressed && !unpack_zstd(archive_path)) return 0;
+    for (size_t i = 0; i <= length; ++i) opened_archive[i] = archive_path[i];
+    if (walk_tar(opened_compressed ? TEMPORARY_TAR_PATH : opened_archive, TAR_METADATA, 0, 0)) return 1;
+    int error = last_error;
+    archpkg_close();
+    last_error = error;
+    return 0;
+}
+
+int archpkg_list(archpkg_path_fn visit, void *context)
+{
+    return opened_archive[0] &&
+           walk_tar(opened_compressed ? TEMPORARY_TAR_PATH : opened_archive, TAR_LIST, visit, context);
+}
+
+int archpkg_extract(void)
+{
+    return opened_archive[0] &&
+           walk_tar(opened_compressed ? TEMPORARY_TAR_PATH : opened_archive, TAR_EXTRACT, 0, 0);
+}
+
+void archpkg_close(void)
+{
+    char previous_directory[256];
+    if (opened_archive[0] && opened_compressed && ext4_pwd(previous_directory, sizeof(previous_directory))) {
+        if (ext4_chdir("/var/lib/pacman")) (void)ext4_unlink(TEMPORARY_TAR);
+        (void)ext4_chdir(previous_directory);
+    }
+    opened_archive[0] = 0;
+}
+
+const char *archpkg_scriptlet(void) { return scriptlet_size ? scriptlet : 0; }
+
+int archpkg_load_scriptlet(const char *package_name)
+{
+    static const char directory[] = "/var/lib/pacman/", suffix[] = ".install";
+    char path[sizeof(directory) + 64 + sizeof(suffix)];
+    size_t used = 0;
+    scriptlet_size = 0;
+    scriptlet[0] = 0;
+    if (!valid_package_name(package_name)) return 0;
+    for (size_t i = 0; directory[i]; ++i) path[used++] = directory[i];
+    for (size_t i = 0; package_name[i]; ++i) path[used++] = package_name[i];
+    for (size_t i = 0; i < sizeof(suffix); ++i) path[used++] = suffix[i];
+    uint32_t size = 0;
+    if (!ext4_read_start(path, &size)) return 0;
+    int ok = size < sizeof(scriptlet);
+    for (uint32_t offset = 0; ok && offset < size; offset += EXT4_BLOCK) {
+        uint8_t block[EXT4_BLOCK];
+        uint32_t count = size - offset < EXT4_BLOCK ? size - offset : EXT4_BLOCK;
+        if (!ext4_read_block(offset / EXT4_BLOCK, block)) ok = 0;
+        for (uint32_t i = 0; ok && i < count; ++i) scriptlet[offset + i] = (char)block[i];
+    }
+    ext4_read_end();
+    if (!ok) { scriptlet[0] = 0; return 0; }
+    scriptlet[size] = 0;
+    scriptlet_size = size;
+    return 1;
 }
 
 static int remove_manifest_path(const char *path, char kind)
@@ -869,6 +968,9 @@ int archpkg_remove_files(const char *package_name)
         (void)ext4_unlink(manifest_name); /* Absent for packages installed before .deps existed. */
         static const char provides_suffix[] = ".provides";
         for (size_t i = 0; i < sizeof(provides_suffix); ++i) manifest_name[name_length + i] = provides_suffix[i];
+        (void)ext4_unlink(manifest_name);
+        static const char install_suffix[] = ".install";
+        for (size_t i = 0; i < sizeof(install_suffix); ++i) manifest_name[name_length + i] = install_suffix[i];
         (void)ext4_unlink(manifest_name);
     }
     (void)ext4_chdir(original);

@@ -26,6 +26,8 @@ void linux_interrupt_signals(uint64_t *frame, uint8_t *fpu);
 /* Lê o teclado para o terminal dos programas Linux e transforma Ctrl+C,
  * Ctrl+\ e Ctrl+Z em sinais. Em seção crítica ou numa syscall. */
 void linux_tty_poll(void);
+/* Ctrl+C para o grupo em primeiro plano, sem passar pelo teclado. */
+void linux_tty_interrupt(void);
 /* Fills buffer with random bytes: RDRAND when the CPU has it, otherwise a
  * TSC-seeded generator (not cryptographic, but never fails). */
 void linux_random_bytes(uint8_t *buffer, size_t length);

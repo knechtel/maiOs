@@ -26,6 +26,9 @@ int pacman_arch_packages(pacman_package_t *packages, size_t capacity);
 int pacman_unregister(const char *package_name);
 /* <0, 0, >0 like libalpm's vercmp for "[epoch:]version[-release]". */
 int pacman_vercmp(const char *left, const char *right);
+/* Chama visit para cada arquivo de um pacote Arch instalado, sem a barra inicial
+ * (diretórios terminam em '/'). 1, 0 se não há manifesto ou -1. */
+int pacman_visit_files(const char *name, void (*visit)(const char *path, void *context), void *context);
 int pacman_list_files(const char *name, pacman_write_fn write);
 int pacman_owner(const char *path, pacman_write_fn write);
 int pacman_required_by(const char *name, pacman_package_t *required_by, size_t capacity);

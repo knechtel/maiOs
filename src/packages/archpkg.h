@@ -29,9 +29,21 @@ enum {
     ARCHPKG_FS_ERROR_FILE_FINISH
 };
 
-/* Installs an uncompressed POSIX/ustar package archive from ext4. */
-int archpkg_install_tar(const char *archive_path);
-int archpkg_install_zstd(const char *archive_path);
+/* Um pacote (.pkg.tar ou .pkg.tar.zst) por vez, em etapas, para que o script
+ * .INSTALL rode antes e depois da extração:
+ * archpkg_open descompacta, se preciso, e lê .PKGINFO e .INSTALL (não faz nada se
+ * ele já está aberto); archpkg_extract grava os arquivos e os registros em
+ * /var/lib/pacman; archpkg_close apaga o tar temporário. 1 ou 0. */
+int archpkg_open(const char *archive_path);
+int archpkg_extract(void);
+void archpkg_close(void);
+/* Chama visit para cada arquivo do pacote aberto (diretórios terminam em '/'). */
+typedef void (*archpkg_path_fn)(const char *path, void *context);
+int archpkg_list(archpkg_path_fn visit, void *context);
+/* O script .INSTALL do pacote aberto ou, com archpkg_load_scriptlet, o de um já
+ * instalado; 0 se não há. */
+const char *archpkg_scriptlet(void);
+int archpkg_load_scriptlet(const char *package_name);
 int archpkg_last_error(void);
 const char *archpkg_last_failed_path(void);
 int archpkg_last_filesystem_error(void);

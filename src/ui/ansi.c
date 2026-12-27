@@ -362,9 +362,33 @@ static void linux_console_emit(char c)
     else linux_console_put_utf8((unsigned char)c);
 }
 
+void (*volatile linux_console_capture)(char c);
+
+/* Tira as sequências de escape e converte o UTF-8. */
+static void capture_byte(void (*put)(char), uint8_t byte)
+{
+    static uint8_t escape, need, lead;
+    if (escape == 1) { escape = byte == '[' ? 2 : 0; return; }
+    if (escape == 2) { if (byte >= 0x40 && byte <= 0x7e) escape = 0; return; }
+    if (need && (byte & 0xc0) == 0x80) {
+        if (--need == 0) put(lead == 0xc2 || lead == 0xc3 ? (char)(lead << 6 | (byte & 0x3f)) : '?');
+        return;
+    }
+    need = 0;
+    if (byte == 0x1b) escape = 1;
+    else if (byte >= 0xc0) { lead = byte; need = byte >= 0xf0 ? 3 : byte >= 0xe0 ? 2 : 1; }
+    else if (byte < 0x80 && (byte >= 0x20 || byte == '\n' || byte == '\t' || byte == '\r' || byte == '\b'))
+        put((char)byte);
+}
+
 void maios_linux_console_write(const char *text, size_t length)
 {
     if (maios_background_ssh_context()) return;
+    void (*capture)(char) = linux_console_capture;
+    if (capture) {
+        for (size_t i = 0; i < length; ++i) capture_byte(capture, (uint8_t)text[i]);
+        return;
+    }
     linux_console_batch = 1;
     for (size_t i = 0; i < length; ++i) linux_console_emit(text[i]);
     linux_console_batch = 0;
@@ -384,13 +408,13 @@ void maios_linux_console_write(const char *text, size_t length)
 
 void maios_linux_console_set_echo(int enabled)
 {
-    if (maios_background_ssh_context()) return;
+    if (maios_background_ssh_context() || linux_console_capture) return;
     linux_console_echo = enabled != 0;
 }
 
 void maios_linux_console_reset(void)
 {
-    if (maios_background_ssh_context()) return;
+    if (maios_background_ssh_context() || linux_console_capture) return;
     if (linux_alt_screen_active) {
         for (size_t i = 0; i < VGA_WIDTH * VGA_HEIGHT; ++i)
             VGA_MEMORY[i] = linux_primary_screen[i];

@@ -13,6 +13,49 @@
 uint8_t run_linux_full_screen, linux_full_screen_pending;
 static uint8_t run_linux_quiet;
 
+static void run_linux_arguments(char **arguments, size_t argument_count, const char *missing_message,
+                                uint8_t full_screen, uint8_t quiet);
+
+enum { LOAD_OK, LOAD_MISSING, LOAD_SIZE, LOAD_MEMORY, LOAD_READ };
+
+/* Lê um arquivo para páginas seguidas. Em caso de erro, quem chama volta a memória
+ * ao ponto anterior (memory_reset_user). */
+static int load_executable(const char *name, uint64_t *first_page, uint32_t *size)
+{
+    enum { MAX_ELF_SIZE = 64u * 1024u * 1024u };
+    if (!ext4_read_start(name, size)) return LOAD_MISSING;
+    if (!*size || *size > MAX_ELF_SIZE) { ext4_read_end(); return LOAD_SIZE; }
+    uint64_t pages = (*size + 4095u) / 4096u;
+    for (uint64_t i = 0; i < pages; ++i) {
+        uint64_t page = memory_alloc_page();
+        if (!page || (i && page != *first_page + i * 4096u)) { ext4_read_end(); return LOAD_MEMORY; }
+        if (!i) *first_page = page;
+    }
+    uint8_t block[1024];
+    int ok = 1;
+    for (uint32_t offset = 0; ok && offset < *size; offset += sizeof(block)) {
+        ok = ext4_read_block(offset / sizeof(block), block);
+        uint32_t count = *size - offset < sizeof(block) ? *size - offset : sizeof(block);
+        uint8_t *destination = (uint8_t *)(uintptr_t)(*first_page + offset);
+        for (uint32_t i = 0; ok && i < count; ++i) destination[i] = block[i];
+    }
+    ext4_read_end();
+    return ok ? LOAD_OK : LOAD_READ;
+}
+
+int run_linux_program(const char *const *arguments, size_t argument_count)
+{
+    if (!linux_session_begin()) return -1;
+    uint64_t checkpoint = memory_checkpoint(), first_page = 0;
+    uint32_t size = 0;
+    int status = -1;
+    if (load_executable(arguments[0], &first_page, &size) == LOAD_OK)
+        status = linux_elf_run((const void *)(uintptr_t)first_page, size, arguments, argument_count);
+    memory_reset_user(checkpoint);
+    linux_session_end();
+    return status;
+}
+
 void run_linux_file(char *command_arguments, const char *missing_message)
 {
     uint8_t full_screen = run_linux_full_screen;
@@ -27,7 +70,6 @@ void run_linux_file(char *command_arguments, const char *missing_message)
         print("Feche o Firefox antes de iniciar outro executavel Linux.\n");
         return;
     }
-    enum { MAX_ELF_SIZE = 64u * 1024u * 1024u };
     char *arguments[16];
     size_t argument_count = 0;
     char *cursor = command_arguments;
@@ -40,46 +82,27 @@ void run_linux_file(char *command_arguments, const char *missing_message)
         print("Uso: run EXECUTAVEL [ARGUMENTOS...]\n");
         return;
     }
-    const char *name = arguments[0];
-    uint32_t size = 0;
-    uint64_t checkpoint = memory_checkpoint();
-    if (!ext4_read_start(name, &size)) {
-        print(missing_message);
+    /* Reservada antes de alocar: a memória é devolvida em pilha. */
+    if (!linux_session_begin()) {
+        print("Outro programa Linux esta em execucao (ou o pacman roda um script); aguarde.\n");
         return;
     }
-    if (!size || size > MAX_ELF_SIZE) {
-        ext4_read_end();
-        print("ELF vazio ou maior que o limite de 64 MiB.\n");
-        return;
-    }
-    uint64_t pages = (size + 4095u) / 4096u;
-    uint64_t first_page = 0;
-    for (uint64_t i = 0; i < pages; ++i) {
-        uint64_t page = memory_alloc_page();
-        if (!page || (i && page != first_page + i * 4096u)) {
-            ext4_read_end();
-            memory_reset_user(checkpoint);
-            print("Memoria insuficiente para carregar o executavel.\n");
-            return;
-        }
-        if (!i) first_page = page;
-    }
+    run_linux_arguments(arguments, argument_count, missing_message, full_screen, quiet);
+    linux_session_end();
+}
 
-    uint8_t block[1024];
-    uint32_t offset = 0;
-    int read_ok = 1;
-    for (uint32_t i = 0; offset < size; ++i) {
-        if (!ext4_read_block(i, block)) { read_ok = 0; break; }
-        uint32_t count = size - offset;
-        if (count > sizeof(block)) count = sizeof(block);
-        uint8_t *destination = (uint8_t *)(uintptr_t)(first_page + offset);
-        for (uint32_t j = 0; j < count; ++j) destination[j] = block[j];
-        offset += count;
-    }
-    ext4_read_end();
-    if (!read_ok) {
+static void run_linux_arguments(char **arguments, size_t argument_count, const char *missing_message,
+                                uint8_t full_screen, uint8_t quiet)
+{
+    uint64_t checkpoint = memory_checkpoint(), first_page = 0;
+    uint32_t size = 0;
+    int loaded = load_executable(arguments[0], &first_page, &size);
+    if (loaded != LOAD_OK) {
         memory_reset_user(checkpoint);
-        print("Erro ao ler executavel do ext4.\n");
+        print(loaded == LOAD_MISSING ? missing_message :
+              loaded == LOAD_SIZE ? "ELF vazio ou maior que o limite de 64 MiB.\n" :
+              loaded == LOAD_MEMORY ? "Memoria insuficiente para carregar o executavel.\n" :
+              "Erro ao ler executavel do ext4.\n");
         return;
     }
 

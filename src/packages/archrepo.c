@@ -1,11 +1,11 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "archrepo.h"
-#include "archpkg.h"
 #include "ext4.h"
 #include "net.h"
 #include "pacman.h"
 #include "syncdb.h"
+#include "transaction.h"
 
 #define JSON_CAPACITY 65536u
 
@@ -359,19 +359,15 @@ static int download_package(const package_metadata_t *metadata)
     return package_ready;
 }
 
-static int extract_and_register(const package_metadata_t *metadata, const char *name)
+/* Põe na transação o arquivo já baixado. */
+static int queue_package(const package_metadata_t *metadata, const char *name, int replace)
 {
     char archive_path[256];
     size_t n = append(archive_path, 0, sizeof(archive_path), "/var/cache/pacman/pkg/");
     n = append(archive_path, n, sizeof(archive_path), metadata->filename);
     if (n >= sizeof(archive_path)) { set_error(ARCHREPO_ERROR_CACHE); return 0; }
-    if (!archpkg_install_zstd(archive_path)) { set_error(ARCHREPO_ERROR_EXTRACT); return 0; }
-    char installed_name[64], version[96];
-    if (!archpkg_package_info(installed_name, sizeof(installed_name), version, sizeof(version)) ||
-        !same_text(installed_name, name)) { set_error(ARCHREPO_ERROR_PACKAGE_INFO); return 0; }
-    if (pacman_register_arch(installed_name, version) >= 0 && pacman_package_installed(installed_name) > 0)
-        return 1;
-    set_error(ARCHREPO_ERROR_REGISTER);
+    if (transaction_install(name, archive_path, replace)) return 1;
+    set_error(ARCHREPO_ERROR_DEPENDENCY);
     return 0;
 }
 
@@ -384,6 +380,42 @@ static int remember_request(const char *name)
     for (size_t i = 0; i <= name_length; ++i) requested_packages[requested_count][i] = name[i];
     ++requested_count;
     return 1;
+}
+
+/* O que os pacotes já resolvidos nesta transação fornecem: eles ainda não estão
+ * na base local. Nomes separados por zeros. */
+static char pending_provides[65536];
+static size_t pending_provides_size;
+
+static int pending_provider(const char *name)
+{
+    for (size_t at = 0; at < pending_provides_size;) {
+        if (same_text(pending_provides + at, name)) return 1;
+        while (pending_provides[at]) ++at;
+        ++at;
+    }
+    return 0;
+}
+
+/* Guarda a lista "provides" da ficha em response. */
+static void remember_provides(void)
+{
+    const char *array = json_key(response.data, "provides");
+    if (!array || *array != '[') return;
+    ++array;
+    for (;;) {
+        while (*array == ' ' || *array == ',' || *array == '\n') ++array;
+        char item[128], provided[64];
+        if (*array != '"' || !json_string(array, item, sizeof(item))) return;
+        ++array;
+        while (*array && *array != '"') { if (*array == '\\' && array[1]) ++array; ++array; }
+        if (*array == '"') ++array;
+        if (!copy_dependency_name(item, provided, sizeof(provided))) continue;
+        size_t length = 0;
+        while (provided[length]) ++length;
+        if (length + 1 > sizeof(pending_provides) - pending_provides_size) return;
+        for (size_t i = 0; i <= length; ++i) pending_provides[pending_provides_size++] = provided[i];
+    }
 }
 
 /* For packages installed before NAME.provides was recorded: a dependency that
@@ -566,6 +598,7 @@ static int install_one(const char *name, unsigned depth)
     int provided = pacman_provider(name, provider, sizeof(provider));
     if (provided > 0) return 1;
     if (provided < 0) { set_error(ARCHREPO_ERROR_PACKAGE_DATABASE); return 0; }
+    if (pending_provider(name)) return 1;
     int fresh = remember_request(name);
     if (fresh <= 0) return fresh == 0;
     if (report) report(name);
@@ -583,14 +616,21 @@ static int install_one(const char *name, unsigned depth)
         set_error(ARCHREPO_ERROR_METADATA);
         return 0;
     }
+    remember_provides();
     for (size_t i = 0; i < metadata.dependency_count; ++i)
         if (!install_one(metadata.dependencies[i], depth + 1)) { set_error(ARCHREPO_ERROR_DEPENDENCY); return 0; }
-    return download_package(&metadata) && extract_and_register(&metadata, name);
+    return download_package(&metadata) && queue_package(&metadata, name, 0);
 }
 
-int archrepo_install(const char *package_name, archrepo_log_fn log)
+void archrepo_begin(void)
 {
     requested_count = 0;
+    pending_provides_size = 0;
+    last_error = ARCHREPO_ERROR_NONE;
+}
+
+int archrepo_prepare(const char *package_name, archrepo_log_fn log)
+{
     last_error = ARCHREPO_ERROR_NONE;
     report = log;
     int result = install_one(package_name, 0);
@@ -638,27 +678,33 @@ int archrepo_check_updates(archrepo_update_t *updates, size_t capacity, archrepo
     return (int)found;
 }
 
-int archrepo_upgrade(const char *name, archrepo_log_fn log)
+static int prepare_upgrade(const char *name, const archrepo_update_t *updates, size_t count, unsigned depth)
 {
-    requested_count = 0;
+    if (!safe_component(name) || depth >= 16) { set_error(ARCHREPO_ERROR_PACKAGE_NAME); return 0; }
+    int fresh = remember_request(name);
+    if (fresh <= 0) return fresh == 0;
+    package_metadata_t metadata;
+    if (!fetch_metadata(name, &metadata)) { set_error(ARCHREPO_ERROR_METADATA); return 0; }
+    remember_provides();
+    for (size_t i = 0; i < metadata.dependency_count; ++i) {
+        const char *dependency = metadata.dependencies[i];
+        size_t u = 0;
+        while (u < count && !same_text(updates[u].name, dependency)) ++u;
+        if (!(u < count ? prepare_upgrade(dependency, updates, count, depth + 1) : install_one(dependency, 1))) {
+            set_error(ARCHREPO_ERROR_DEPENDENCY);
+            return 0;
+        }
+    }
+    if (report) report(name);
+    return download_package(&metadata) && queue_package(&metadata, name, 1);
+}
+
+int archrepo_prepare_upgrades(const archrepo_update_t *updates, size_t count, archrepo_log_fn log)
+{
     last_error = ARCHREPO_ERROR_NONE;
     report = log;
-    int ok = 0;
-    package_metadata_t metadata;
-    (void)remember_request(name);
-    if (!safe_component(name)) set_error(ARCHREPO_ERROR_PACKAGE_NAME);
-    else if (!fetch_metadata(name, &metadata)) set_error(ARCHREPO_ERROR_METADATA);
-    else {
-        ok = 1;
-        /* New dependencies first, then fetch before touching the installed files. */
-        for (size_t i = 0; ok && i < metadata.dependency_count; ++i)
-            if (!install_one(metadata.dependencies[i], 1)) { set_error(ARCHREPO_ERROR_DEPENDENCY); ok = 0; }
-        if (ok && log) log(name);
-        if (ok) ok = download_package(&metadata);
-        if (ok && !archpkg_remove_files(name)) { set_error(ARCHREPO_ERROR_REMOVE_OLD); ok = 0; }
-        if (ok && pacman_unregister(name) < 0) { set_error(ARCHREPO_ERROR_REGISTER); ok = 0; }
-        if (ok) ok = extract_and_register(&metadata, name);
-    }
+    int ok = 1;
+    for (size_t i = 0; ok && i < count; ++i) ok = prepare_upgrade(updates[i].name, updates, count, 0);
     if (!ok && last_error == ARCHREPO_ERROR_NONE) last_error = ARCHREPO_ERROR_DEPENDENCY;
     report = 0;
     return ok;

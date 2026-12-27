@@ -4,11 +4,14 @@
 #include "console.h"
 #include "fslock.h"
 #include "gui.h"
+#include "linux_compat.h"
+#include "linux_elf.h"
 #include "net.h"
 #include "pacman.h"
 #include "scheduler.h"
 #include "shell.h"
 #include "system.h"
+#include "transaction.h"
 #include "virtio_blk.h"
 
 /* pacman in the desktop runs in its own task (a "job") so the desktop keeps
@@ -39,7 +42,9 @@ void pacman_job_put(char c)
         if (pacman_job_slot < 0) return;
         /* Wait for the desktop to copy it; it may be waiting for our disk. */
         ext4_yield();
-        task_yield();
+        /* Dormir, e não só ceder a CPU: quem escreve pode ser a syscall de um
+         * script, e o desktop em outra CPU precisa do kernel lock. */
+        task_sleep_one_tick();
     }
     if (pacman_job_slot < 0) return;
     pacman_job_output[pacman_job_head % PACMAN_JOB_OUTPUT] = c;
@@ -83,6 +88,22 @@ void pacman_job_drain(void){
  }
 }
 
+extern int maios_poll_keyboard_interrupt(void);
+extern void maios_clear_keyboard_interrupt(void);
+
+static volatile uint8_t pacman_script_running;
+
+/* A primeira vez cancela downloads e o script em execução; as outras, só o script. */
+void pacman_job_interrupt(void)
+{
+    if (pacman_job_cancel && !pacman_script_running) return;
+    print(pacman_job_cancel ? "^C\n" : "^C (cancelando o pacman...)\n");
+    pacman_job_cancel = 1;
+    scheduler_critical_enter();
+    if (pacman_script_running) linux_tty_interrupt();
+    scheduler_critical_leave();
+}
+
 /* Detalhe do último erro de extração (archpkg), para -S e -U. */
 static void print_archpkg_error_detail(void)
 {
@@ -112,52 +133,84 @@ static void print_archpkg_error_detail(void)
     if (path && *path) { print(": "); print(path); }
 }
 
-static void report_arch_package_install(int extracted)
+/* pacman -U: as dependências não são resolvidas, só listadas. */
+static void print_declared_dependencies(void)
 {
-    if (!extracted) {
-        print("Falha ao extrair o pacote Arch (");
-        print_archpkg_error_detail();
-        print(").\n");
-        return;
-    }
-    char package_name[64], package_version[96];
-    if (!archpkg_package_info(package_name, sizeof(package_name),
-                              package_version, sizeof(package_version))) {
-        print("Arquivos extraidos, mas .PKGINFO nao foi encontrado.\n");
-        return;
-    }
-    int registered = pacman_register_arch(package_name, package_version);
-    if (registered == 1) {
-        print("Pacote Arch registrado: "); print(package_name); put_char(' ');
-        print(package_version); put_char('\n');
-    } else if (registered == 0) {
-        print("Arquivos extraidos; pacote ja constava na base: "); print(package_name); put_char('\n');
-    } else {
-        print("Arquivos extraidos, mas falhou o registro de "); print(package_name); put_char('\n');
-    }
     size_t dependency_count = archpkg_dependency_count();
-    if (dependency_count) {
-        print("Dependencias declaradas no .PKGINFO:\n");
-        for (size_t i = 0; i < dependency_count; ++i) {
-            char dependency[96], package[64];
-            if (!archpkg_dependency(i, dependency, sizeof(dependency))) continue;
-            print("  "); print(dependency);
-            size_t n = 0;
-            while (dependency[n] && dependency[n] != '=' && dependency[n] != '<' &&
-                   dependency[n] != '>' && dependency[n] != ' ') ++n;
-            int soname = 0;
-            for (size_t j = 0; j + 2 < n; ++j)
-                if (dependency[j] == '.' && dependency[j + 1] == 's' && dependency[j + 2] == 'o') soname = 1;
-            if (!soname && n && n < sizeof(package)) {
-                for (size_t j = 0; j < n; ++j) package[j] = dependency[j];
-                package[n] = 0;
-                int installed = pacman_package_installed(package);
-                if (installed == 0) print(" (nao instalado)");
-                else if (installed < 0) print(" (estado desconhecido)");
-            }
-            put_char('\n');
+    if (dependency_count) print("Dependencias declaradas no .PKGINFO:\n");
+    for (size_t i = 0; i < dependency_count; ++i) {
+        char dependency[96], package[64];
+        if (!archpkg_dependency(i, dependency, sizeof(dependency))) continue;
+        print("  "); print(dependency);
+        size_t n = 0;
+        while (dependency[n] && dependency[n] != '=' && dependency[n] != '<' &&
+               dependency[n] != '>' && dependency[n] != ' ') ++n;
+        int soname = 0;
+        for (size_t j = 0; j + 2 < n; ++j)
+            if (dependency[j] == '.' && dependency[j + 1] == 's' && dependency[j + 2] == 'o') soname = 1;
+        if (!soname && n && n < sizeof(package)) {
+            for (size_t j = 0; j < n; ++j) package[j] = dependency[j];
+            package[n] = 0;
+            int installed = pacman_package_installed(package);
+            if (installed == 0) print(" (nao instalado)");
+            else if (installed < 0) print(" (estado desconhecido)");
         }
+        put_char('\n');
     }
+}
+
+static uint8_t pacman_list_dependencies;
+
+static void report_package_start(const char *name, int removing, size_t position, size_t total)
+{
+    put_char('('); print_u32((uint32_t)position); put_char('/'); print_u32((uint32_t)total); print(") ");
+    print(removing ? "removendo " : "instalando "); print(name); print("...\n");
+}
+
+static void report_package_installed(const char *name, const char *version)
+{
+    print("Pacote instalado: "); print(name); put_char(' '); print(version); put_char('\n');
+    if (pacman_list_dependencies) print_declared_dependencies();
+}
+
+/* Reserva a sessão Linux, esperando o programa que a estiver usando. */
+static int wait_linux_session(void)
+{
+    int told = 0;
+    while (background_ssh_running || gui_firefox_pending || !linux_session_begin()) {
+        if (!told) print(":: Esperando outro programa Linux terminar para rodar o script (Ctrl+C pula)...\n");
+        told = 1;
+        if (maios_poll_keyboard_interrupt()) {
+            if (!pacman_job_current()) maios_clear_keyboard_interrupt();
+            return 0;
+        }
+        task_sleep_one_tick();
+    }
+    return 1;
+}
+
+/* Os scripts da transação. No desktop a saída vai para o terminal do pacman, e o
+ * teclado e a tela continuam com o desktop. */
+static int run_transaction_script(const char *path)
+{
+    static const char shell[] = "/usr/bin/bash";
+    uint32_t inode;
+    if (!ext4_inode_number(shell, &inode)) {
+        print("aviso: script nao executado: falta o pacote bash\n");
+        return -1;
+    }
+    if (!wait_linux_session()) { print("aviso: script nao executado\n"); return -1; }
+    const char *arguments[] = {shell, path};
+    int job = pacman_job_current();
+    if (job) linux_console_capture = pacman_job_put;
+    pacman_script_running = 1;
+    int status = run_linux_program(arguments, 2);
+    pacman_script_running = 0;
+    if (job) linux_console_capture = 0;
+    else if (cursor_x) put_char('\n');
+    linux_session_end();
+    if (status < 0) print("erro: nao foi possivel executar /usr/bin/bash\n");
+    return status;
 }
 
 static void report_arch_download(const char *package_name)
@@ -206,32 +259,52 @@ static void report_arch_install_error(void)
         }
     }
     else if (error == ARCHREPO_ERROR_DOWNLOAD) print("download do arquivo do repositorio");
-    else if (error == ARCHREPO_ERROR_EXTRACT) {
-        print("extracao do pacote tar.zst (");
-        print_archpkg_error_detail();
-        put_char(')');
-    }
-    else if (error == ARCHREPO_ERROR_PACKAGE_INFO) print("leitura dos metadados .PKGINFO");
-    else if (error == ARCHREPO_ERROR_REGISTER) print("registro do pacote na base local");
-    else if (error == ARCHREPO_ERROR_REMOVE_OLD) print("remocao dos arquivos da versao anterior");
     else print("desconhecida");
     put_char('.');put_char('\n');
 }
 
-static int install_package_archive(const char *archive)
+/* Os scripts precisam da sessão Linux. A tarefa do desktop pode esperar por ela;
+ * no modo texto não haveria como digitar ssh-stop enquanto isso. */
+static int pacman_scripts_blocked(void)
 {
-    size_t archive_length = 0;
-    while (archive[archive_length]) ++archive_length;
-    if (archive_length >= 12 && streq(archive + archive_length - 12, ".pkg.tar.zst")) {
-        int result = archpkg_install_zstd(archive);
-        report_arch_package_install(result);
-        return result;
+    if (pacman_job_current() || !background_ssh_running) return 0;
+    print("Use ssh-stop antes: os scripts dos pacotes nao rodam junto com o servidor SSH.\n");
+    return 1;
+}
+
+/* Executa a transação preparada e relata a falha. */
+static int pacman_commit(void)
+{
+    if (pacman_scripts_blocked()) return 0;
+    archpkg_set_progress_callback(report_arch_extract_progress);
+    int ok = transaction_commit();
+    archpkg_set_progress_callback(0);
+    if (ok) return 1;
+    int error = transaction_last_error();
+    print("erro: falha na transacao: ");
+    if (error == TRANSACTION_ERROR_HOOK) print("um hook a cancelou; nada foi alterado");
+    else {
+        print(transaction_failed_package()); print(": ");
+        if (error == TRANSACTION_ERROR_EXTRACT) {
+            print("extracao do pacote ("); print_archpkg_error_detail(); put_char(')');
+        }
+        else if (error == TRANSACTION_ERROR_PACKAGE_INFO) print("leitura dos metadados .PKGINFO");
+        else if (error == TRANSACTION_ERROR_REGISTER) print("registro do pacote na base local");
+        else if (error == TRANSACTION_ERROR_REMOVE_OLD) print("remocao dos arquivos da versao anterior");
+        else print("remocao do pacote");
     }
-    if (archive_length >= 8 && streq(archive + archive_length - 8, ".pkg.tar")) {
-        int result = archpkg_install_tar(archive);
-        report_arch_package_install(result);
-        return result;
-    }
+    put_char('\n');
+    return 0;
+}
+
+static int ends_with(const char *text, const char *suffix)
+{
+    size_t length = str_length(text), end = str_length(suffix);
+    return length >= end && streq(text + length - end, suffix);
+}
+
+static int install_maios_package(const char *archive)
+{
     int result = pacman_install_local(archive);
     if (result == 1) print("Pacote maiOS instalado e registrado na base local.\n");
     else if (result == -2) print("O pacote ja esta instalado.\n");
@@ -240,12 +313,29 @@ static int install_package_archive(const char *archive)
     return result == 1;
 }
 
+static void install_package_archives(char **archives, size_t count)
+{
+    for (size_t i = 0; i < count; ++i) {
+        if (!ends_with(archives[i], ".pkg.tar.zst") && !ends_with(archives[i], ".pkg.tar")) {
+            if (!install_maios_package(archives[i])) return;
+        } else if (!transaction_install(0, archives[i], 0)) {
+            print("Caminho longo demais ou pacotes demais.\n");
+            return;
+        }
+    }
+    if (!transaction_count()) return;
+    pacman_list_dependencies = 1;
+    (void)pacman_commit();
+    pacman_list_dependencies = 0;
+}
+
 static void pacman_usage(void)
 {
     print("Uso: pacman OPERACAO [ALVOS...]\n"
           "  -Q [NOME] | -Qq | -Qi NOME | -Ql NOME | -Qo CAMINHO | -Qu\n"
           "  -S NOME... | -Ss TERMO... | -Si NOME... | -Sy | -Syu | -Su | -Sc | -Scc\n"
-          "  -U ARQUIVO... | -R NOME... | -Rdd NOME... | -V\n");
+          "  -U ARQUIVO... | -R NOME... | -Rdd NOME... | -V\n"
+          "  --noscriptlet: nao roda os scripts .INSTALL dos pacotes\n");
 }
 
 static void pacman_query_missing(const char *name)
@@ -265,7 +355,8 @@ static void pacman_print_size(uint32_t bytes)
     print_u32(tenths / 10u); put_char(','); print_u32(tenths % 10u); print(" MiB");
 }
 
-static void pacman_upgrade_system(int list_only)
+/* Com list_only só mostra; senão põe as atualizações na transação. 0 se falhou. */
+static int pacman_upgrade_system(int list_only)
 {
     static archrepo_update_t updates[128];
     if (!list_only) print(":: Iniciando atualizacao completa do sistema...\n");
@@ -276,9 +367,9 @@ static void pacman_upgrade_system(int list_only)
     if (count < 0) {
         if (net_https_last_error() != NET_HTTPS_ERROR_NONE) print_https_failure();
         report_arch_install_error();
-        return;
+        return 0;
     }
-    if (count == 0) { print(list_only ? "Nenhuma atualizacao disponivel.\n" : " nada para fazer\n"); return; }
+    if (count == 0) { print(list_only ? "Nenhuma atualizacao disponivel.\n" : " nada para fazer\n"); return 1; }
     size_t shown = (size_t)count < sizeof(updates) / sizeof(updates[0]) ?
                    (size_t)count : sizeof(updates) / sizeof(updates[0]);
     uint32_t total = 0;
@@ -287,24 +378,14 @@ static void pacman_upgrade_system(int list_only)
         print(" -> "); print(updates[i].remote_version); put_char('\n');
         total += updates[i].download_size;
     }
-    if (list_only) return;
+    if (list_only) return 1;
     print("Pacotes ("); print_u32((uint32_t)count); print(")  Tamanho total do download: ");
     pacman_print_size(total); put_char('\n');
-    unsigned upgraded = 0;
-    for (size_t i = 0; i < shown; ++i) {
-        print(":: Atualizando "); print(updates[i].name); put_char('\n');
-        archpkg_set_progress_callback(report_arch_extract_progress);
-        int ok = archrepo_upgrade(updates[i].name, report_arch_download);
-        archpkg_set_progress_callback(0);
-        if (!ok) {
-            if (net_https_last_error() != NET_HTTPS_ERROR_NONE) print_https_failure();
-            report_arch_install_error();
-            print("Falha ao atualizar "); print(updates[i].name); print("; atualizacao interrompida.\n");
-            break;
-        }
-        ++upgraded;
-    }
-    print_u32(upgraded); print(" de "); print_u32((uint32_t)count); print(" pacotes atualizados.\n");
+    if (archrepo_prepare_upgrades(updates, shown, report_arch_download)) return 1;
+    if (net_https_last_error() != NET_HTTPS_ERROR_NONE) print_https_failure();
+    report_arch_install_error();
+    print("Falha ao baixar as atualizacoes; nada foi alterado.\n");
+    return 0;
 }
 
 typedef struct {
@@ -371,11 +452,11 @@ static int pacman_remove_targets(char **targets, size_t count, int check_depende
         if (blocking) { print("Use pacman -Rdd para remover mesmo assim.\n"); return 0; }
     }
     for (size_t t = 0; t < count; ++t) {
-        int result = pacman_remove(targets[t]);
-        if (result == 1) { print("removendo "); print(targets[t]); print("...\n"); }
-        else { print("Falha ao remover o pacote "); print(targets[t]); put_char('\n'); return 0; }
+        int repeated = 0;
+        for (size_t o = 0; o < t; ++o) if (streq(targets[o], targets[t])) repeated = 1;
+        if (!repeated) (void)transaction_remove(targets[t]);
     }
-    return 1;
+    return pacman_commit();
 }
 
 static void pacman_command(char *arguments)
@@ -384,8 +465,10 @@ static void pacman_command(char *arguments)
     char *operation = next_argument(&cursor);
     char *targets[32];
     size_t target_count = 0;
+    int skip_scriptlets = 0;
     for (char *argument = next_argument(&cursor); argument; argument = next_argument(&cursor)) {
         if (streq(argument, "--noconfirm") || streq(argument, "--needed")) continue;
+        if (streq(argument, "--noscriptlet")) { skip_scriptlets = 1; continue; }
         if (target_count == sizeof(targets) / sizeof(targets[0])) { print("Alvos demais.\n"); return; }
         targets[target_count++] = argument;
     }
@@ -396,6 +479,9 @@ static void pacman_command(char *arguments)
     }
     if (operation[0] == '-' && operation[1] == 's') operation[1] = 'S';
     if (!disk_ready) { print("Disco indisponivel.\n"); return; }
+    const transaction_ui_t interface = { print, run_transaction_script, report_package_start,
+                                         report_package_installed, skip_scriptlets };
+    transaction_begin(&interface);
 
     if (streq(operation, "-Q") || streq(operation, "-Qq")) {
         int quiet = streq(operation, "-Qq");
@@ -436,8 +522,7 @@ static void pacman_command(char *arguments)
         (void)pacman_remove_targets(targets, target_count, streq(operation, "-R"));
     } else if (streq(operation, "-U")) {
         if (!target_count) { print("Uso: pacman -U ARQUIVO...\n"); return; }
-        for (size_t i = 0; i < target_count; ++i)
-            if (!install_package_archive(targets[i])) break;
+        install_package_archives(targets, target_count);
     } else if (streq(operation, "-Sc") || streq(operation, "-Scc")) {
         unsigned kept = 0;
         int removed = pacman_clean_cache(streq(operation, "-Scc"), &kept);
@@ -447,7 +532,7 @@ static void pacman_command(char *arguments)
         put_char('\n');
     } else if (streq(operation, "-Qu") || (operation[1] == 'S' && operation[0] == '-')) {
         if (!network_stack_ready) { print("Rede indisponivel; use pacman -U com arquivos locais.\n"); return; }
-        if (streq(operation, "-Qu")) { pacman_upgrade_system(1); return; }
+        if (streq(operation, "-Qu")) { (void)pacman_upgrade_system(1); return; }
         const char *flags = operation + 2;
         int search = 0, info = 0, refresh = 0, upgrade = 0;
         for (; *flags; ++flags) {
@@ -487,9 +572,12 @@ static void pacman_command(char *arguments)
         }
         if (refresh)
             print(":: As bases core/extra sao consultadas em archlinux.org a cada operacao; nada para sincronizar.\n");
-        if (upgrade) pacman_upgrade_system(0);
+        if ((upgrade || target_count) && pacman_scripts_blocked()) return;
+        archrepo_begin();
+        if (upgrade && !pacman_upgrade_system(0)) return;
         if (!target_count) {
             if (!refresh && !upgrade) print("Uso: pacman -S PACOTE [PACOTE ...]\n");
+            if (transaction_count()) (void)pacman_commit();
             return;
         }
         for (size_t i = 0; i < target_count; ++i) {
@@ -501,21 +589,16 @@ static void pacman_command(char *arguments)
                 print(" ja esta instalado -- ignorando (use pacman -Syu para atualizar)\n");
                 continue;
             }
-            archpkg_set_progress_callback(report_arch_extract_progress);
-            int installed = archrepo_install(name, report_arch_download);
-            archpkg_set_progress_callback(0);
-            if (!installed) {
+            if (!archrepo_prepare(name, report_arch_download)) {
                 if (archrepo_last_error() != ARCHREPO_ERROR_CACHE &&
                     net_https_last_error() != NET_HTTPS_ERROR_NONE) print_https_failure();
                 report_arch_install_error();
-                print("Falha ao baixar, resolver dependencias ou instalar: ");
-                print(name); put_char('\n');
-                break;
-            }
-            if (pacman_installed_version(name, version, sizeof(version)) == 1) {
-                print("Pacote instalado: "); print(name); put_char(' '); print(version); put_char('\n');
+                print("Falha ao baixar ou resolver dependencias: ");
+                print(name); print("; nada foi instalado.\n");
+                return;
             }
         }
+        if (transaction_count()) (void)pacman_commit();
     } else {
         print("Opcao invalida: "); print(operation); put_char('\n');
         pacman_usage();

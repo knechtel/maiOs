@@ -2,6 +2,7 @@
 #include "console.h"
 #include "desktop_theme.h"
 #include "gui.h"
+#include "linux_elf.h"
 #include "klock.h"
 #include "memory.h"
 #include "net.h"
@@ -222,6 +223,11 @@ void gui_netsurf_launch(void)
         print("Use ssh-stop antes de abrir o NetSurf.\n");
         return;
     }
+    if (!linux_session_begin()) {
+        print("Outro programa Linux esta em execucao; aguarde ele terminar.\n");
+        return;
+    }
+    linux_session_end();
     char invocation[] = "/apps/netsurf/bin/nsfb -f maios -w 640 -h 400 file:///apps/netsurf/share/netsurf/google-search.html";
     gui_cursor_restore();
     gui_fill_physical(0,0,(int)gui_width,(int)gui_height,0x00241c23);
@@ -327,6 +333,11 @@ void gui_firefox_launch(void)
         print("Use ssh-stop antes de abrir o Firefox.\n");
         return;
     }
+    if (!linux_session_begin()) {
+        print("Outro programa Linux esta em execucao; aguarde ele terminar.\n");
+        return;
+    }
+    linux_session_end();
     gui_cursor_restore();
     gui_fill_physical(0,0,(int)gui_width,(int)gui_height,0x00241c23);
     gui_browser_frame_width = MAIOS_FIREFOX_WIDTH;

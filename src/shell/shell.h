@@ -55,6 +55,7 @@ void pacman_job_put(char c);
 int pacman_job_owns(int slot);
 void pacman_job_detach(void);
 void pacman_job_drain(void);
+void pacman_job_interrupt(void); /* Ctrl+C no terminal dele */
 
 /* cmd_https.c */
 void print_https_failure(void);
@@ -73,6 +74,8 @@ int create_directory(const char *name);
 extern uint8_t run_linux_full_screen, linux_full_screen_pending;
 void run_linux_file(char *command_arguments, const char *missing_message);
 int run_from_path(const char *command);
+/* Sem mensagens: o código de saída, ou -1 se não pôde executar. */
+int run_linux_program(const char *const *arguments, size_t argument_count);
 
 /* cmd_system.c */
 int sync_and_hold_disk(void);

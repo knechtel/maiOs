@@ -126,6 +126,7 @@ KERNEL_OBJECTS = \
     $(OBJ_DIR)/linux/linux_memfd.o $(OBJ_DIR)/linux/linux_tmpfs.o $(OBJ_DIR)/linux/linux_elf.o \
     $(OBJ_DIR)/linux/linux_fs.o $(OBJ_DIR)/linux/linux_signal.o $(OBJ_DIR)/linux/linux_job.o $(OBJ_DIR)/linux/linux_object.o \
     $(OBJ_DIR)/packages/archpkg.o $(OBJ_DIR)/packages/archrepo.o $(OBJ_DIR)/packages/pacman.o \
+    $(OBJ_DIR)/packages/transaction.o \
     $(OBJ_DIR)/packages/gitpack.o $(OBJ_DIR)/packages/syncdb.o \
     $(OBJ_DIR)/ui/terminal_auth.o $(OBJ_DIR)/ui/login_screen.o $(OBJ_DIR)/ui/desktop_theme.o \
     $(OBJ_DIR)/fs/ext4.o $(OBJ_DIR)/fs/virtio_blk.o \

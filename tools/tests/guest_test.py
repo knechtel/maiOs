@@ -16,6 +16,8 @@ import sys
 import tempfile
 import time
 
+import guest_pacman
+
 PASSWORD = "senha-de-teste-1234"
 CPUS = os.environ.get("GUEST_TEST_CPUS", "4")
 
@@ -120,6 +122,8 @@ def scenario(guest):
     failed |= result.group(1) != b"0"
     guest.expect("maiOs:.*# ")
 
+    failed |= guest_pacman.scenario(guest)
+
     # Conexões de fora: várias abertas ao mesmo tempo num servidor Linux.
     guest.send("run network servidor 9000\n")
     guest.expect("SERVIDOR pronto")
@@ -203,6 +207,7 @@ def main():
                               (events, "events")):
             subprocess.run(["debugfs", "-w", "-R", f"write {program} {name}", disk],
                            check=True, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        guest_pacman.prepare(disk, work)
         guest = Guest(iso, disk, work)
         try:
             failed = scenario(guest)

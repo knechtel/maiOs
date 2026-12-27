@@ -109,15 +109,35 @@ sonames como `libisl.so`) é procurado no banco do repositório: o pacman baixa
 `core.db`/`extra.db` e grava em `/var/lib/pacman/sync/REPO.provides` qual pacote
 fornece cada nome, refazendo o índice no máximo uma vez por boot quando um nome
 não aparece nele. Metapacotes sem arquivos (`ca-certificates`) também instalam.
-Dono, modo e data dos arquivos vêm do pacote. Assinaturas PGP, scripts `.INSTALL`, dependências opcionais,
+Dono, modo e data dos arquivos vêm do pacote. Assinaturas PGP, dependências opcionais,
 `conflicts` e o motivo de instalação (explícito ou dependência, usado
 por `-Rs`/`-Qdt`) ainda não são tratados.
+
+Cada comando é uma transação: tudo é resolvido e baixado antes de mexer nos
+arquivos, e uma falha até ali não altera nada. Os scripts `.INSTALL` dos pacotes
+(`pre_install`, `post_upgrade`, `pre_remove`...) e os hooks de
+`/usr/share/libalpm/hooks` e `/etc/pacman.d/hooks` rodam na mesma ordem do Arch:
+
+- Quem os executa é o `/usr/bin/bash` do disco; sem o pacote `bash`, são pulados
+  com um aviso. O `.INSTALL` fica em `/var/lib/pacman/NOME.install` para a remoção.
+- Um script que falha é relatado e a transação continua; só um hook de
+  pré-transação com `AbortOnFail` a cancela. `--noscriptlet` não roda os `.INSTALL`.
+- Um hook em `/etc/pacman.d/hooks` substitui o de mesmo nome, e um link para
+  `/dev/null` o desliga.
+- `vercmp`, que os scripts usam, existe dentro deles mesmo sem o pacote `pacman`.
+  Os que chamam o `systemctl` falham sem maiores efeitos: não há systemd.
+- Só roda um programa Linux por vez. No desktop, o pacman espera o que estiver
+  aberto (Firefox, `ssh-server`) terminar, ou Ctrl+C para pular o script; durante um
+  script, outros programas Linux pedem para aguardar. No modo texto, use `ssh-stop`
+  antes.
+- Pacotes instalados antes desta versão não têm o `.INSTALL` guardado, e os hooks
+  deles só rodam na próxima atualização.
 
 No desktop, o `pacman` roda numa tarefa própria: o mouse, as janelas e os outros
 terminais seguem funcionando durante downloads e extrações. A saída aparece no
 terminal que iniciou o comando (acumulada enquanto ele não está em foco), e esse
-terminal só aceita Ctrl+C, que cancela o download em andamento, até o pacman
-terminar. Fechar esse terminal também cancela o download e descarta a saída.
+terminal só aceita Ctrl+C, que cancela o download ou o script em andamento, até o
+pacman terminar. Fechar esse terminal também cancela o download e descarta a saída.
 Só um `pacman` roda por vez, e enquanto ele usa a rede outros comandos de rede
 (`curl` etc.) respondem que a rede está ocupada. Para isso o pacman tem diretório
 atual próprio no ext4, e as leituras e gravações longas emprestam o lock do
@@ -177,11 +197,11 @@ como `puma`.
 
 ```
 pacman -S gcc make git perl sed gawk grep diffutils tar gzip
-run /usr/bin/update-ca-trust
 ```
 
-O segundo comando gera os certificados que `git`, `curl` e `gem` usam no HTTPS:
-no Arch quem o executa é um hook do pacman, que o maiOS não tem. Com isso foram
+Os certificados que `git`, `curl` e `gem` usam no HTTPS são gerados por um hook do
+`ca-certificates-utils`; se ele foi instalado por uma versão antiga do maiOS, rode
+`run /usr/bin/update-ca-trust` uma vez. Com isso foram
 testados `./configure`, `make` e `make install` do GNU hello 2.12.1, um
 repositório git (commit, merge, `gc`, `fsck` e `clone` por HTTPS) e o
 `bundle install` do `puma`. O `make -jN` divide as tarefas entre os `make`
@@ -551,7 +571,7 @@ os kernels `build/kernel-cpython.elf` e `build/kernel-pvh.elf` e a ISO `build/ma
 ```sh
 make test       # testes em C e Python que rodam no hospedeiro
 make boot-test  # gera a ISO, sobe no QEMU com um disco vazio e confere a serial
-make guest-test # sinais, jobs, scripts, arquivos, FIFO, inotify e rede, dentro do maiOS no QEMU
+make guest-test # sinais, jobs, scripts, arquivos, FIFO, inotify, rede e pacman, dentro do maiOS no QEMU
 ```
 
 O GitHub Actions (`.github/workflows/ci.yml`) roda os três a cada push na

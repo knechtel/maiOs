@@ -298,7 +298,7 @@ static void console_watcher(void *argument)
 void maios_linux_console_process_active(int active)
 {
     static uint8_t watcher_started;
-    if (maios_background_ssh_context()) return;
+    if (maios_background_ssh_context() || linux_console_capture) return;
     linux_process_active = active != 0;
     if (active) {
         if (!watcher_started) watcher_started = task_create(console_watcher, 0) >= 0;
@@ -344,7 +344,7 @@ static int console_next_key(int wait)
 
 int maios_linux_console_read_char(void)
 {
-    if (maios_background_ssh_context()) return 0;
+    if (maios_background_ssh_context() || linux_console_capture) return 0;
     if (console_reply_offset < console_reply_length)
         return (unsigned char)console_reply[console_reply_offset++];
     if (console_sequence_offset < console_sequence_length)
@@ -386,7 +386,7 @@ int maios_linux_console_read_char(void)
 
 int maios_linux_console_input_ready(void)
 {
-    if (maios_background_ssh_context()) return 0;
+    if (maios_background_ssh_context() || linux_console_capture) return 0;
     if (console_reply_offset < console_reply_length ||
         console_sequence_offset < console_sequence_length || console_key >= 0) return 1;
     console_key = console_next_key(0);
@@ -395,7 +395,7 @@ int maios_linux_console_input_ready(void)
 
 void maios_linux_console_size(unsigned short *rows, unsigned short *cols)
 {
-    int ssh = maios_background_ssh_context();
+    int ssh = maios_background_ssh_context() || linux_console_capture;
     *rows = ssh ? 25 : (unsigned short)term_rows;
     *cols = ssh ? 80 : (unsigned short)term_cols;
 }

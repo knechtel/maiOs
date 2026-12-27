@@ -249,9 +249,11 @@ static int load_interpreter(const char *path, uint64_t *image_page,
         while (path[n] && linux_loaders[i][n] && path[n] == linux_loaders[i][n]) ++n;
         if (!path[n] && !linux_loaders[i][n]) { use_maios_loader = 1; break; }
     }
-    const char *load_path = use_maios_loader ? maios_loader : path;
-    if (!ext4_read_start(load_path, image_size) || !*image_size ||
-        *image_size > MAX_ELF_IMAGE) {
+    /* O LD_LIBRARY_PATH inicial põe a libc de /apps antes da de /usr/lib, e o
+     * loader precisa ser o dela. Sem /apps, vale o que o programa pede. */
+    if (!(use_maios_loader && ext4_read_start(maios_loader, image_size)) &&
+        !ext4_read_start(path, image_size)) return 0;
+    if (!*image_size || *image_size > MAX_ELF_IMAGE) {
         ext4_read_end();
         return 0;
     }
@@ -280,9 +282,29 @@ static uint64_t push_user_string(uint64_t *stack, const char *text, size_t lengt
     return *stack;
 }
 
+static unsigned int session_owner, session_depth;
+
+int linux_session_begin(void)
+{
+    scheduler_critical_enter();
+    unsigned int task = task_current_id();
+    int ok = !session_depth || session_owner == task;
+    if (ok) { session_owner = task; ++session_depth; }
+    scheduler_critical_leave();
+    return ok;
+}
+
+void linux_session_end(void)
+{
+    scheduler_critical_enter();
+    if (session_depth && session_owner == task_current_id()) --session_depth;
+    scheduler_critical_leave();
+}
+
 int linux_elf_run(const void *image, size_t image_size,
                   const char *const arguments[], size_t argument_count)
 {
+    if (!linux_session_begin()) return -1;
     /* O fs lock protege exec_image (executável e interpretador) durante a
      * carga; é solto antes de descer para o modo usuário, senão ficaria preso
      * enquanto o programa roda. */
@@ -439,6 +461,7 @@ done:
             memory_destroy_address_space(final_address_space);
     }
     memory_reset_user(checkpoint);
+    linux_session_end();
     return result;
 }
 

@@ -717,6 +717,34 @@ int pacman_list_files(const char *name, pacman_write_fn write)
     return result < 0 ? -1 : 1;
 }
 
+typedef struct {
+    void (*visit)(const char *path, void *context);
+    void *context;
+} visit_files_t;
+
+static int visit_files_line(const char *line, void *context)
+{
+    const visit_files_t *files = context;
+    if (!line[0] || line[1] != ' ') return 1;
+    char path[320];
+    size_t n = 0;
+    while (line[2 + n] && n + 2 < sizeof(path)) { path[n] = line[2 + n]; ++n; }
+    if (line[0] == 'd') path[n++] = '/';
+    path[n] = 0;
+    files->visit(path, files->context);
+    return 1;
+}
+
+int pacman_visit_files(const char *name, void (*visit)(const char *path, void *context), void *context)
+{
+    char original[1100];
+    visit_files_t files = { visit, context };
+    if (!valid_component(name) || !open_db(original, sizeof(original))) return -1;
+    int result = for_each_line(name, ".files", visit_files_line, &files);
+    close_db(original);
+    return result;
+}
+
 /* Lexically turns PATH into "a/b/c" relative to /, using the current directory. */
 static int normalize_path(const char *path, char *output, size_t capacity)
 {

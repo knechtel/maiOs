@@ -484,7 +484,7 @@ void win_desktop(void){
     gui_cursor_restore();gui_draw(menu,window);
    }
    else if(gui_terminal_active&&pacman_job_owns(gui_terminal_current)){
-    if(key==3&&!pacman_job_cancel){pacman_job_cancel=1;print("^C (cancelando o pacman...)\n");}
+    if(key==3)pacman_job_interrupt();
    }
    else if(gui_terminal_active){
     if(key=='\n'){

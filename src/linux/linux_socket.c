@@ -60,7 +60,7 @@
 #define ETIMEDOUT 110
 #define ESHUTDOWN 108
 
-extern void maios_linux_console_write(const char *text, size_t length);
+extern void maios_debug_write(const char *text, size_t length);
 static unsigned int socket_eagain_trace_count;
 static unsigned int socket_path_trace_count;
 static unsigned int socket_listener_trace_count;
@@ -72,27 +72,27 @@ static void trace_local_data(const char *action, uint64_t fd, uint64_t count,
     if (socket_data_trace_count >= 20) return;
     size_t length = 0;
     while (action[length]) ++length;
-    maios_linux_console_write("maiOS Linux socket: ", 20);
-    maios_linux_console_write(action, length);
-    maios_linux_console_write(" fd=0x", 6);
+    maios_debug_write("maiOS Linux socket: ", 20);
+    maios_debug_write(action, length);
+    maios_debug_write(" fd=0x", 6);
     static const char digits[] = "0123456789abcdef";
     char value[16];
     for (unsigned int i = 0; i < 16; ++i)
         value[15u - i] = digits[(fd >> (i * 4u)) & 0xfu];
-    maios_linux_console_write(value, sizeof(value));
-    maios_linux_console_write(" bytes=0x", 9);
+    maios_debug_write(value, sizeof(value));
+    maios_debug_write(" bytes=0x", 9);
     for (unsigned int i = 0; i < 16; ++i)
         value[15u - i] = digits[(count >> (i * 4u)) & 0xfu];
-    maios_linux_console_write(value, sizeof(value));
+    maios_debug_write(value, sizeof(value));
     if (preview) {
-        maios_linux_console_write(" data=", 6);
+        maios_debug_write(" data=", 6);
         unsigned int preview_length = count < 12 ? (unsigned int)count : 12;
         for (unsigned int i = 0; i < preview_length; ++i) {
             char byte[2] = { digits[preview[i] >> 4], digits[preview[i] & 0xfu] };
-            maios_linux_console_write(byte, sizeof(byte));
+            maios_debug_write(byte, sizeof(byte));
         }
     }
-    maios_linux_console_write("\n", 1);
+    maios_debug_write("\n", 1);
     ++socket_data_trace_count;
 }
 
@@ -102,11 +102,11 @@ static void trace_local_path(const char *action, const char *path)
     size_t action_length = 0, path_length = 0;
     while (action[action_length]) ++action_length;
     while (path[path_length]) ++path_length;
-    maios_linux_console_write("maiOS Linux socket: ", 20);
-    maios_linux_console_write(action, action_length);
-    maios_linux_console_write(" ", 1);
-    maios_linux_console_write(path, path_length);
-    maios_linux_console_write("\n", 1);
+    maios_debug_write("maiOS Linux socket: ", 20);
+    maios_debug_write(action, action_length);
+    maios_debug_write(" ", 1);
+    maios_debug_write(path, path_length);
+    maios_debug_write("\n", 1);
     ++socket_path_trace_count;
 }
 
@@ -115,9 +115,9 @@ static void trace_local_eagain(const char *where)
     if (socket_eagain_trace_count >= 16) return;
     size_t length = 0;
     while (where[length]) ++length;
-    maios_linux_console_write("maiOS Linux socket: ", 20);
-    maios_linux_console_write(where, length);
-    maios_linux_console_write(" returned EAGAIN\n", 17);
+    maios_debug_write("maiOS Linux socket: ", 20);
+    maios_debug_write(where, length);
+    maios_debug_write(" returned EAGAIN\n", 17);
     ++socket_eagain_trace_count;
 }
 

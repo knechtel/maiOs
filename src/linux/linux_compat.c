@@ -123,6 +123,7 @@ extern int maios_linux_console_input_ready(void);
 extern void maios_linux_console_write(const char *, size_t);
 extern void maios_linux_console_unread(const uint8_t *text, size_t length);
 extern int maios_background_ssh_context(void);
+extern void (*volatile linux_console_capture)(char c);
 
 /* Teclas já lidas do teclado que nenhum programa consumiu ainda. Ler antes de
  * alguém pedir é o que permite achar um Ctrl+C digitado enquanto o programa
@@ -162,6 +163,12 @@ void linux_tty_poll(void)
     }
 }
 
+void linux_tty_interrupt(void)
+{
+    const linux_siginfo_t info = { .code = 0x80 }; /* SI_KERNEL */
+    (void)linux_job_signal(linux_console_tty.foreground, LINUX_SIGINT, &info);
+}
+
 /* The Enter key is a carriage return, as on a real terminal; like Linux, the
  * tty turns it into '\n' only while ICRNL is set. Raw-mode programs (nano)
  * clear ICRNL and expect '\r': '\n' would be Ctrl+J. -1: nothing typed. */
@@ -189,7 +196,7 @@ static int tty_input_ready(void)
  * kernel lock parava os outros processos e os sinais. */
 static int64_t tty_read(uint64_t address, uint64_t count)
 {
-    if (!count || maios_background_ssh_context()) return 0;
+    if (!count || maios_background_ssh_context() || linux_console_capture) return 0;
     for (;;) {
         int64_t allowed = linux_tty_access(&linux_console_tty, LINUX_SIGTTIN);
         if (allowed) return allowed;

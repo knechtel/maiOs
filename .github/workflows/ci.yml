@@ -38,7 +38,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential e2fsprogs grub-common grub-pc-bin mtools \
-            qemu-system-x86 xorriso
+            qemu-system-x86 xorriso zstd
       - name: Compila o kernel e a ISO
         run: make grub-iso
       - name: Libera o KVM, se houver

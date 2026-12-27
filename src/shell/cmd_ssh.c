@@ -132,6 +132,8 @@ static void start_ssh_server(char *options)
         return;
     }
     if (background_ssh_running) { print("Servidor SSH ja esta em segundo plano.\n"); return; }
+    if (!linux_session_begin()) { print("Outro programa Linux esta em execucao; aguarde.\n"); return; }
+    linux_session_end();
     if (!network_stack_ready) { print("Rede indisponivel.\n"); return; }
     if (!disk_ready) { print("Disco indisponivel.\n"); return; }
     if (!net_tcp_listen_port_available(port)) { print("A porta ja esta em uso.\n"); return; }
