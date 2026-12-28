@@ -81,6 +81,30 @@ static void test_cache(void)
     assert(block_read(other, data));
 }
 
+/* Leitura em lote com blocos sujos no trecho e uma colisão que grava o cache no
+ * meio dela: o conteúdo novo não pode ser trocado pelo que foi lido antes. */
+static void test_batch(void)
+{
+    static uint8_t raw[128], data[1024];
+    const uint32_t first = 4000, count = 20;
+    for (uint32_t i = 0; i < count; ++i) memset(disk + (first + i) * 1024, 'a', 1024);
+    mounted = 1;
+    wr32(raw + 4, 2048u * 1024u); /* a partir de 1 MiB a leitura usa lotes */
+    extent_init(raw);
+    extent_put(raw + 40, 0, (extent_t){0, count, first, 0});
+    wr16(raw + 42, 1);
+    memcpy(read_inode_data, raw, sizeof(raw));
+    read_inode = 12;
+    memset(data, 'z', sizeof(data));
+    assert(block_write(colliding_block(first + 5), data));
+    memset(data, 'b', sizeof(data));
+    assert(block_write(first + 10, data));
+    for (uint32_t i = 0; i < count; ++i)
+        assert(ext4_read_block(i, data) && data[0] == (i == 10 ? 'b' : 'a'));
+    read_inode = 0;
+    mounted = 0;
+}
+
 static void test_sync(void)
 {
     uint8_t data[1024] = {1};
@@ -123,7 +147,9 @@ static void test_sync(void)
 int main(void)
 {
     blocks_count = sizeof(disk) / 1024;
+    first_data_block = 1;
     test_cache();
+    test_batch();
     test_sync();
     assert(!ext4_mount_impl());
     assert(!cache_slot(1)->valid);

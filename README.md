@@ -66,7 +66,7 @@ não é alterada. O tamanho vem de `MAIOS_DISK_SIZE` (padrão `5G`) e a origem d
 maiOS aceita até 8 GiB (blocos de 1 KiB). Para outro tamanho, use outro nome, por
 exemplo `make disk MAIOS_DISK=images/ext4-8g.img MAIOS_DISK_SIZE=8G`.
 `make install-python-stdlib` cria `images/ext4-2g.img`, uma imagem ext4 de 2 GiB.
-O driver mapeia blocos diretos e indiretos simples, duplos e triplos.
+O driver mapeia extents e, nos arquivos antigos, blocos diretos e indiretos.
 O comando `help` pagina a lista; pressione qualquer tecla para avançar ou `q`
 para sair.
 
@@ -433,8 +433,15 @@ admin, mantenha os apps e middlewares padrão do projeto, rode
 `django-admin createsuperuser` antes de acessar `/admin/`.
 
 O driver suporta até 1024 grupos ext4 com blocos de 1024 bytes (8 GiB). Ele não
-suporta extents, checksums ou partições. A navegação por diretórios é limitada
-a 48 níveis. A imagem criada pelo Makefile desativa extents e checksums.
+suporta blocos de 4 KiB, checksums, `flex_bg` ou partições, então ainda não abre uma
+imagem criada pelo `mkfs.ext4` com as opções padrão. A navegação por diretórios é limitada
+a 48 níveis. A imagem criada pelo Makefile desativa esses recursos.
+Os arquivos novos usam extents: um trecho de até 32768 blocos seguidos ocupa uma
+entrada de 12 bytes, em vez de um ponteiro por bloco, e o alocador procura blocos
+seguidos. O formato vem da marca de cada inode, então uma imagem pode misturar os
+dois. As imagens novas já saem com extents. Numa antiga, feche o QEMU, faça uma
+cópia dela e rode `make extents`, que também converte os arquivos existentes; as
+versões do maiOS sem extents não montam a imagem depois disso.
 O driver usa um cache de blocos de 4 MiB com escrita adiada: gravações só
 marcam o bloco como sujo, e no fim de cada operação de arquivos (quando o fs
 lock é solto) os blocos sujos vão ao disco em ordem, com blocos contíguos

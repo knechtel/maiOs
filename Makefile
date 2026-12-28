@@ -100,7 +100,7 @@ QEMU_DISPLAY_FLAGS ?= -display gtk,zoom-to-fit=on
 # INIT/SIPI. Use QEMU_SMP=1 para testar o caminho de uma CPU só.
 QEMU_SMP ?= 4
 
-.PHONY: all run run-grub run-pvh grub-iso clean micropython-force install-python-stdlib firefox-package firefox-stage gcc-package gcc-stage gcc-install disk journal test boot-test guest-test
+.PHONY: all run run-grub run-pvh grub-iso clean micropython-force install-python-stdlib firefox-package firefox-stage gcc-package gcc-stage gcc-install disk journal extents test boot-test guest-test
 
 all: $(KERNEL_IMAGE)
 
@@ -243,7 +243,7 @@ $(BEARSSL_LIBRARY): $(BEARSSL_OBJECTS)
 $(BLANK_DISK):
 	@mkdir -p $(dir $@)
 	truncate -s 2G $@
-	mke2fs -q -F -t ext4 -b 1024 -O ^has_journal,^metadata_csum,^64bit,^extent,^flex_bg,^dir_index $@
+	mke2fs -q -F -t ext4 -b 1024 -O ^has_journal,^metadata_csum,^64bit,extent,^flex_bg,^dir_index $@
 	tune2fs -j $@ >/dev/null
 
 # Copia a imagem de origem (mantendo o que já está instalado), corrige-a com
@@ -261,12 +261,13 @@ $(MAIOS_DISK):
 		truncate -s $(MAIOS_DISK_SIZE) "$@.tmp" && \
 		resize2fs "$@.tmp" && \
 		{ dumpe2fs -h "$@.tmp" 2>/dev/null | grep -q has_journal || tune2fs -j "$@.tmp"; } && \
+		tools/enable-extents.sh "$@.tmp" && \
 		e2fsck -fn "$@.tmp" && \
 		mv "$@.tmp" "$@" || { rm -f "$@.tmp"; exit 1; }; \
 	else \
 		echo "Criando $@ vazia ($(MAIOS_DISK_SIZE))"; \
 		truncate -s $(MAIOS_DISK_SIZE) "$@.tmp" && \
-		mke2fs -q -F -t ext4 -b 1024 -O ^has_journal,^metadata_csum,^64bit,^extent,^flex_bg,^dir_index "$@.tmp" && \
+		mke2fs -q -F -t ext4 -b 1024 -O ^has_journal,^metadata_csum,^64bit,extent,^flex_bg,^dir_index "$@.tmp" && \
 		tune2fs -j "$@.tmp" >/dev/null && \
 		mv "$@.tmp" "$@" || { rm -f "$@.tmp"; exit 1; }; \
 	fi
@@ -276,6 +277,10 @@ disk: $(MAIOS_DISK)
 # Põe journal numa imagem criada antes de o maiOS ter um.
 journal: $(MAIOS_DISK)
 	tools/add-journal.sh $(MAIOS_DISK)
+
+# Liga extents numa imagem criada sem eles e converte os arquivos.
+extents: $(MAIOS_DISK)
+	tools/enable-extents.sh $(MAIOS_DISK)
 
 install-python-stdlib: $(BLANK_DISK) $(PYTHON_STDLIB_ZIP)
 	tools/replay-journal.sh $(BLANK_DISK)

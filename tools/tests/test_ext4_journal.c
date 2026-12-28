@@ -271,12 +271,14 @@ static void check_snapshot(const snapshot_t *snapshot)
     check_clean(durable);
 }
 
-static void format_disk(void)
+static void format_disk(int extents)
 {
-    int fd = mkstemp(image_path);
-    assert(fd >= 0 && !ftruncate(fd, DISK_SIZE) && !close(fd));
-    assert(!run_tool("mke2fs -q -F -t ext4 -b 1024 -O ^has_journal,^metadata_csum,"
-                     "^64bit,^extent,^flex_bg,^dir_index %s"));
+    memset(blank, 0, DISK_SIZE);
+    write_image(blank);
+    assert(!run_tool(extents ? "mke2fs -q -F -t ext4 -b 1024 -O ^has_journal,^metadata_csum,"
+                               "^64bit,extent,^flex_bg,^dir_index %s"
+                             : "mke2fs -q -F -t ext4 -b 1024 -O ^has_journal,^metadata_csum,"
+                               "^64bit,^extent,^flex_bg,^dir_index %s"));
     assert(!run_tool("tune2fs -j %s >/dev/null 2>&1"));
     read_image(blank);
 }
@@ -346,6 +348,7 @@ static void test_shrink(void)
     uint8_t raw[128];
     assert(ext4_inode_number("g", &inode) && inode_read(inode, raw));
     wr32(raw + 4, 10);
+    if (rd32(raw + 32) & INODE_EXTENTS) return; /* nunca existiu com extents */
     assert(inode_write(inode, raw) && ext4_write("g", data, 10) && ext4_sync(0));
     check_clean(durable);
 }
@@ -381,11 +384,15 @@ int main(void)
 {
     const char *seeds = getenv("JOURNAL_SEEDS"); /* mais rodadas: JOURNAL_SEEDS=200 */
     unsigned int count = seeds ? (unsigned int)atoi(seeds) : 12u;
-    format_disk();
-    test_shrink();
-    test_failure();
-    test_foreign_log();
-    for (unsigned int seed = 1; seed <= count; ++seed) test_crashes(seed);
+    int fd = mkstemp(image_path);
+    assert(fd >= 0 && !close(fd));
+    for (int extents = 0; extents < 2; ++extents) {
+        format_disk(extents);
+        test_shrink();
+        test_failure();
+        test_foreign_log();
+        for (unsigned int seed = 1; seed <= count; ++seed) test_crashes(seed);
+    }
     unlink(image_path);
     printf("%u quedas, %u com transacoes a recuperar\n", crashes, recovered);
     assert(recovered);

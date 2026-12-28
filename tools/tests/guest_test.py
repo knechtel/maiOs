@@ -21,6 +21,8 @@ import guest_pacman
 
 PASSWORD = "senha-de-teste-1234"
 CPUS = os.environ.get("GUEST_TEST_CPUS", "4")
+# GUEST_TEST_EXTENTS=0: um disco com blocos indiretos, como os antigos.
+EXTENTS = "^extent" if os.environ.get("GUEST_TEST_EXTENTS") == "0" else "extent"
 JOURNAL = os.environ.get("GUEST_TEST_JOURNAL", "1") != "0"
 
 
@@ -268,7 +270,7 @@ def main():
         with open(disk, "wb") as image:
             image.truncate(64 << 20)
         subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-b", "1024", "-O",
-                        "^has_journal,^metadata_csum,^64bit,^extent,^flex_bg,^dir_index", disk],
+                        f"^has_journal,^metadata_csum,^64bit,{EXTENTS},^flex_bg,^dir_index", disk],
                        check=True)
         # GUEST_TEST_JOURNAL=0: um disco como os criados antes de haver journal.
         if JOURNAL:

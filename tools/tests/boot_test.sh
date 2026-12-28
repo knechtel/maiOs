@@ -23,7 +23,7 @@ fail() {
 truncate -s 64M "$work/disk.img"
 # O mesmo formato que o Makefile usa nas imagens vazias.
 mke2fs -q -F -t ext4 -b 1024 \
-    -O ^has_journal,^metadata_csum,^64bit,^extent,^flex_bg,^dir_index "$work/disk.img" || exit 1
+    -O ^has_journal,^metadata_csum,^64bit,extent,^flex_bg,^dir_index "$work/disk.img" || exit 1
 touch "$log"
 
 qemu-system-x86_64 -accel kvm -accel tcg -display none -m 2048M -cpu max -smp 2 \
