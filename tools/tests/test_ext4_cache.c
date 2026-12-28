@@ -1,6 +1,7 @@
 #include <string.h>
 #include "kernel_stubs.h"
 #include "../../src/fs/ext4.c"
+#include "../../src/fs/journal.c"
 
 static uint8_t disk[16384 * 1024];
 static int reads, writes, flushes, fail_read, fail_write, fail_flush;

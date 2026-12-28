@@ -25,6 +25,8 @@ if pgrep -af '^qemu-system-x86_64' >/dev/null; then
     exit 1
 fi
 
+"$(dirname "$0")/replay-journal.sh" "$disk"
+
 commands=$(mktemp)
 trap 'rm -f "$commands"' EXIT
 {

@@ -21,6 +21,17 @@ int ext4_mount_last_error(void);
  * por falta de lugar) e pedidos de escrita mandados ao disco. */
 void ext4_cache_stats(uint64_t *block_writes, uint64_t *flushes, uint64_t *room_flushes,
                       uint64_t *write_requests);
+/* Journal: 1 ligado, 0 disco sem journal, -1 parado por uma falha (o disco só
+ * aceita leitura até ser montado de novo). */
+typedef struct {
+    int state;
+    uint32_t replayed; /* transações recuperadas ao montar */
+    uint64_t commits, blocks;
+} ext4_journal_stats_t;
+void ext4_journal_stats(ext4_journal_stats_t *stats);
+void ext4_journal_service(void);
+/* Grava tudo e deixa o disco como desmontado. */
+int ext4_shutdown(void);
 int ext4_list(ext4_entry_t *entries, size_t capacity);
 void ext4_capture_background_directory(void);
 void ext4_use_background_directory(void);
@@ -49,7 +60,7 @@ int ext4_write_begin(const char *name);
 int ext4_write_block(uint32_t index, const uint8_t *data, size_t size);
 int ext4_write_finish(uint32_t size);
 int ext4_write(const char *name, const uint8_t *data, size_t size);
-/* Grava o cache de blocos e manda o disco tornar tudo durável (FLUSH). Só este
+/* Grava o cache de blocos (com journal, confirma a transação) e manda o disco tornar tudo durável (FLUSH). Só este
  * retorno garante que os dados sobrevivem a uma queda: ext4_write_finish()
  * apenas os entrega ao dispositivo.
  * Com seen_errors (valor inicial: ext4_write_errors()), devolve 0 também se uma

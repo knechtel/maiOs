@@ -100,7 +100,7 @@ QEMU_DISPLAY_FLAGS ?= -display gtk,zoom-to-fit=on
 # INIT/SIPI. Use QEMU_SMP=1 para testar o caminho de uma CPU só.
 QEMU_SMP ?= 4
 
-.PHONY: all run run-grub run-pvh grub-iso clean micropython-force install-python-stdlib firefox-package firefox-stage gcc-package gcc-stage gcc-install disk test boot-test guest-test
+.PHONY: all run run-grub run-pvh grub-iso clean micropython-force install-python-stdlib firefox-package firefox-stage gcc-package gcc-stage gcc-install disk journal test boot-test guest-test
 
 all: $(KERNEL_IMAGE)
 
@@ -129,7 +129,7 @@ KERNEL_OBJECTS = \
     $(OBJ_DIR)/packages/transaction.o \
     $(OBJ_DIR)/packages/gitpack.o $(OBJ_DIR)/packages/syncdb.o \
     $(OBJ_DIR)/ui/terminal_auth.o $(OBJ_DIR)/ui/login_screen.o $(OBJ_DIR)/ui/desktop_theme.o \
-    $(OBJ_DIR)/fs/ext4.o $(OBJ_DIR)/fs/virtio_blk.o \
+    $(OBJ_DIR)/fs/ext4.o $(OBJ_DIR)/fs/journal.o $(OBJ_DIR)/fs/virtio_blk.o \
     $(OBJ_DIR)/net/e1000.o $(OBJ_DIR)/net/net.o $(OBJ_DIR)/net/netsock.o $(OBJ_DIR)/net/netthread.o \
     $(OBJ_DIR)/net/https.o $(OBJ_DIR)/net/https_roots.o \
     $(DROPBEAR_OBJECT) $(SSH_SHELL_OBJECT) \
@@ -244,6 +244,7 @@ $(BLANK_DISK):
 	@mkdir -p $(dir $@)
 	truncate -s 2G $@
 	mke2fs -q -F -t ext4 -b 1024 -O ^has_journal,^metadata_csum,^64bit,^extent,^flex_bg,^dir_index $@
+	tune2fs -j $@ >/dev/null
 
 # Copia a imagem de origem (mantendo o que já está instalado), corrige-a com
 # e2fsck (resize2fs exige um sistema de arquivos limpo) e a aumenta. Sem a
@@ -259,18 +260,25 @@ $(MAIOS_DISK):
 		e2fsck -fn "$@.tmp" >/dev/null 2>&1 && \
 		truncate -s $(MAIOS_DISK_SIZE) "$@.tmp" && \
 		resize2fs "$@.tmp" && \
+		{ dumpe2fs -h "$@.tmp" 2>/dev/null | grep -q has_journal || tune2fs -j "$@.tmp"; } && \
 		e2fsck -fn "$@.tmp" && \
 		mv "$@.tmp" "$@" || { rm -f "$@.tmp"; exit 1; }; \
 	else \
 		echo "Criando $@ vazia ($(MAIOS_DISK_SIZE))"; \
 		truncate -s $(MAIOS_DISK_SIZE) "$@.tmp" && \
 		mke2fs -q -F -t ext4 -b 1024 -O ^has_journal,^metadata_csum,^64bit,^extent,^flex_bg,^dir_index "$@.tmp" && \
+		tune2fs -j "$@.tmp" >/dev/null && \
 		mv "$@.tmp" "$@" || { rm -f "$@.tmp"; exit 1; }; \
 	fi
 
 disk: $(MAIOS_DISK)
 
+# Põe journal numa imagem criada antes de o maiOS ter um.
+journal: $(MAIOS_DISK)
+	tools/add-journal.sh $(MAIOS_DISK)
+
 install-python-stdlib: $(BLANK_DISK) $(PYTHON_STDLIB_ZIP)
+	tools/replay-journal.sh $(BLANK_DISK)
 	python3 tools/install_python_stdlib.py $(BLANK_DISK) $(PYTHON_STDLIB_ZIP)
 
 $(FIREFOX_PIXBUF_ARCHIVE):
@@ -290,6 +298,7 @@ $(FIREFOX_PACKAGE): tools/firefox/build.py tools/firefox/maios_wayland.c src/lin
 firefox-package: $(FIREFOX_PACKAGE)
 
 firefox-stage: $(FIREFOX_PACKAGE) $(MAIOS_DISK)
+	tools/replay-journal.sh $(MAIOS_DISK)
 	debugfs -w -R "write $(FIREFOX_PACKAGE) /root/firefox-maios-161.0.1-1-x86_64.pkg.tar.zst" $(MAIOS_DISK)
 
 $(GCC_PIE_PACKAGE): tools/gcc/build-pie.sh
@@ -300,6 +309,7 @@ gcc-package: $(GCC_PIE_PACKAGE)
 # Copia o pacote para /root do disco; no maiOS: pacman -U /root/$(GCC_PIE_NAME)
 gcc-stage: $(GCC_PIE_PACKAGE) $(MAIOS_DISK)
 	@if pgrep -af '^qemu-system-x86_64' >/dev/null; then echo "Feche o QEMU antes de executar make gcc-stage."; exit 1; fi
+	tools/replay-journal.sh $(MAIOS_DISK)
 	debugfs -w -R "rm /root/$(GCC_PIE_NAME)" $(MAIOS_DISK) >/dev/null 2>&1 || true
 	debugfs -w -R "write $(GCC_PIE_PACKAGE) /root/$(GCC_PIE_NAME)" $(MAIOS_DISK)
 

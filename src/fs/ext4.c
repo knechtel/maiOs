@@ -1,5 +1,6 @@
 #include "ext4.h"
 #include "ext4_inode.h"
+#include "journal.h"
 #include "scheduler.h"
 #include "virtio_blk.h"
 #include "fslock.h"
@@ -23,6 +24,14 @@
 #define BLOCK_CACHE_SHIFT 12u /* log2(BLOCK_CACHE_ENTRIES) */
 /* Grava antes disso para limitar o trabalho de cada gravação. */
 #define DIRTY_LIMIT 2048u
+#define JOURNAL_INODE 8u
+#define COMPAT_HAS_JOURNAL 0x04u
+#define INCOMPAT_RECOVER 0x04u
+/* Uma transação espera esse silêncio, ou no máximo esse tempo, pelo commit. */
+#define COMMIT_QUIET_MS 1000u
+#define COMMIT_LIMIT_MS 5000u
+/* Espaço livre abaixo do qual vale confirmar para reaproveitar os liberados. */
+#define LOW_SPACE_BLOCKS 4096u
 
 static uint8_t mounted;
 static uint8_t super[BLOCK_SIZE];
@@ -120,6 +129,20 @@ static uint32_t write_errors;
  * gravações forçadas por falta de lugar e pedidos de escrita ao disco. */
 static uint64_t stat_block_writes, stat_flushes, stat_room_flushes, stat_write_requests;
 
+/* Com journal, o cache só tem sujos blocos de dados; os de metadados ficam na
+ * transação aberta (journal.c) até o commit, que sempre cai entre duas
+ * operações completas. Sem journal, tudo passa pelo cache, como descrito acima. */
+static uint8_t journaled;
+static uint8_t super_home[BLOCK_SIZE]; /* superbloco como está no disco */
+/* Liberados na transação aberta: até o commit, os metadados no disco ainda
+ * apontam para eles, e gravar outros dados ali estragaria o arquivo antigo. */
+static uint8_t pending_free[MAX_GROUPS][BLOCK_SIZE];
+static uint8_t pending_groups[MAX_GROUPS];
+static uint32_t pending_count;
+static uint32_t change_count; /* muda a cada escrita: ver ext4_journal_service() */
+static uint32_t replayed_transactions;
+static uint64_t stat_commits, stat_commit_blocks;
+
 void ext4_cache_stats(uint64_t *block_writes, uint64_t *flushes, uint64_t *room_flushes,
                       uint64_t *write_requests)
 {
@@ -181,6 +204,10 @@ static int cache_make_room(block_cache_entry_t *entry,uint32_t b){
 }
 static int block_read(uint32_t b,uint8_t *p){
     if(b>=blocks_count)return 0;
+    if(journaled){
+        const uint8_t *open=journal_find(b);
+        if(open){copy(p,open,BLOCK_SIZE);return 1;}
+    }
     block_cache_entry_t *entry=cache_slot(b);
     if(entry->valid&&entry->block==b){copy(p,entry->data,BLOCK_SIZE);return 1;}
     if(!cache_make_room(entry,b))return 0;
@@ -189,8 +216,10 @@ static int block_read(uint32_t b,uint8_t *p){
     copy(entry->data,p,BLOCK_SIZE);entry->block=b;entry->valid=1;entry->dirty=0;
     return 1;
 }
-static int block_write(uint32_t b,const uint8_t *p){
-    if(b>=blocks_count)return 0;
+/* Conteúdo de arquivo: vai direto ao lugar, antes do commit que o referencia. */
+static int data_write(uint32_t b,const uint8_t *p){
+    if(b>=blocks_count||(journaled&&journal_aborted()))return 0;
+    change_count++;
     block_cache_entry_t *entry=cache_slot(b);
     if(!cache_make_room(entry,b))return 0;
     stat_block_writes++;
@@ -200,6 +229,61 @@ static int block_write(uint32_t b,const uint8_t *p){
     if(dirty_count>=DIRTY_LIMIT)return cache_flush();
     return 1;
 }
+static void cache_forget(uint32_t b){
+    block_cache_entry_t *entry=cache_slot(b);
+    if(!entry->valid||entry->block!=b)return;
+    if(entry->dirty)dirty_count--;
+    entry->valid=entry->dirty=0;
+}
+static int block_write(uint32_t b,const uint8_t *p){
+    if(!journaled)return data_write(b,p);
+    if(b>=blocks_count)return 0;
+    change_count++;
+    cache_forget(b);
+    return journal_write(b,p);
+}
+
+static int journal_set_recovery(int needed){
+    uint32_t flags=rd32(super_home+96);
+    wr32(super_home+96,needed?flags|INCOMPAT_RECOVER:flags&~INCOMPAT_RECOVER);
+    return virtio_blk_write_block(2,super_home);
+}
+static void journal_written(uint32_t b,const uint8_t *data){
+    if(b==1)copy(super_home,data,BLOCK_SIZE);
+    block_cache_entry_t *entry=cache_slot(b);
+    if(entry->valid&&entry->dirty)return;
+    copy(entry->data,data,BLOCK_SIZE);entry->block=b;entry->valid=1;entry->dirty=0;
+}
+static const journal_host_t journal_host={journal_set_recovery,journal_written};
+
+/* Confirma a transação aberta (e, antes, grava os dados dela). Só entre duas
+ * operações: o que estiver pela metade seria confirmado pela metade. */
+static int journal_checkpoint(void){
+    int ok=cache_flush(); /* uma falha nos dados não impede o commit, como no Linux */
+    uint32_t count=journal_count();
+    if(!count&&!journal_aborted())return ok;
+    if(!journal_commit()){write_errors++;return 0;}
+    stat_commits++;stat_commit_blocks+=count;
+    for(uint32_t g=0;pending_count&&g<group_count;g++)
+        if(pending_groups[g]){zero(pending_free[g],BLOCK_SIZE);pending_groups[g]=0;}
+    pending_count=0;
+    return ok;
+}
+/* No início de cada operação que escreve: garante lugar para ela inteira. A
+ * maior apaga um arquivo espalhado por todos os grupos (ver ext4_mount_impl). */
+static void journal_reserve(void){
+    if(!journaled||journal_aborted())return;
+    if(journal_count()>journal_capacity()/2||
+       (pending_count&&rd32(super+12)<pending_count+LOW_SPACE_BLOCKS))(void)journal_checkpoint();
+}
+/* Chamada ao soltar o fs lock. Com journal, o commit espera o prazo. */
+static int release_flush(void){
+    if(!journaled)return cache_flush();
+    journal_reserve();
+    return 1;
+}
+/* Fim da gravação de um arquivo: o erro ainda tem quem o receba. */
+static int finish_flush(void){return journaled?!journal_aborted():cache_flush();}
 static uint8_t *group_desc(uint32_t group) { return group_descs[group]; }
 static int group_desc_write(uint32_t group) {
     uint8_t table[BLOCK_SIZE];
@@ -266,8 +350,8 @@ static int allocate_block(uint32_t *block){
         uint32_t limit=group_block_limit(g),bit;
         if(!rd16(desc+12)||!limit)continue;
         if(!block_read(rd32(desc),map))return 0;
-        int found=0;
-        for(bit=0;bit<limit;bit++)if(!(map[bit>>3]&(1u<<(bit&7)))){map[bit>>3]|=1u<<(bit&7);found=1;break;}
+        int found=0;const uint8_t *pending=pending_free[g];
+        for(bit=0;bit<limit;bit++)if(!((map[bit>>3]|pending[bit>>3])&(1u<<(bit&7)))){map[bit>>3]|=1u<<(bit&7);found=1;break;}
         if(!found)continue;
         if(!block_write(rd32(desc),map))return 0;
         *block=first_data_block+g*blocks_per_group+bit;
@@ -284,6 +368,14 @@ static int allocate_zero_block(uint32_t *block) {
     zero(empty,sizeof(empty));
     return block_write(*block,empty);
 }
+/* Folha do mapa de blocos: conteúdo de arquivo, a não ser que quem pediu o
+ * regrave com block_write() (diretórios e links). */
+static int allocate_data_block(uint32_t *block) {
+    uint8_t empty[BLOCK_SIZE];
+    if(!allocate_block(block))return 0;
+    zero(empty,sizeof(empty));
+    return data_write(*block,empty);
+}
 
 static int inode_map_block(uint32_t ino,uint8_t *raw,uint32_t logical,int create,uint32_t *result) {
     uint32_t ptr,offset;
@@ -291,7 +383,7 @@ static int inode_map_block(uint32_t ino,uint8_t *raw,uint32_t logical,int create
     if(logical<12) {
         offset=40+logical*4; ptr=rd32(raw+offset);
         if(!ptr&&create) {
-            if(!allocate_zero_block(&ptr))return 0;
+            if(!allocate_data_block(&ptr))return 0;
             wr32(raw+offset,ptr); wr32(raw+28,rd32(raw+28)+2);
             if(!inode_write(ino,raw))return 0;
         }
@@ -311,7 +403,7 @@ static int inode_map_block(uint32_t ino,uint8_t *raw,uint32_t logical,int create
         if(!block_read(ptr,table))return 0;
         uint32_t data=rd32(table+logical*4);
         if(!data&&create) {
-            if(!allocate_zero_block(&data))return 0;
+            if(!allocate_data_block(&data))return 0;
             wr32(table+logical*4,data);
             if(!block_write(ptr,table))return 0;
             wr32(raw+28,rd32(raw+28)+2);
@@ -344,7 +436,7 @@ static int inode_map_block(uint32_t ino,uint8_t *raw,uint32_t logical,int create
     if(!block_read(child,table))return 0;
     uint32_t data=rd32(table+second*4);
     if(!data&&create) {
-        if(!allocate_zero_block(&data))return 0;
+        if(!allocate_data_block(&data))return 0;
         wr32(table+second*4,data);
         if(!block_write(child,table))return 0;
         wr32(raw+28,rd32(raw+28)+2);
@@ -387,7 +479,7 @@ triple_indirect:
     if(!block_read(leaf,table))return 0;
     data=rd32(table+last*4);
     if(!data&&create) {
-        if(!allocate_zero_block(&data))return 0;
+        if(!allocate_data_block(&data))return 0;
         wr32(table+last*4,data);
         if(!block_write(leaf,table))return 0;
         wr32(raw+28,rd32(raw+28)+2);
@@ -397,12 +489,55 @@ triple_indirect:
     *result=data;return 1;
 }
 
+static int group_descs_read(void){
+    for(uint32_t g=0;g<group_count;){
+        uint8_t table[BLOCK_SIZE];
+        if(!block_read(2+g/GROUP_DESCS_PER_BLOCK,table))return 0;
+        uint32_t first=g;
+        for(uint32_t n=0;n<GROUP_DESCS_PER_BLOCK&&g<group_count;n++,g++)
+            copy(group_desc(g),table+n*GROUP_DESC_SIZE,GROUP_DESC_SIZE);
+        if(g==first)return 0;
+    }
+    return 1;
+}
+/* Abre o journal do inode 8 e, se o disco não foi desmontado, o recupera.
+ * 1, 0 (inválido) ou -1 (só o e2fsck resolve). */
+static int journal_start(void){
+    uint8_t raw[128];uint32_t *map=journal_map();
+    /* Externo ou noutro inode: o mke2fs e o tune2fs não fazem isso sozinhos. */
+    if(rd32(super+224)!=JOURNAL_INODE)return -1;
+    if(!inode_read(JOURNAL_INODE,raw)||(rd16(raw)&0xF000)!=0x8000)return 0;
+    uint32_t length=rd32(raw+4)/BLOCK_SIZE;
+    if(length>JOURNAL_MAX_BLOCKS)return -1;
+    for(uint32_t i=0;i<length;i++)
+        if(inode_map_block(JOURNAL_INODE,raw,i,0,&map[i])!=1||map[i]>=blocks_count)return 0;
+    int opened=journal_open(length,blocks_count,&journal_host,&replayed_transactions);
+    if(opened!=1)return opened;
+    /* Cada operação precisa caber na metade livre da transação: um bitmap e um
+     * descritor por grupo, inodes, diretórios e blocos indiretos. */
+    if(journal_capacity()/2<group_count+group_count/GROUP_DESCS_PER_BLOCK+64)return -1;
+    if(!virtio_blk_read_block(2,super))return 0;
+    if(rd32(super+96)&INCOMPAT_RECOVER){
+        wr32(super+96,rd32(super+96)&~INCOMPAT_RECOVER);
+        if(!virtio_blk_write_block(2,super)||!virtio_blk_flush())return 0;
+    }
+    copy(super_home,super,BLOCK_SIZE);
+    wr32(super+96,rd32(super+96)|INCOMPAT_RECOVER); /* vai nos commits */
+    journaled=1;
+    return 1;
+}
+
 static int ext4_mount_impl(void){
-    uint8_t sec[512]; mounted=0; mount_error=0;
+    uint8_t sec[512];
+    if(mounted&&journaled)(void)(journal_checkpoint()&&journal_quiesce());
+    mounted=0; mount_error=0;
     (void)cache_flush();
+    journaled=0;journal_reset();replayed_transactions=0;pending_count=0;
+    for(uint32_t g=0;g<MAX_GROUPS;g++)
+        if(pending_groups[g]){zero(pending_free[g],BLOCK_SIZE);pending_groups[g]=0;}
     for(size_t i=0;i<BLOCK_CACHE_ENTRIES;++i){block_cache[i].valid=0;block_cache[i].dirty=0;}
     dirty_count=0;
-    fs_lock_set_flush(cache_flush);
+    fs_lock_set_flush(release_flush);
     if(!virtio_blk_init()){mount_error=1;return 0;}
     if(!virtio_blk_read_sector(2,sec)){mount_error=2;return 0;}
     copy(super,sec,512);
@@ -414,16 +549,17 @@ static int ext4_mount_impl(void){
     /* 1 KiB ext2-layout subset with up to MAX_GROUPS block groups. */
     uint16_t desc_size=rd16(super+254);
     if(!blocks_count||blocks_count>MAX_BLOCKS||first_data_block!=1||!blocks_per_group||blocks_per_group>BLOCKS_PER_GROUP_LIMIT||!inodes_per_group||inodes_per_group>BLOCKS_PER_GROUP_LIMIT||inode_size>BLOCK_SIZE||BLOCK_SIZE%inode_size|| (desc_size&&desc_size!=GROUP_DESC_SIZE)){mount_error=5;return 0;}
-    if((compat&~0x59u)||(incompat&~0x02u)||(ro&~0x6bu)){mount_error=6;return 0;}
+    if((compat&~(0x59u|COMPAT_HAS_JOURNAL))||(incompat&~(0x02u|INCOMPAT_RECOVER))||(ro&~0x6bu)||
+       ((incompat&INCOMPAT_RECOVER)&&!(compat&COMPAT_HAS_JOURNAL))){mount_error=6;return 0;}
     group_count=(blocks_count-first_data_block+blocks_per_group-1)/blocks_per_group;
     if(!group_count||group_count>MAX_GROUPS||group_count*inodes_per_group<inodes_count){mount_error=7;return 0;}
-    for(uint32_t g=0;g<group_count;){
-        uint8_t table[BLOCK_SIZE];
-        if(!block_read(2+g/GROUP_DESCS_PER_BLOCK,table)){mount_error=8;return 0;}
-        uint32_t first=g;
-        for(uint32_t n=0;n<GROUP_DESCS_PER_BLOCK&&g<group_count;n++,g++)
-            copy(group_desc(g),table+n*GROUP_DESC_SIZE,GROUP_DESC_SIZE);
-        if(g==first){mount_error=8;return 0;}
+    if(!group_descs_read()){mount_error=8;return 0;}
+    if(compat&COMPAT_HAS_JOURNAL){
+        int opened=journal_start();
+        if(opened!=1){mount_error=opened<0?11:10;return 0;}
+        /* A recuperação pode ter mudado qualquer bloco. */
+        for(size_t i=0;i<BLOCK_CACHE_ENTRIES;++i)block_cache[i].valid=0;
+        if(!group_descs_read()){mount_error=8;return 0;}
     }
     for(uint32_t g=0;g<group_count;g++){
         uint8_t *desc=group_desc(g);
@@ -557,6 +693,11 @@ static int free_block(uint32_t block){
     if(!(map[bit>>3]&(1u<<(bit&7))))return 0;
     map[bit>>3]&=(uint8_t)~(1u<<(bit&7));
     if(!block_write(rd32(desc),map))return 0;
+    if(journaled){
+        journal_forget(block);cache_forget(block);
+        pending_free[group][bit>>3]|=(uint8_t)(1u<<(bit&7));
+        pending_groups[group]=1;pending_count++;
+    }
     wr16(desc+12,rd16(desc+12)+1);wr32(super+12,rd32(super+12)+1);
     return group_desc_write(group)&&block_write(1,super);
 }
@@ -571,6 +712,48 @@ static int free_block_tree(uint32_t block,uint8_t level){
         if(child&&!free_block_tree(child,(uint8_t)(level-1)))return 0;
     }
     return free_block(block);
+}
+
+/* Libera, na subárvore `*block`, os blocos lógicos a partir de `keep`. */
+static int truncate_tree(uint32_t *block,uint8_t level,uint32_t keep){
+    if(!*block)return 1;
+    if(!keep){if(!free_block_tree(*block,level))return 0;*block=0;return 1;}
+    if(!level)return 1;
+    uint32_t span=1;for(uint8_t i=1;i<level;i++)span*=256;
+    uint8_t pointers[BLOCK_SIZE];int changed=0;
+    if(!block_read(*block,pointers))return 0;
+    for(uint32_t i=keep/span;i<BLOCK_SIZE/4;i++){
+        uint32_t child=rd32(pointers+i*4),before=child;
+        if(!truncate_tree(&child,(uint8_t)(level-1),i==keep/span?keep%span:0))return 0;
+        if(child!=before){wr32(pointers+i*4,child);changed=1;}
+    }
+    return !changed||block_write(*block,pointers);
+}
+/* Blocos depois do fim do arquivo são um erro para o e2fsck. */
+static int truncate_blocks(uint8_t *raw,uint32_t keep){
+    uint32_t free_before=rd32(super+12),first=0,count=1;int ok=1;
+    for(uint32_t slot=0;slot<15&&ok;slot++){
+        uint8_t level=slot<12?0:(uint8_t)(slot-11);
+        if(level)count*=256;
+        if(keep<first+count){
+            uint32_t pointer=rd32(raw+40+slot*4);
+            ok=truncate_tree(&pointer,level,keep>first?keep-first:0);
+            if(ok)wr32(raw+40+slot*4,pointer);
+        }
+        first+=count;
+    }
+    uint32_t freed=(rd32(super+12)-free_before)*2,sectors=rd32(raw+28);
+    wr32(raw+28,sectors>freed?sectors-freed:0);
+    return ok;
+}
+/* Mais blocos do que `blocks` contíguos ocupariam (com os indiretos e o de
+ * atributos): sobra de quando encolher um arquivo não os liberava. */
+static int has_excess_blocks(const uint8_t *raw,uint32_t blocks){
+    uint32_t most=blocks+1;
+    if(blocks>12)most++;
+    if(blocks>268)most+=1+(blocks-268+255)/256;
+    if(blocks>65804)most+=2+(blocks-65804)/65536;
+    return rd32(raw+28)/2>most;
 }
 
 static int free_inode(uint32_t ino,int directory){
@@ -940,20 +1123,31 @@ static int ext4_write_begin_impl(const char *name, uint16_t mode){
         inode_stamp(active_inode_data);
         if(!inode_write(ino,active_inode_data)||!dir_add(cwd_inode,name,ino,1))return 0;
     }
+    /* O tamanho antigo continua até o fim da gravação: um commit no meio dela
+     * não pode deixar blocos depois do fim do arquivo. */
     active_inode=ino;
-    wr32(active_inode_data+4,0);
     return 1;
 }
 static int ext4_write_block_impl(uint32_t index,const uint8_t *data,size_t size){
     uint32_t block;uint8_t buffer[BLOCK_SIZE];
-    if(!active_inode||index>=MAX_FILE_BLOCKS||size>BLOCK_SIZE||inode_map_block(active_inode,active_inode_data,index,1,&block)!=1)return 0;
-    zero(buffer,sizeof(buffer));copy(buffer,data,size);return block_write(block,buffer);
+    if(!active_inode||index>=MAX_FILE_BLOCKS||size>BLOCK_SIZE)return 0;
+    journal_reserve();
+    uint64_t end=((uint64_t)index+1)*BLOCK_SIZE;
+    if(end>UINT32_MAX)end=UINT32_MAX;
+    if(rd32(active_inode_data+4)<end)wr32(active_inode_data+4,(uint32_t)end);
+    if(inode_map_block(active_inode,active_inode_data,index,1,&block)!=1)return 0;
+    zero(buffer,sizeof(buffer));copy(buffer,data,size);return data_write(block,buffer);
 }
 static int ext4_write_finish_at(uint32_t size,uint32_t time){
     if(!active_inode)return 0;
+    journal_reserve();
+    uint32_t blocks=size/BLOCK_SIZE+(size%BLOCK_SIZE!=0);
+    int ok=1;
+    if(rd32(active_inode_data+4)>size||has_excess_blocks(active_inode_data,blocks))
+        ok=truncate_blocks(active_inode_data,blocks);
     wr32(active_inode_data+4,size);
     wr32(active_inode_data+12,time);wr32(active_inode_data+16,time);
-    int ok=inode_write(active_inode,active_inode_data);
+    ok&=inode_write(active_inode,active_inode_data);
     active_inode=0;zero(active_inode_data,sizeof(active_inode_data));return ok;
 }
 static int ext4_write_finish_impl(uint32_t size){return ext4_write_finish_at(size,ext4_time());}
@@ -1006,10 +1200,10 @@ void ext4_space(uint64_t *blocks, uint64_t *free_blocks, uint64_t *inodes, uint6
 }
 int ext4_mount(void){fs_lock_enter();int ok=ext4_mount_impl();fs_lock_leave();return ok;}
 int ext4_mount_last_error(void){return mount_error;}
-int ext4_unlink(const char *name){fs_lock_enter();int ok=ext4_unlink_impl(name);fs_lock_leave();return ok;}
-int ext4_rmdir(const char *name){fs_lock_enter();int ok=ext4_rmdir_impl(name);fs_lock_leave();return ok;}
+int ext4_unlink(const char *name){fs_lock_enter();journal_reserve();int ok=ext4_unlink_impl(name);fs_lock_leave();return ok;}
+int ext4_rmdir(const char *name){fs_lock_enter();journal_reserve();int ok=ext4_rmdir_impl(name);fs_lock_leave();return ok;}
 int ext4_delete(const char *name){fs_lock_enter();int ok=ext4_delete_impl(name);fs_lock_leave();return ok;}
-int ext4_rename(const char *old_name,const char *new_name){fs_lock_enter();int ok=ext4_rename_impl(old_name,new_name);fs_lock_leave();return ok;}
+int ext4_rename(const char *old_name,const char *new_name){fs_lock_enter();journal_reserve();int ok=ext4_rename_impl(old_name,new_name);fs_lock_leave();return ok;}
 int ext4_list(ext4_entry_t *entries,size_t capacity){fs_lock_enter();int count=ext4_list_impl(entries,capacity);fs_lock_leave();return count;}
 int ext4_chdir(const char *path){fs_lock_enter();char resolved[512];int ok=ext4_resolve_path_impl(path,resolved,sizeof(resolved),0)&&ext4_chdir_impl(resolved);fs_lock_leave();return ok;}
 int ext4_pwd(char *buffer,size_t capacity){fs_lock_enter();int ok=ext4_pwd_impl(buffer,capacity);fs_lock_leave();return ok;}
@@ -1056,37 +1250,68 @@ void ext4_read_end(void){if(read_inode&&fs_lock_mine()){ext4_read_end_impl();fs_
 
 int ext4_write_begin(const char *name){
     fs_lock_enter();
+    journal_reserve();
     if(!ext4_write_begin_impl(name,0644)){fs_lock_leave();return 0;}
     return 1;
 }
 int ext4_write_block(uint32_t index,const uint8_t *data,size_t size){return ext4_write_block_impl(index,data,size);}
 int ext4_write_finish(uint32_t size){
     if(!active_inode||!fs_lock_mine())return 0;
-    int ok=ext4_write_finish_impl(size)&&cache_flush();fs_lock_leave();return ok;
+    int ok=ext4_write_finish_impl(size)&&finish_flush();fs_lock_leave();return ok;
 }
 uint32_t ext4_write_errors(void){return __atomic_load_n(&write_errors,__ATOMIC_RELAXED);}
 int ext4_sync(uint32_t *seen_errors){
     fs_lock_enter();
     uint32_t before=seen_errors?*seen_errors:write_errors;
     if(mounted){
-        (void)cache_flush(); /* a falha entra em write_errors */
-        if(!virtio_blk_flush())write_errors++;
+        /* As falhas entram em write_errors. O commit já termina num FLUSH. */
+        uint64_t commits=stat_commits;
+        (void)(journaled?journal_checkpoint():cache_flush());
+        if(commits==stat_commits&&!virtio_blk_flush())write_errors++;
     }
     int ok=write_errors==before;
     if(seen_errors)*seen_errors=write_errors;
     fs_lock_leave();return ok;
 }
+/* Chamada de tempos em tempos por uma tarefa só dela: confirma a transação que
+ * esfriou e, no silêncio seguinte, esvazia o log, para a imagem ficar como a de
+ * um disco desmontado. */
+void ext4_journal_service(void){
+    static uint32_t seen_change;static uint64_t opened_at,changed_at;static uint8_t pending;
+    if(!mounted||!journaled||journal_aborted())return;
+    if(!pending&&!journal_count()&&!dirty_count&&journal_quiet())return;
+    uint64_t now=scheduler_time_ns()/1000000u;
+    if(!pending){pending=1;opened_at=changed_at=now;seen_change=change_count;}
+    if(change_count!=seen_change){seen_change=change_count;changed_at=now;}
+    if(now-changed_at<COMMIT_QUIET_MS&&now-opened_at<COMMIT_LIMIT_MS)return;
+    fs_lock_enter();
+    if(journal_count()||dirty_count)(void)journal_checkpoint();
+    else if(!journal_quiesce())write_errors++;
+    fs_lock_leave();
+    pending=0;
+}
+int ext4_shutdown(void){
+    fs_lock_enter();
+    int ok=!mounted||(journaled?journal_checkpoint()&&journal_quiesce():cache_flush()&&virtio_blk_flush());
+    fs_lock_leave();return ok;
+}
+void ext4_journal_stats(ext4_journal_stats_t *stats){
+    stats->state=!journaled?0:journal_aborted()?-1:1;
+    stats->replayed=replayed_transactions;
+    stats->commits=stat_commits;stats->blocks=stat_commit_blocks;
+}
 int ext4_write(const char *name,const uint8_t *data,size_t size){
-    fs_lock_enter();int ok=ext4_write_impl(name,data,size,0644);fs_lock_leave();return ok;
+    fs_lock_enter();journal_reserve();int ok=ext4_write_impl(name,data,size,0644);fs_lock_leave();return ok;
 }
 int ext4_write_private(const char *name,const uint8_t *data,size_t size){
     fs_lock_enter();
+    journal_reserve();
     int ok=!ext4_entry_type_impl(name)&&ext4_write_impl(name,data,size,0600);
     fs_lock_leave();return ok;
 }
-int ext4_mkdir(const char *name){fs_lock_enter();int ok=ext4_mkdir_impl(name);fs_lock_leave();return ok;}
-int ext4_symlink(const char *target,const char *name){fs_lock_enter();int ok=ext4_symlink_impl(target,name);fs_lock_leave();return ok;}
-int ext4_link(const char *existing_path,const char *new_path){fs_lock_enter();int ok=ext4_link_impl(existing_path,new_path);fs_lock_leave();return ok;}
+int ext4_mkdir(const char *name){fs_lock_enter();journal_reserve();int ok=ext4_mkdir_impl(name);fs_lock_leave();return ok;}
+int ext4_symlink(const char *target,const char *name){fs_lock_enter();journal_reserve();int ok=ext4_symlink_impl(target,name);fs_lock_leave();return ok;}
+int ext4_link(const char *existing_path,const char *new_path){fs_lock_enter();journal_reserve();int ok=ext4_link_impl(existing_path,new_path);fs_lock_leave();return ok;}
 
 /* ---- Operações por inode (ext4_inode.h) ------------------------------- */
 
@@ -1113,6 +1338,7 @@ int ext4_inode_info(uint32_t inode,ext4_info_t *info){
 int ext4_inode_set(uint32_t inode,unsigned int which,const ext4_info_t *info){
     uint8_t raw[128];
     fs_lock_enter();
+    journal_reserve();
     int ok=mounted&&active_inode!=inode&&inode_read(inode,raw);
     if(ok){
         uint16_t mode=inode_mode(inode,raw);
@@ -1144,6 +1370,7 @@ int ext4_inode_read_start(uint32_t inode,uint32_t *size){
 }
 int ext4_inode_write_begin(uint32_t inode){
     fs_lock_enter();
+    journal_reserve();
     if(!mounted||active_inode||!inode_read(inode,active_inode_data)||
        (rd16(active_inode_data)&0xF000)!=0x8000){fs_lock_leave();return 0;}
     if(!rd32(active_inode_data+12))inode_touch(inode,active_inode_data,ext4_time());
@@ -1152,7 +1379,7 @@ int ext4_inode_write_begin(uint32_t inode){
 }
 int ext4_write_finish_time(uint32_t size,uint32_t time){
     if(!active_inode||!fs_lock_mine())return 0;
-    int ok=ext4_write_finish_at(size,time)&&cache_flush();fs_lock_leave();return ok;
+    int ok=ext4_write_finish_at(size,time)&&finish_flush();fs_lock_leave();return ok;
 }
 int ext4_next_entry(uint32_t directory,uint32_t *position,char name[256],uint32_t *inode,uint8_t *type){
     uint8_t raw[128],data[BLOCK_SIZE];int result=0;
@@ -1184,6 +1411,9 @@ int ext4_next_entry(uint32_t directory,uint32_t *position,char name[256],uint32_
 static uint32_t directory_enter(uint32_t directory){
     fs_lock_enter();uint32_t previous=cwd_inode;cwd_inode=directory;return previous;
 }
+static uint32_t directory_modify(uint32_t directory){
+    uint32_t previous=directory_enter(directory);journal_reserve();return previous;
+}
 static int directory_leave(uint32_t previous,int result){
     cwd_inode=previous;fs_lock_leave();return result;
 }
@@ -1200,13 +1430,13 @@ static int creation_error(const char *name){
 }
 static int no_space(void){return !rd32(super+12)||!rd32(super+16)?-28:-5;}
 int ext4_create_at(uint32_t directory,const char *name,uint16_t mode,uint32_t *inode){
-    uint32_t previous=directory_enter(directory);
+    uint32_t previous=directory_modify(directory);
     int error=creation_error(name);uint8_t type;
     if(!error&&(!ext4_write_impl(name,(const uint8_t*)"",0,mode&07777)||!entry_find(name,inode,&type)))error=no_space();
     return directory_leave(previous,error);
 }
 int ext4_mkdir_at(uint32_t directory,const char *name,uint16_t mode){
-    uint32_t previous=directory_enter(directory),inode;uint8_t type;
+    uint32_t previous=directory_modify(directory),inode;uint8_t type;
     int error=creation_error(name);
     if(!error&&!ext4_mkdir_impl(name))error=no_space();
     if(!error&&(mode&07777)!=0755&&entry_find(name,&inode,&type)){
@@ -1217,7 +1447,7 @@ int ext4_mkdir_at(uint32_t directory,const char *name,uint16_t mode){
 }
 /* Um FIFO é só um inode sem blocos: os dados passam pela memória. */
 int ext4_fifo_at(uint32_t directory,const char *name,uint16_t mode){
-    uint32_t previous=directory_enter(directory),inode;uint8_t raw[128];
+    uint32_t previous=directory_modify(directory),inode;uint8_t raw[128];
     int error=creation_error(name);
     if(!error){
         zero(raw,sizeof(raw));wr16(raw,(uint16_t)(0x1000|(mode&07777)));wr16(raw+26,1);inode_stamp(raw);
@@ -1226,13 +1456,13 @@ int ext4_fifo_at(uint32_t directory,const char *name,uint16_t mode){
     return directory_leave(previous,error);
 }
 int ext4_symlink_at(uint32_t directory,const char *name,const char *target){
-    uint32_t previous=directory_enter(directory);
+    uint32_t previous=directory_modify(directory);
     int error=creation_error(name);
     if(!error&&!ext4_symlink_impl(target,name))error=no_space();
     return directory_leave(previous,error);
 }
 int ext4_link_at(uint32_t inode,uint32_t directory,const char *name){
-    uint32_t previous=directory_enter(directory);uint8_t raw[128];
+    uint32_t previous=directory_modify(directory);uint8_t raw[128];
     int error=creation_error(name);
     if(!error&&!inode_read(inode,raw))error=-5;
     if(!error){
@@ -1248,7 +1478,7 @@ int ext4_link_at(uint32_t inode,uint32_t directory,const char *name){
     return directory_leave(previous,error);
 }
 int ext4_remove_at(uint32_t directory,const char *name,int want_directory){
-    uint32_t previous=directory_enter(directory),inode;uint8_t type,raw[128];int error=0;
+    uint32_t previous=directory_modify(directory),inode;uint8_t type,raw[128];int error=0;
     int found=mounted?dir_lookup(cwd_inode,name,&inode,&type):-1;
     if(found!=1)error=found?-5:-2;
     else if(!inode_read(inode,raw))error=-5;
@@ -1302,7 +1532,7 @@ static int rename_at_impl(uint32_t old_directory,const char *old_name,uint32_t n
     return inode_write(inode,raw)?0:-5;
 }
 int ext4_rename_at(uint32_t old_directory,const char *old_name,uint32_t new_directory,const char *new_name){
-    fs_lock_enter();int error=rename_at_impl(old_directory,old_name,new_directory,new_name);fs_lock_leave();return error;
+    fs_lock_enter();journal_reserve();int error=rename_at_impl(old_directory,old_name,new_directory,new_name);fs_lock_leave();return error;
 }
 int ext4_set_attributes(const char *path,uint16_t mode,uint32_t uid,uint32_t gid,uint32_t mtime){
     uint32_t inode;ext4_info_t info={.mode=mode,.uid=uid,.gid=gid,.mtime=mtime};

@@ -140,6 +140,28 @@ void print_cpu_summary(void)
     print(" gravacoes (");
     print_u32((uint32_t)room_flushes);
     print(" por falta de lugar)\n");
+    ext4_journal_stats_t journal;
+    ext4_journal_stats(&journal);
+    if (!journal.state) print("  Journal ext4: o disco nao tem (make journal)\n");
+    else {
+        print("  Journal ext4: ");
+        print_u32((uint32_t)journal.commits);
+        print(" commits, ");
+        print_u32((uint32_t)journal.blocks);
+        print(journal.state > 0 ? " blocos de metadados\n"
+                                : " blocos de metadados; PARADO por falha, disco so para leitura\n");
+    }
+}
+
+static void journal_task(void *argument)
+{
+    (void)argument;
+    volatile uint32_t never = 0;
+    for (;;) {
+        ext4_journal_service();
+        (void)task_block_on_if_u32_unchanged((uint64_t)(uintptr_t)&never, &never, 0,
+                                             scheduler_ticks() + SCHEDULER_HZ / 5u);
+    }
 }
 
 void kernel_main(uint32_t boot_magic_value, uint32_t boot_info_address)
@@ -189,7 +211,16 @@ void kernel_main(uint32_t boot_magic_value, uint32_t boot_info_address)
     network_stack_ready = network_device_ready;
     if (network_stack_ready) net_init(mac);
     print("maiOs 0.1 - terminal do sistema\nDigite 'help' para ver os comandos.\n\n");
-    if (disk_ready) print("Disco pronto.\n");
+    if (disk_ready) {
+        print("Disco pronto.\n");
+        ext4_journal_stats_t journal;
+        ext4_journal_stats(&journal);
+        if (journal.replayed) {
+            print("Journal do ext4: ");
+            print_u32(journal.replayed);
+            print(" transacoes recuperadas.\n");
+        }
+    }
     else {
         print("Imagem ext4 ausente ou com recursos nao suportados.\n");
         if (virtio_blk_last_error()) {
@@ -219,6 +250,7 @@ void kernel_main(uint32_t boot_magic_value, uint32_t boot_info_address)
     scheduler_init();
     smp_init(boot_magic_value, boot_info_address);
     if (network_stack_ready) net_thread_start();
+    if (disk_ready) (void)task_create(journal_task, 0);
     initialize_realtime();
     print_cpu_summary();
     print("Preparando autenticacao...\n");

@@ -28,6 +28,7 @@ int sync_and_hold_disk(void)
 {
     fs_lock_enter();
     int ok = linux_fs_sync();
+    if (!ext4_shutdown()) ok = 0;
     if (!ok) print("Aviso: falha ao gravar no disco; dados recentes podem ter se perdido.\n");
     return ok;
 }

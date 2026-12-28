@@ -19,6 +19,8 @@ if pgrep -af '^qemu-system-x86_64' >/dev/null; then
     exit 1
 fi
 
+"$(dirname "$0")/../replay-journal.sh" "$disk"
+
 mkdir -p "$(dirname "$compositor")"
 tar --zstd -xOf "$package" apps/firefox/bin/maios-wayland > "$compositor"
 chmod 755 "$compositor"

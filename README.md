@@ -432,9 +432,9 @@ admin, mantenha os apps e middlewares padrão do projeto, rode
 `django-admin migrate` e crie um usuário administrador com
 `django-admin createsuperuser` antes de acessar `/admin/`.
 
-O driver suporta até 256 grupos ext4 com blocos de 1024 bytes. Ele não suporta
-journal, extents, checksums ou partições. A navegação por diretórios é limitada
-a 16 níveis. A imagem criada pelo Makefile desativa journal, extents e checksums.
+O driver suporta até 1024 grupos ext4 com blocos de 1024 bytes (8 GiB). Ele não
+suporta extents, checksums ou partições. A navegação por diretórios é limitada
+a 48 níveis. A imagem criada pelo Makefile desativa extents e checksums.
 O driver usa um cache de blocos de 4 MiB com escrita adiada: gravações só
 marcam o bloco como sujo, e no fim de cada operação de arquivos (quando o fs
 lock é solto) os blocos sujos vão ao disco em ordem, com blocos contíguos
@@ -442,7 +442,30 @@ juntados num pedido só (até 32 KiB). Alocar um bloco escrevia bitmap,
 descritor de grupo, superbloco, inode e dados em pedidos separados; agora cada
 bloco vai uma vez por operação. Arquivos Linux abertos para escrita guardam o
 trecho alterado e regravam só esses blocos no `fsync`/`close`.
-Sem journal, uma queda de energia durante a gravação pode corromper metadados.
+
+O journal protege os metadados de uma queda de energia ou de o QEMU ser fechado no
+meio de uma gravação. O formato é o JBD2 do Linux, no modo `ordered`, então o
+Linux e o `e2fsck` também o recuperam:
+
+- Cada operação de arquivos (criar, apagar, renomear...) entra inteira numa
+  transação ou não entra. O conteúdo dos arquivos não passa pelo log, mas é gravado
+  antes da transação que o referencia. Regravar um arquivo por cima não é atômico:
+  uma queda pode deixar partes da versão nova e da antiga.
+- O commit sai 1 s depois da última escrita, ou a cada 5 s sob escrita contínua, e
+  na hora com `fsync`. Uma queda perde no máximo o que veio depois do último commit.
+- No boot, o maiOS recupera o log e informa quantas transações refez. Com o sistema
+  parado por alguns segundos, ou depois de `halt`, `reboot` e do desligamento, o log
+  fica vazio e a imagem, limpa.
+- Se uma gravação do journal falhar, o disco passa a só aceitar leitura até o próximo
+  boot. O `about` mostra o estado e o número de commits.
+
+As imagens novas já têm journal. Numa imagem criada antes disso, feche o QEMU, faça
+uma cópia dela e rode `make journal` (ou `make journal MAIOS_DISK=...`): ele corrige
+a imagem com o `e2fsck` e cria o journal com o `tune2fs`. Sem journal, o disco
+funciona como antes, e uma queda durante a gravação pode corromper metadados.
+Os comandos do Makefile que alteram a imagem recuperam o log antes; se usar o
+`debugfs -w` à mão, rode primeiro `tools/replay-journal.sh IMAGEM`.
+
 Evite montar a imagem simultaneamente no Linux e no QEMU.
 
 O QEMU conecta uma E1000 com rede de usuário. No boot, o kernel procura a placa

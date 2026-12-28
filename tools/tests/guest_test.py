@@ -10,6 +10,7 @@ Ctrl+C digitado no terminal. No fim, passa o e2fsck no disco usado.
 import os
 import re
 import select
+import shutil
 import socket
 import subprocess
 import sys
@@ -20,6 +21,7 @@ import guest_pacman
 
 PASSWORD = "senha-de-teste-1234"
 CPUS = os.environ.get("GUEST_TEST_CPUS", "4")
+JOURNAL = os.environ.get("GUEST_TEST_JOURNAL", "1") != "0"
 
 
 class Guest:
@@ -194,6 +196,71 @@ def scenario(guest):
     return failed
 
 
+def login(guest, new):
+    guest.expect("Login: ", 300)
+    guest.send("teste\n")
+    guest.expect("[Ss]enha[^\n]*: ")
+    guest.send(PASSWORD + "\n")
+    if new:
+        guest.expect("[Ss]enha[^\n]*: ")
+        guest.send(PASSWORD + "\n")
+    for _ in range(20):  # sai do desktop, que abre sozinho
+        guest.pause(1)
+        guest.send("\x1b")
+        try:
+            guest.expect("maiOs:.*# ", 1)
+            return
+        except AssertionError:
+            pass
+    raise AssertionError("o console de texto não abriu")
+
+
+def power_loss(iso, disk, work):
+    """Mata o QEMU no meio de gravações e sobe o maiOS de novo no mesmo disco."""
+    recovered = 0
+    for turn in range(3):
+        guest = Guest(iso, disk, work)
+        try:
+            login(guest, False)
+            guest.send(f"write duravel{turn} conteudo-{turn}\n")
+            guest.expect("maiOs:.*# ")
+            guest.pause(3)  # o commit sai 1 s depois da última escrita
+            # Um diretório por rodada: o programa não aceita os restos da anterior.
+            for command in (f"mkdir queda{turn}", f"cd queda{turn}"):
+                guest.send(command + "\n")
+                guest.expect("maiOs:.*# ")
+            guest.send("run /files\n")
+            if turn < 2:  # no meio do programa
+                for _ in range(3 + turn * 3):  # são 8 testes
+                    guest.expect("teste [^\n]*: ok", 120)
+            else:  # logo depois do commit, antes de o log ser esvaziado
+                guest.expect("ARQUIVOS: ", 240)
+                guest.pause(1.6)
+        finally:
+            guest.close()
+        check = os.path.join(work, "check.img")
+        shutil.copyfile(disk, check)
+        subprocess.run(["e2fsck", "-p", "-E", "journal_only", check], stdout=subprocess.DEVNULL)
+        result = subprocess.run(["e2fsck", "-fn", check], capture_output=True, text=True)
+        if result.returncode:
+            print("queda: e2fsck encontrou erros:\n" + result.stdout)
+            return True
+        guest = Guest(iso, disk, work)
+        try:
+            login(guest, False)
+            recovered += b"transacoes recuperadas" in guest.log
+            guest.send(f"cat duravel{turn}\n")
+            guest.expect(f"conteudo-{turn}\r?\n")
+            guest.pause(3)
+        finally:
+            guest.close()
+    if not recovered:
+        print("queda: nenhuma tinha journal a recuperar")
+        return True
+    print(f"Quedas no meio de gravacoes: ok ({recovered} de 3 com journal a recuperar)")
+    return False
+
+
 def main():
     iso, signals, files, network, events = sys.argv[1:6]
     with tempfile.TemporaryDirectory() as work:
@@ -203,6 +270,9 @@ def main():
         subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-b", "1024", "-O",
                         "^has_journal,^metadata_csum,^64bit,^extent,^flex_bg,^dir_index", disk],
                        check=True)
+        # GUEST_TEST_JOURNAL=0: um disco como os criados antes de haver journal.
+        if JOURNAL:
+            subprocess.run(["tune2fs", "-j", disk], check=True, stdout=subprocess.DEVNULL)
         for program, name in ((signals, "signals"), (files, "files"), (network, "network"),
                               (events, "events")):
             subprocess.run(["debugfs", "-w", "-R", f"write {program} {name}", disk],
@@ -216,7 +286,15 @@ def main():
             failed = True
         finally:
             guest.close()
-        # Sem journal, o disco precisa estar íntegro assim que o prompt volta.
+        if JOURNAL and not failed:
+            try:
+                failed = power_loss(iso, disk, work)
+            except AssertionError as error:
+                print(f"queda: {error}")
+                failed = True
+        # Recuperado o journal (ou sem ele), o disco precisa estar íntegro.
+        if JOURNAL:
+            subprocess.run(["e2fsck", "-p", "-E", "journal_only", disk], stdout=subprocess.DEVNULL)
         check = subprocess.run(["e2fsck", "-fn", disk], capture_output=True, text=True)
         if check.returncode:
             print("e2fsck encontrou erros:\n" + check.stdout)

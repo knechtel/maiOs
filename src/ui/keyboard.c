@@ -260,7 +260,13 @@ char read_key_mode(int wait)
             if (value) return (char)value;
         }
         if (!wait) return 0;
-        __asm__ volatile ("pause");
+        /* Dorme até o próximo tick. Girar lendo portas ocupava a CPU e, no
+         * QEMU, disputava com a thread de E/S: um pedido ao disco feito por
+         * outra tarefa ficava segundos sem ser atendido. */
+        uint64_t critical = scheduler_critical_suspend();
+        scheduler_critical_resume(critical);
+        if (critical >> 32 || !scheduler_can_block()) __asm__ volatile ("pause");
+        else task_sleep_one_tick();
     }
 }
 

@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include "kernel_stubs.h"
 #include "../../src/fs/ext4.c"
+#include "../../src/fs/journal.c"
 #include "../../src/packages/gitpack.c"
 #include "../../third_party/bearssl/src/hash/sha1.c"
 #include "../../third_party/bearssl/src/codec/enc32be.c"
