@@ -100,7 +100,7 @@ QEMU_DISPLAY_FLAGS ?= -display gtk,zoom-to-fit=on
 # INIT/SIPI. Use QEMU_SMP=1 para testar o caminho de uma CPU só.
 QEMU_SMP ?= 4
 
-.PHONY: all run run-grub run-pvh grub-iso clean micropython-force install-python-stdlib firefox-package firefox-stage gcc-package gcc-stage gcc-install disk journal extents test boot-test guest-test
+.PHONY: all run run-grub run-pvh grub-iso clean micropython-force install-python-stdlib firefox-package firefox-stage gcc-package gcc-stage gcc-install disk disk-4k journal extents test boot-test guest-test
 
 all: $(KERNEL_IMAGE)
 
@@ -283,6 +283,16 @@ journal: $(MAIOS_DISK)
 extents: $(MAIOS_DISK)
 	tools/enable-extents.sh $(MAIOS_DISK)
 
+# Refaz a imagem com blocos de 4 KiB, flex_bg e checksums; guarda a antiga.
+disk-4k: $(MAIOS_DISK) build/copy_disk
+	tools/disk-4k.sh build/copy_disk $(MAIOS_DISK)
+
+build/copy_disk: tools/copy_disk.c Makefile $(ARCH_STAMP)
+	@mkdir -p $(dir $@)
+	$(CC) $(MAIOS_CPPFLAGS) -std=gnu11 -O2 -g -Wall -Wextra -MMD -MP $< -o $@
+
+-include build/copy_disk.d
+
 install-python-stdlib: $(BLANK_DISK) $(PYTHON_STDLIB_ZIP)
 	tools/replay-journal.sh $(BLANK_DISK)
 	python3 tools/install_python_stdlib.py $(BLANK_DISK) $(PYTHON_STDLIB_ZIP)
@@ -357,7 +367,7 @@ build/tests/test_git_checkout: private MAIOS_CPPFLAGS += -Ithird_party/bearssl/i
 
 -include $(HOST_TESTS:=.d)
 
-test: $(HOST_TESTS)
+test: $(HOST_TESTS) build/copy_disk
 	@printf '%s\n' $(HOST_TESTS) | xargs -P 4 -I{} sh -c './{} && echo "{}: OK"'
 	python3 -m unittest discover -s tools/tests -p 'test_*.py'
 

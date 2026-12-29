@@ -447,8 +447,11 @@ grupos (128 GiB com blocos de 4 KiB, 8 GiB com os de 1 KiB):
   e2fsprogs 1.47. O maiOS recupera o próprio log sozinho.
 - Arquivos têm até 4 GiB; os maiores aparecem, mas não abrem. Partições, `bigalloc`,
   `inline_data`, `fast_commit`, cotas e criptografia não são suportados.
-- Imagens com blocos de 1 KiB continuam funcionando. Para passar a 4 KiB é preciso criar
-  outra imagem e copiar os arquivos.
+- Imagens com blocos de 1 KiB continuam funcionando. O `make disk-4k` refaz a
+  imagem (ou a de `MAIOS_DISK=...`) com blocos de 4 KiB, `flex_bg` e checksums: feche o
+  QEMU antes. Ele copia tudo para uma imagem nova, compara as duas e só então as troca; a
+  antiga fica em `images/ext4-5g.img.antes-4k`, que pode ser apagada depois. Atributos
+  estendidos, que o maiOS não usa, não são copiados.
 
 A navegação por diretórios é limitada a 48 níveis.
 Os arquivos novos usam extents: um trecho de até 32768 blocos seguidos ocupa uma
