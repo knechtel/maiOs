@@ -1084,7 +1084,7 @@ static int64_t linux_fork_process(uint64_t *saved_registers, uint64_t child_stac
     uint64_t child_kernel_stack = (uint64_t)(uintptr_t)
         (linux_thread_stacks[slot] + LINUX_THREAD_STACK_SIZE);
     uint64_t child_user_gs = rdmsr64(MSR_KERNEL_GS_BASE);
-    int child_task = task_create_linux_user(registers, saved_registers[12],
+    int child_task = task_create_linux_user(slot, registers, saved_registers[12],
         child_user_stack, saved_registers[4],
         rdmsr64(MSR_FS_BASE), child_user_gs,
         (uint64_t)(uintptr_t)&syscall_cpus[slot], child_kernel_stack,
@@ -2456,7 +2456,6 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
         scheduler_critical_enter();
         unsigned int slot = 0;
         linux_job_hold_ids();
-        /* Reserve an unused CPU context; task creation chooses the same free slot. */
         for (slot = 1; slot < MAIOS_TASK_LIMIT; ++slot) {
             if (!syscall_cpus[slot].kernel_rsp && task_slot_available(slot)) break;
         }
@@ -2477,7 +2476,7 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
         }
         uint64_t child_kstack = (uint64_t)(uintptr_t)
             (linux_thread_stacks[slot] + LINUX_THREAD_STACK_SIZE);
-        int tid = task_create_linux_user(registers, saved_registers[12], a2,
+        int tid = task_create_linux_user(slot, registers, saved_registers[12], a2,
             saved_registers[4], child_fs, child_gs,
             (uint64_t)(uintptr_t)&syscall_cpus[slot], child_kstack,
             memory_current_address_space());

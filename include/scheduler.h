@@ -11,7 +11,10 @@ typedef void (*task_entry_t)(void *argument);
 
 /* Cria uma tarefa de kernel. Retorna seu identificador ou -1 se a tabela lotou. */
 int task_create(task_entry_t entry, void *argument);
-int task_create_linux_user(const uint64_t registers[15], uint64_t rip,
+/* Cria a tarefa na vaga `slot`, já escolhida por quem chama (a área de syscall e
+ * a pilha passadas são as dela). Procurar aqui de novo podia dar outra vaga: a de
+ * uma tarefa que terminou fica livre a qualquer momento, sem o kernel lock. */
+int task_create_linux_user(unsigned int slot, const uint64_t registers[15], uint64_t rip,
                            uint64_t rsp, uint64_t rflags,
                            uint64_t fs_base, uint64_t gs_base,
                            uint64_t kernel_gs_base, uint64_t kernel_stack_top,

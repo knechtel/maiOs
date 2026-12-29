@@ -153,6 +153,7 @@ void scheduler_init(void)
     idt_set_gate(LAPIC_SPURIOUS_VECTOR, interrupt_ignore_stub, 0x8E);
     for (unsigned int vector = 0; vector < 32; ++vector)
         idt_set_gate(vector, (void (*)(void))linux_exception_stub_table[vector], 0x8E);
+    idt[8].ist = 1; /* double fault: pilha própria (percpu.c) */
     linux_compat_init();
     __asm__ volatile("fninit; fxsave %0" : "=m"(initial_fpu_state));
     for (unsigned int i = 0; i < MAIOS_TASK_LIMIT; ++i)
@@ -253,7 +254,7 @@ int task_create(task_entry_t entry, void *argument)
     return id;
 }
 
-int task_create_linux_user(const uint64_t registers[15], uint64_t rip,
+int task_create_linux_user(unsigned int slot, const uint64_t registers[15], uint64_t rip,
                            uint64_t rsp, uint64_t rflags,
                            uint64_t fs_base, uint64_t gs_base,
                            uint64_t kernel_gs_base, uint64_t linux_kernel_stack,
@@ -262,13 +263,12 @@ int task_create_linux_user(const uint64_t registers[15], uint64_t rip,
     if (!registers || !linux_kernel_stack || !address_space) return -1;
     uint64_t flags = kernel_lock_irqsave();
     int id = -1;
-    for (unsigned int i = 1; i < MAIOS_TASK_LIMIT; ++i) {
-        if (tasks[i].state != TASK_UNUSED || tasks[i].on_cpu || slot_held[i]) continue;
+    if (task_slot_available(slot)) {
         unsigned int group;
         for (group = 0; group < MAIOS_TASK_LIMIT; ++group)
             if (!linux_file_group_refs[group]) break;
-        if (group == MAIOS_TASK_LIMIT) break;
-        task_t *task = &tasks[i];
+        if (group == MAIOS_TASK_LIMIT) goto done;
+        task_t *task = &tasks[slot];
         uint64_t *sp = task->storage + STACK_SIZE / sizeof(uint64_t);
         *--sp = 0x2b; *--sp = rsp; *--sp = rflags | 0x200;
         *--sp = 0x33; *--sp = rip;
@@ -284,16 +284,16 @@ int task_create_linux_user(const uint64_t registers[15], uint64_t rip,
         task->kernel_gs_base = kernel_gs_base;
         task->kernel_stack_top = linux_kernel_stack;
         task->address_space = address_space;
-        linux_file_groups[i] = (uint8_t)group;
+        linux_file_groups[slot] = (uint8_t)group;
         linux_file_group_refs[group] = 1;
         __asm__ volatile("fxsave %0" : "=m"(tasks[current_task].fpu_state));
         for (unsigned int n = 0; n < sizeof(initial_fpu_state); ++n)
             task->fpu_state[n] = tasks[current_task].fpu_state[n];
         task->state = TASK_READY;
-        id = (int)i;
+        id = (int)slot;
         kick_idle_cpu();
-        break;
     }
+done:
     if (id < 0) {
         /* Every Linux thread is a task; say so instead of failing silently. */
         extern void maios_linux_console_write(const char *text, size_t length);
