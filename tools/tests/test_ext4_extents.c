@@ -6,8 +6,10 @@
 #include <string.h>
 #include <unistd.h>
 #include "kernel_stubs.h"
+#include "ext4_formats.h"
 #include "../../src/fs/ext4.c"
 #include "../../src/fs/journal.c"
+#include "../../src/fs/crc32c.c"
 
 #define DISK_SIZE (32768u * 1024u)
 #define BLOCKS 12000u
@@ -53,18 +55,14 @@ static void check_disk(void)
     snprintf(line, sizeof(line), "e2fsck -fn %s >%s 2>&1 || { cat %s; false; }", image_path, dump_path, dump_path);
     assert(!system(line));
 }
+static unsigned int format_index;
+static uint32_t units; /* unidades de 1 KiB por bloco do disco */
 static void format(int journal)
 {
-    char line[512];
     mounted = 0;
-    memset(disk, 0, DISK_SIZE);
-    save_image();
-    snprintf(line, sizeof(line), "mke2fs -q -F -t ext4 -b 1024 -O ^has_journal,^metadata_csum,"
-             "^64bit,extent,^flex_bg,^dir_index %s", image_path);
-    assert(!system(line));
-    snprintf(line, sizeof(line), "tune2fs -j %s >/dev/null 2>&1", image_path);
-    assert(!journal || !system(line));
+    ext4_format_image(image_path, format_index, journal, DISK_SIZE);
     load_image();
+    units = 1u << rd32(disk + 1024 + 24);
 }
 
 /* Versão gravada em cada bloco (0: buraco) e tamanho do arquivo. */
@@ -128,7 +126,7 @@ static void test_patterns(int journal)
     uint8_t raw[128];
     uint32_t version = 0, depth_seen = 0;
     format(journal);
-    assert(ext4_mount() && use_extents && journaled == journal);
+    assert(ext4_mount() && journaled == journal && block_size == units * 1024u);
     assert(ext4_write("vizinho", (const uint8_t *)"x", 1) && ext4_sync(0));
     uint32_t free_before = rd32(super + 12);
     for (int pattern = 0; pattern < 6; ++pattern) {
@@ -140,12 +138,12 @@ static void test_patterns(int journal)
         case 0:
             for (uint32_t i = 0; i < BLOCKS; ++i) write_block(i, version);
             break;
-        case 1: for (uint32_t i = 0; i < BLOCKS; i += 2) write_block(i, version); break;       /* só buracos */
-        case 2: for (uint32_t i = BLOCKS; i--;) if (i % 3) write_block(i, version); break;     /* de trás para a frente */
+        case 1: for (uint32_t i = 0; i < BLOCKS; ++i) if (i / units % 2 == 0) write_block(i, version); break; /* só buracos */
+        case 2: for (uint32_t i = BLOCKS; i--;) if (i / units % 3) write_block(i, version); break;     /* de trás para a frente */
         case 3: for (uint32_t i = 0; i < 5000; ++i) write_block((uint32_t)rand() % BLOCKS, version); break;
         case 4: /* ímpares, depois os buracos entre eles */
-            for (uint32_t i = 1; i < BLOCKS; i += 2) write_block(i, version);
-            for (uint32_t i = 0; i < BLOCKS; i += 2) write_block(i, version);
+            for (uint32_t i = 0; i < BLOCKS; ++i) if (i / units % 2) write_block(i, version);
+            for (uint32_t i = 0; i < BLOCKS; ++i) if (i / units % 2 == 0) write_block(i, version);
             break;
         default: write_block(BLOCKS - 1, version); break;
         }
@@ -154,11 +152,11 @@ static void test_patterns(int journal)
         check_disk();
         check_dump("f");
         inode_of("f", raw);
-        assert(rd32(raw + 32) & INODE_EXTENTS);
-        if (rd16(raw + 46) > depth_seen) depth_seen = rd16(raw + 46);
+        assert(!(rd32(raw + 32) & INODE_EXTENTS) == !use_extents);
+        if (use_extents && rd16(raw + 46) > depth_seen) depth_seen = rd16(raw + 46);
         if (pattern == 0) {
             /* Em ordem, quase tudo contíguo: a raiz basta e a leitura usa pedidos grandes. */
-            assert(rd16(raw + 46) == 0 && rd16(raw + 42) <= 4);
+            assert(!use_extents || (rd16(raw + 46) == 0 && rd16(raw + 42) <= 4));
             mounted = 0;
             assert(ext4_mount());
             reads = 0;
@@ -179,7 +177,7 @@ static void test_patterns(int journal)
         assert(rd32(super + 12) == free_before);
         check_disk();
     }
-    assert(depth_seen >= 2);
+    assert(!use_extents || depth_seen >= 2);
 }
 
 /* Arquivo do Linux com blocos reservados pelo fallocate: zeros até a escrita. */
@@ -190,7 +188,9 @@ static void test_unwritten(int journal)
         format(journal);
         save_image();
         debugfs("write /dev/null g");
-        debugfs("fallocate g 0 1999");
+        char command[64];
+        snprintf(command, sizeof(command), "fallocate g 0 %u", 2000u / units - 1u);
+        debugfs(command);
         debugfs("sif g size 2048000");
         load_image();
         assert(ext4_mount());
@@ -233,11 +233,12 @@ static void test_names(void)
     assert(ext4_chdir("/") && ext4_delete("d"));
     check_disk();
 
+    int extents = use_extents;
     use_extents = 0; /* como num disco que ganhou extents depois */
     static uint8_t data[900000];
     memset(data, 7, sizeof(data));
     assert(ext4_write("antigo", data, sizeof(data)));
-    use_extents = 1;
+    use_extents = extents;
     check_disk();
     assert(ext4_write("antigo", data, 100000) && ext4_write("novo", data, sizeof(data)));
     check_disk();
@@ -276,8 +277,8 @@ static void test_full(void)
     assert(ext4_mount() && ext4_write("a", data, 1) && ext4_sync(0));
     uint32_t free_before = rd32(super + 12), i = 0;
     assert(ext4_write_begin("f"));
-    while (ext4_write_block(i, data, sizeof(data))) i += 2;
-    assert(ext4_write_finish(i * 1024u) && rd32(super + 12) < 4);
+    while (ext4_write_block(i, data, sizeof(data))) i += 2 * units;
+    assert(ext4_write_finish(i * 1024u) && rd32(super + 12) < 6);
     check_disk();
     inode_of("f", raw);
     assert(rd16(raw + 46) >= 2 && ext4_unlink("f") && ext4_sync(0) && rd32(super + 12) == free_before);
@@ -290,13 +291,20 @@ int main(void)
     assert(fd >= 0 && !close(fd));
     fd = mkstemp(dump_path);
     assert(fd >= 0 && !close(fd));
-    for (int journal = 0; journal < 2; ++journal) {
-        test_patterns(journal);
-        test_unwritten(journal);
+    for (format_index = 0; format_index < EXT4_FORMATS; ++format_index) {
+        /* Com e sem journal só no formato antigo e no padrão. */
+        int both = format_index == 0 || format_index == 2;
+        for (int journal = !both; journal < 2; ++journal) {
+            test_patterns(journal);
+            if (use_extents) test_unwritten(journal);
+        }
+        test_names();
+        if (use_extents) {
+            test_corrupt();
+            test_full();
+        }
+        printf("extents: %s OK\n", ext4_formats[format_index].name);
     }
-    test_names();
-    test_corrupt();
-    test_full();
     unlink(image_path);
     unlink(dump_path);
     return 0;

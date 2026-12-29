@@ -232,6 +232,8 @@ void kernel_main(uint32_t boot_magic_value, uint32_t boot_info_address)
             print("Diagnostico ext4: ");
             print_u32((uint32_t)ext4_mount_last_error());
             put_char('\n');
+            if (ext4_mount_last_error() >= 8)
+                print("Rode e2fsck -f na imagem, no Linux, com o maiOS desligado.\n");
         }
     }
     if (network_device_ready) {

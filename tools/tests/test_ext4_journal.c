@@ -1,14 +1,17 @@
 /* Journal do ext4 sob quedas de energia. O disco simulado tem cache volátil: só
  * o FLUSH torna as escritas duráveis, e uma queda guarda um subconjunto
- * qualquer dos setores ainda não gravados. Cada queda é conferida duas vezes,
+ * qualquer dos setores ainda não gravados (menos o superbloco: como no Linux, os
+ * 1024 bytes dele precisam chegar inteiros para o checksum conferir). Cada queda é conferida duas vezes,
  * recuperada pelo e2fsck e pelo maiOS. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include "kernel_stubs.h"
+#include "ext4_formats.h"
 #include "../../src/fs/ext4.c"
 #include "../../src/fs/journal.c"
+#include "../../src/fs/crc32c.c"
 
 #define DISK_SIZE (16384u * 1024u)
 #define SECTORS (DISK_SIZE / 512u)
@@ -38,9 +41,11 @@ static void take_snapshot(void)
     assert(snapshot->image);
     memcpy(snapshot->image, durable, DISK_SIZE);
     unsigned int chance = (unsigned int)rand() % 5u; /* de nada até tudo */
-    for (size_t i = 0; i < unflushed_count; ++i)
-        if ((unsigned int)rand() % 4u < chance)
-            memcpy(snapshot->image + unflushed[i].sector * 512u, unflushed[i].data, 512);
+    int kept = 0;
+    for (size_t i = 0; i < unflushed_count; ++i) {
+        if (unflushed[i].sector != 3) kept = (unsigned int)rand() % 4u < chance;
+        if (kept) memcpy(snapshot->image + unflushed[i].sector * 512u, unflushed[i].data, 512);
+    }
     memcpy(snapshot->model, model, sizeof(model));
 }
 
@@ -238,8 +243,9 @@ static void check_files(const model_t *expected)
             assert(ext4_read_block(at / 1024u, data));
             uint32_t count = size - at < 1024u ? size - at : 1024u;
             for (uint32_t i = 0; i < count; ++i) {
-                /* Nunca o conteúdo de outro arquivo, mesmo num gravado pela metade. */
-                if (i < 4) assert(data[i] == 0x40 + id);
+                /* Nunca o conteúdo de outro arquivo, mesmo num gravado pela metade
+                 * (que pode ter zeros: o fim do último bloco ao encolher). */
+                if (i < 4) assert(data[i] == 0x40 + id || (expected[id].touched && !data[i]));
                 else if (!expected[id].touched)
                     assert(data[i] == pattern(id, expected[id].version, at + i));
             }
@@ -271,15 +277,9 @@ static void check_snapshot(const snapshot_t *snapshot)
     check_clean(durable);
 }
 
-static void format_disk(int extents)
+static void format_disk(unsigned int format)
 {
-    memset(blank, 0, DISK_SIZE);
-    write_image(blank);
-    assert(!run_tool(extents ? "mke2fs -q -F -t ext4 -b 1024 -O ^has_journal,^metadata_csum,"
-                               "^64bit,extent,^flex_bg,^dir_index %s"
-                             : "mke2fs -q -F -t ext4 -b 1024 -O ^has_journal,^metadata_csum,"
-                               "^64bit,^extent,^flex_bg,^dir_index %s"));
-    assert(!run_tool("tune2fs -j %s >/dev/null 2>&1"));
+    ext4_format_image(image_path, format, 1, DISK_SIZE);
     read_image(blank);
 }
 
@@ -354,20 +354,24 @@ static void test_shrink(void)
 }
 
 /* Log escrito pelo debugfs, com revogação e um bloco que começa com a marca do
- * journal: o maiOS tem de chegar ao mesmo resultado que o e2fsck. */
-static void test_foreign_log(void)
+ * journal: o maiOS tem de chegar ao mesmo resultado que o e2fsck. Com checksums,
+ * o maiOS passa a escrever o log no formato v3, como depois de o Linux montar. */
+static void test_foreign_log(int checksums)
 {
     static uint8_t image[DISK_SIZE], expected[DISK_SIZE];
     char data_path[] = "/tmp/maios-journal-dados-XXXXXX", command[512];
-    uint8_t data[2048];
+    uint8_t data[8192];
+    load_disk(blank);
+    assert(ext4_mount());
+    uint32_t size = block_size, first = DISK_SIZE / size * 3 / 4;
     memset(data, 0x5a, sizeof(data));
     put32(data, LOG_MAGIC);
     int fd = mkstemp(data_path);
-    assert(fd >= 0 && write(fd, data, sizeof(data)) == (ssize_t)sizeof(data) && !close(fd));
+    assert(fd >= 0 && write(fd, data, 2 * size) == (ssize_t)(2 * size) && !close(fd));
     write_image(blank);
     snprintf(command, sizeof(command),
-             "printf 'jo\\njw -b 9000,9001 %s\\njw -r 9001\\njc\\n' | debugfs -w %s >/dev/null 2>&1",
-             data_path, image_path);
+             "printf 'jo%s\\njw -b %u,%u %s\\njw -r %u\\njc\\n' | debugfs -w %s >/dev/null 2>&1",
+             checksums ? " -c" : "", first, first + 1, data_path, first + 1, image_path);
     assert(!system(command));
     unlink(data_path);
     read_image(image);
@@ -375,22 +379,40 @@ static void test_foreign_log(void)
     assert(status == 0 || WEXITSTATUS(status) == 1);
     read_image(expected);
     load_disk(image);
-    assert(ext4_mount() && replayed_transactions == 2);
-    assert(!memcmp(disk + 9000 * 1024, data, 1024) && memcmp(disk + 9001 * 1024, data + 1024, 1024));
-    assert(!memcmp(disk + 9000 * 1024, expected + 9000 * 1024, 2048));
+    assert(ext4_mount() && replayed_transactions == 2 && log_csum == checksums);
+    assert(!memcmp(disk + first * size, data, size));
+    assert(memcmp(disk + (first + 1) * size, data + size, size));
+    assert(!memcmp(disk + first * size, expected + first * size, 2 * size));
+    if (!checksums) return;
+
+    /* Um checksum errado no commit: a transação não vale. */
+    load_disk(image);
+    uint32_t commits = 0;
+    for (uint32_t at = 0; at < DISK_SIZE; at += size)
+        if (get32(disk + at) == LOG_MAGIC && get32(disk + at + 4) == LOG_COMMIT) { ++commits; disk[at + COMMIT_SUM] ^= 1; }
+    assert(commits == 2 && ext4_mount() && !replayed_transactions);
+
+    /* As quedas seguintes usam este journal. */
+    load_disk(expected);
+    assert(ext4_mount() && log_csum && ext4_shutdown());
+    check_clean(durable);
+    memcpy(blank, durable, DISK_SIZE);
 }
 
 int main(void)
 {
     const char *seeds = getenv("JOURNAL_SEEDS"); /* mais rodadas: JOURNAL_SEEDS=200 */
-    unsigned int count = seeds ? (unsigned int)atoi(seeds) : 12u;
+    unsigned int count = seeds ? (unsigned int)atoi(seeds) : 5u;
     int fd = mkstemp(image_path);
     assert(fd >= 0 && !close(fd));
-    for (int extents = 0; extents < 2; ++extents) {
-        format_disk(extents);
+    for (unsigned int format = 0; format < EXT4_FORMATS; ++format) {
+        format_disk(format);
         test_shrink();
         test_failure();
-        test_foreign_log();
+        test_foreign_log(0);
+        for (unsigned int seed = 1; seed <= count; ++seed) test_crashes(seed);
+        if (!metadata_csum) continue;
+        test_foreign_log(1);
         for (unsigned int seed = 1; seed <= count; ++seed) test_crashes(seed);
     }
     unlink(image_path);

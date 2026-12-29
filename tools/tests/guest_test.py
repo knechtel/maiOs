@@ -21,9 +21,12 @@ import guest_pacman
 
 PASSWORD = "senha-de-teste-1234"
 CPUS = os.environ.get("GUEST_TEST_CPUS", "4")
+# GUEST_TEST_DISK=antigo: blocos de 1 KiB sem flex_bg nem checksums, em vez do padrão
+# do mkfs.ext4. Só nele valem as outras duas variáveis.
+OLD_DISK = os.environ.get("GUEST_TEST_DISK") == "antigo"
 # GUEST_TEST_EXTENTS=0: um disco com blocos indiretos, como os antigos.
 EXTENTS = "^extent" if os.environ.get("GUEST_TEST_EXTENTS") == "0" else "extent"
-JOURNAL = os.environ.get("GUEST_TEST_JOURNAL", "1") != "0"
+JOURNAL = not OLD_DISK or os.environ.get("GUEST_TEST_JOURNAL", "1") != "0"
 
 
 class Guest:
@@ -269,11 +272,11 @@ def main():
         disk = os.path.join(work, "disk.img")
         with open(disk, "wb") as image:
             image.truncate(64 << 20)
-        subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-b", "1024", "-O",
-                        f"^has_journal,^metadata_csum,^64bit,{EXTENTS},^flex_bg,^dir_index", disk],
+        options = ["-b", "1024", "-O", f"^has_journal,^metadata_csum,^64bit,{EXTENTS},^flex_bg,^dir_index"]
+        subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", *(options if OLD_DISK else ["-b", "4096"]), disk],
                        check=True)
         # GUEST_TEST_JOURNAL=0: um disco como os criados antes de haver journal.
-        if JOURNAL:
+        if OLD_DISK and JOURNAL:
             subprocess.run(["tune2fs", "-j", disk], check=True, stdout=subprocess.DEVNULL)
         for program, name in ((signals, "signals"), (files, "files"), (network, "network"),
                               (events, "events")):

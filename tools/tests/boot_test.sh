@@ -21,7 +21,7 @@ fail() {
 }
 
 truncate -s 64M "$work/disk.img"
-# O mesmo formato que o Makefile usa nas imagens vazias.
+# O formato das imagens antigas; o guest_test.py usa o padrão do mkfs.ext4.
 mke2fs -q -F -t ext4 -b 1024 \
     -O ^has_journal,^metadata_csum,^64bit,extent,^flex_bg,^dir_index "$work/disk.img" || exit 1
 touch "$log"

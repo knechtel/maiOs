@@ -129,7 +129,7 @@ KERNEL_OBJECTS = \
     $(OBJ_DIR)/packages/transaction.o \
     $(OBJ_DIR)/packages/gitpack.o $(OBJ_DIR)/packages/syncdb.o \
     $(OBJ_DIR)/ui/terminal_auth.o $(OBJ_DIR)/ui/login_screen.o $(OBJ_DIR)/ui/desktop_theme.o \
-    $(OBJ_DIR)/fs/ext4.o $(OBJ_DIR)/fs/journal.o $(OBJ_DIR)/fs/virtio_blk.o \
+    $(OBJ_DIR)/fs/ext4.o $(OBJ_DIR)/fs/journal.o $(OBJ_DIR)/fs/crc32c.o $(OBJ_DIR)/fs/virtio_blk.o \
     $(OBJ_DIR)/net/e1000.o $(OBJ_DIR)/net/net.o $(OBJ_DIR)/net/netsock.o $(OBJ_DIR)/net/netthread.o \
     $(OBJ_DIR)/net/https.o $(OBJ_DIR)/net/https_roots.o \
     $(DROPBEAR_OBJECT) $(SSH_SHELL_OBJECT) \
@@ -240,16 +240,18 @@ build/bearssl/%.o: third_party/bearssl/src/%.c $(ARCH_STAMP)
 $(BEARSSL_LIBRARY): $(BEARSSL_OBJECTS)
 	$(AR) rcs $@ $(BEARSSL_OBJECTS)
 
+# O formato padrão do mkfs.ext4, que o maiOS lê desde que tem flex_bg e checksums.
+MAKE_EXT4 = mke2fs -q -F -t ext4 -b 4096
+
 $(BLANK_DISK):
 	@mkdir -p $(dir $@)
 	truncate -s 2G $@
-	mke2fs -q -F -t ext4 -b 1024 -O ^has_journal,^metadata_csum,^64bit,extent,^flex_bg,^dir_index $@
-	tune2fs -j $@ >/dev/null
+	$(MAKE_EXT4) $@
 
 # Copia a imagem de origem (mantendo o que já está instalado), corrige-a com
 # e2fsck (resize2fs exige um sistema de arquivos limpo) e a aumenta. Sem a
-# origem, cria uma imagem vazia do tamanho pedido. O driver do maiOS aceita
-# até 8 GiB com blocos de 1 KiB.
+# origem, cria uma imagem vazia do tamanho pedido. A cópia mantém os blocos da
+# origem: com os de 1 KiB o driver do maiOS aceita até 8 GiB; com os de 4 KiB, 128.
 $(MAIOS_DISK):
 	@mkdir -p $(dir $@)
 	@if [ -f "$(MAIOS_DISK_SOURCE)" ]; then \
@@ -267,8 +269,7 @@ $(MAIOS_DISK):
 	else \
 		echo "Criando $@ vazia ($(MAIOS_DISK_SIZE))"; \
 		truncate -s $(MAIOS_DISK_SIZE) "$@.tmp" && \
-		mke2fs -q -F -t ext4 -b 1024 -O ^has_journal,^metadata_csum,^64bit,extent,^flex_bg,^dir_index "$@.tmp" && \
-		tune2fs -j "$@.tmp" >/dev/null && \
+		$(MAKE_EXT4) "$@.tmp" && \
 		mv "$@.tmp" "$@" || { rm -f "$@.tmp"; exit 1; }; \
 	fi
 
@@ -357,7 +358,7 @@ build/tests/test_git_checkout: private MAIOS_CPPFLAGS += -Ithird_party/bearssl/i
 -include $(HOST_TESTS:=.d)
 
 test: $(HOST_TESTS)
-	@set -e; for t in $(HOST_TESTS); do ./$$t; echo "$$t: OK"; done
+	@printf '%s\n' $(HOST_TESTS) | xargs -P 4 -I{} sh -c './{} && echo "{}: OK"'
 	python3 -m unittest discover -s tools/tests -p 'test_*.py'
 
 # Sobe a ISO no QEMU com um disco vazio e confere a serial.

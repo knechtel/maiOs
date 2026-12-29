@@ -11,7 +11,7 @@
  * a confirma e em seguida escreve os blocos no lugar (checkpoint), então o log
  * tem no máximo as duas últimas transações. Quem chama segura o fs lock. */
 
-#define JOURNAL_MAX_BLOCKS 65536u /* o maior que o mke2fs cria para 8 GiB */
+#define JOURNAL_MAX_BLOCKS 131072u /* o maior que o mke2fs cria até 128 GiB */
 
 typedef struct {
     /* Grava no superbloco do ext4, no lugar, a marca "precisa de recuperação". */
@@ -24,8 +24,8 @@ typedef struct {
  * confirmadas que não chegaram ao lugar. 1, 0 (erro de disco ou log inválido)
  * ou -1 (recurso não suportado: só o e2fsck resolve). */
 uint32_t *journal_map(void);
-int journal_open(uint32_t length, uint32_t fs_blocks, const journal_host_t *host,
-                 uint32_t *replayed);
+int journal_open(uint32_t length, uint32_t fs_blocks, uint32_t block_bytes,
+                 const journal_host_t *host, uint32_t *replayed);
 void journal_reset(void); /* esquece tudo, sem gravar */
 
 /* Cópia do bloco na transação aberta, ou 0. */

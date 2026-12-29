@@ -14,8 +14,11 @@ typedef struct {
 } ext4_entry_t;
 
 int ext4_mount(void);
-/* Block (1 KiB) and inode totals and free counts from the superblock. */
+/* Totals and free counts of blocks (in units of 1 KiB, whatever the disk uses) and inodes. */
 void ext4_space(uint64_t *blocks, uint64_t *free_blocks, uint64_t *inodes, uint64_t *free_inodes);
+/* 0 ou por que a montagem falhou: 1 a 3 disco, 4 não é ext4, 5 e 7 geometria, 6
+ * recurso não suportado, 8 descritores de grupo, 9 posição dos metadados, 10 e 11
+ * journal (inválido ou não suportado), 12 precisa do e2fsck, 13 superbloco. */
 int ext4_mount_last_error(void);
 /* Cache de blocos com escrita adiada: blocos escritos, gravações (e quantas
  * por falta de lugar) e pedidos de escrita mandados ao disco. */
@@ -53,6 +56,8 @@ int ext4_readlink(const char *path, char *target, size_t capacity);
 /* Look up a name in the current directory: found (1), absent (0), error (-1). */
 int ext4_entry_exists(const char *name);
 int ext4_entry_type(const char *name);
+/* Leitura e escrita vão em unidades de 1 KiB (index conta unidades), qualquer que
+ * seja o tamanho do bloco do disco (1, 2 ou 4 KiB). */
 int ext4_read_start(const char *name, uint32_t *size);
 int ext4_read_block(uint32_t index, uint8_t *data);
 void ext4_read_end(void);

@@ -11,7 +11,7 @@
 #define EXTENT_DEPTH 5u
 #define EXTENT_LENGTH 32768u
 #define EXTENT_ROOT_MAX 4u
-#define EXTENT_NODE_MAX ((BLOCK_SIZE-EXTENT_ENTRY)/EXTENT_ENTRY)
+#define EXTENT_NODE_MAX ((block_size-EXTENT_ENTRY)/EXTENT_ENTRY)
 
 typedef struct { uint32_t logical,length,start; uint8_t unwritten; } extent_t;
 
@@ -19,8 +19,11 @@ typedef struct { uint32_t logical,length,start; uint8_t unwritten; } extent_t;
 static struct {
     uint32_t block; /* 0: a raiz, no inode */
     uint32_t at;    /* última entrada que começa até o bloco procurado */
-    uint8_t data[BLOCK_SIZE];
+    uint8_t data[BLOCK_MAX];
 } extent_path[EXTENT_DEPTH+1];
+/* Semente dos checksums dos nós do inode em uso (ext4_csum.h). */
+static uint32_t extent_seed;
+static void extent_use(uint32_t ino,const uint8_t *raw){if(metadata_csum)extent_seed=inode_seed(ino,raw);}
 
 static uint8_t *node_entry(uint8_t *node,uint32_t i){return node+EXTENT_ENTRY*(i+1);}
 static uint32_t node_count(const uint8_t *node){return rd16(node+2);}
@@ -63,13 +66,20 @@ static int node_valid(uint8_t *node,uint32_t max,uint32_t depth){
     if(depth)return node_count(node)!=0;
     for(uint32_t i=0;i<node_count(node);i++){
         extent_t extent=extent_get(node,i);
-        if(!extent.length||rd16(node_entry(node,i)+6)||extent.start<first_data_block||
+        if(!extent.length||rd16(node_entry(node,i)+6)||extent.start<=super_block()||
            extent.start>=blocks_count||extent.length>blocks_count-extent.start)return 0;
     }
     return 1;
 }
+/* O checksum de um nó fica logo depois da última entrada possível. */
+static uint32_t node_tail(const uint8_t *node){return EXTENT_ENTRY*(node_max(node)+1);}
 static int node_read(uint32_t block,uint8_t *node,uint32_t depth){
-    return block>=first_data_block&&block_read(block,node)&&node_valid(node,EXTENT_NODE_MAX,depth);
+    return block>super_block()&&block_read(block,node)&&node_valid(node,EXTENT_NODE_MAX,depth)&&
+           (!metadata_csum||rd32(node+node_tail(node))==crc32c(extent_seed,node,node_tail(node)));
+}
+static int node_write(uint32_t block,uint8_t *node){
+    if(metadata_csum)wr32(node+node_tail(node),crc32c(extent_seed,node,node_tail(node)));
+    return block_write(block,node);
 }
 
 static void extent_init(uint8_t *raw){
@@ -85,7 +95,7 @@ static void extent_set_first(uint8_t *raw,uint32_t block){
 static int extent_find(const uint8_t *raw,uint32_t logical,uint32_t *depth){
     uint32_t levels=rd16(raw+46);
     if(levels>EXTENT_DEPTH)return 0;
-    zero(extent_path[0].data,BLOCK_SIZE);
+    zero(extent_path[0].data,block_size);
     copy(extent_path[0].data,raw+40,60);extent_path[0].block=0;
     if(!node_valid(extent_path[0].data,EXTENT_ROOT_MAX,levels))return 0;
     for(uint32_t level=0;;level++){
@@ -103,7 +113,7 @@ static int extent_find(const uint8_t *raw,uint32_t logical,uint32_t *depth){
     }
 }
 static int extent_save(uint8_t *raw,uint32_t level){
-    if(level)return block_write(extent_path[level].block,extent_path[level].data);
+    if(level)return node_write(extent_path[level].block,extent_path[level].data);
     copy(raw+40,extent_path[0].data,60);return 1; /* quem chamou grava o inode */
 }
 /* O extent que contém o bloco: 1, 0 (buraco) ou -1. */
@@ -118,7 +128,7 @@ static int extent_lookup(const uint8_t *raw,uint32_t logical,extent_t *extent,ui
 /* Abre lugar numa folha cheia: divide o nó cheio mais alto ou, se a raiz também
  * está cheia, a desce para um bloco. Precisa de um caminho recém-carregado. */
 static int extent_make_room(uint8_t *raw,uint32_t depth){
-    static uint8_t fresh[BLOCK_SIZE];
+    static uint8_t fresh[BLOCK_MAX];
     uint32_t level=depth,block;
     while(level&&node_count(extent_path[level-1].data)==node_max(extent_path[level-1].data))level--;
     uint8_t *node=extent_path[level].data;
@@ -129,7 +139,7 @@ static int extent_make_room(uint8_t *raw,uint32_t depth){
     node_header(fresh,moved,EXTENT_NODE_MAX,depth-level);
     copy(node_entry(fresh,0),node_entry(node,kept),moved*EXTENT_ENTRY);
     uint32_t first=rd32(node_entry(fresh,0));
-    int ok=block_write(block,fresh);
+    int ok=node_write(block,fresh);
     if(!level){
         zero(node,60);node_header(node,1,EXTENT_ROOT_MAX,depth+1);
         index_put(node,0,first,block);
@@ -140,7 +150,7 @@ static int extent_make_room(uint8_t *raw,uint32_t depth){
         node_open_gap(parent,at);index_put(parent,at,first,block);
         ok=ok&&extent_save(raw,level)&&extent_save(raw,level-1);
     }
-    wr32(raw+28,rd32(raw+28)+2);
+    count_block(raw);
     return ok;
 }
 /* Um extent novo, que não se sobrepõe a nenhum outro. */
@@ -191,22 +201,22 @@ static int extent_convert(uint8_t *raw,uint32_t depth,extent_t old,uint32_t logi
 
 /* Mesmo contrato de inode_map_block(): 1, 2 (buraco, só sem create) ou 0. */
 static int extent_map_block(uint32_t ino,uint8_t *raw,uint32_t logical,int create,uint32_t *result){
-    extent_t extent={0,0,0,0};uint32_t depth,block;uint8_t empty[BLOCK_SIZE];
+    extent_t extent={0,0,0,0};uint32_t depth,block;
+    extent_use(ino,raw);
     int found=extent_lookup(raw,logical,&extent,&depth);
     *result=0;
     if(found<0)return 0;
     if(found&&!extent.unwritten){*result=extent.start+(logical-extent.logical);return 1;}
     if(!create)return 2;
-    zero(empty,sizeof(empty));
     if(found){
         block=extent.start+(logical-extent.logical);
-        if(!data_write(block,empty)||!extent_convert(raw,depth,extent,logical))return 0;
+        if(!data_write(block,zero_block)||!extent_convert(raw,depth,extent,logical))return 0;
         *result=block;return inode_write(ino,raw);
     }
     uint8_t *leaf=extent_path[depth].data;uint32_t at=extent_path[depth].at;
     int previous=node_count(leaf)&&extent.logical<logical;
     uint32_t goal=previous?extent.start+(logical-extent.logical):0;
-    if(!allocate_block_near(goal,&block)||!data_write(block,empty))return 0;
+    if(!allocate_block_near(goal,&block)||!data_write(block,zero_block))return 0;
     int ok;
     if(previous&&!extent.unwritten&&extent.length<EXTENT_LENGTH&&
        extent.logical+extent.length==logical&&extent.start+extent.length==block){
@@ -216,13 +226,14 @@ static int extent_map_block(uint32_t ino,uint8_t *raw,uint32_t logical,int creat
         /* Sem lugar para um nó: a árvore continua válida e o bloco volta. */
         (void)free_run(block,1);(void)inode_write(ino,raw);return 0;
     }
-    wr32(raw+28,rd32(raw+28)+2);
+    count_block(raw);
     *result=block;return inode_write(ino,raw);
 }
 /* Quantos blocos a partir de `logical`, até `limit`, estão seguidos no disco. */
-static uint32_t extent_run(const uint8_t *raw,uint32_t logical,uint32_t limit){
+static uint32_t extent_run(uint32_t ino,const uint8_t *raw,uint32_t logical,uint32_t limit){
     extent_t extent;uint32_t depth;
-    if(limit>VIRTIO_BLK_MAX_READ_BLOCKS)limit=VIRTIO_BLK_MAX_READ_BLOCKS;
+    if(limit>blocks_per_request())limit=blocks_per_request();
+    extent_use(ino,raw);
     if(extent_lookup(raw,logical,&extent,&depth)!=1||extent.unwritten)return 1;
     uint32_t left=extent.length-(logical-extent.logical);
     return left<limit?left:limit;
@@ -230,7 +241,8 @@ static uint32_t extent_run(const uint8_t *raw,uint32_t logical,uint32_t limit){
 
 /* Libera o que `node` mapeia a partir de `keep`; pode deixá-lo vazio. */
 static int node_truncate(uint8_t *node,uint32_t depth,uint32_t keep){
-    uint8_t child[BLOCK_SIZE];
+    static uint8_t children[EXTENT_DEPTH][BLOCK_MAX]; /* um por nível da recursão */
+    uint8_t *child=depth?children[depth-1]:0;
     for(uint32_t i=node_count(node);i--;){
         if(!depth){
             extent_t extent=extent_get(node,i);
@@ -241,7 +253,7 @@ static int node_truncate(uint8_t *node,uint32_t depth,uint32_t keep){
         }else{
             uint32_t block=rd32(node_entry(node,i)+4);
             if(!node_read(block,child,depth-1)||!node_truncate(child,depth-1,keep))return 0;
-            if(node_count(child))return block_write(block,child);
+            if(node_count(child))return node_write(block,child);
             if(!free_run(block,1))return 0;
         }
         node_remove(node,i);
@@ -249,8 +261,9 @@ static int node_truncate(uint8_t *node,uint32_t depth,uint32_t keep){
     return 1;
 }
 /* Quem chama corrige i_blocks e grava o inode. */
-static int extent_truncate(uint8_t *raw,uint32_t keep){
+static int extent_truncate(uint32_t ino,uint8_t *raw,uint32_t keep){
     uint8_t *root=raw+40;uint32_t depth=rd16(root+6);
+    extent_use(ino,raw);
     if(depth>EXTENT_DEPTH||!node_valid(root,EXTENT_ROOT_MAX,depth)||!node_truncate(root,depth,keep))return 0;
     if(!node_count(root)){zero(root,60);node_header(root,0,EXTENT_ROOT_MAX,0);}
     return 1;

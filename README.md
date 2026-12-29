@@ -60,10 +60,11 @@ Comandos disponíveis: `help`, `clear`, `echo`, `about`, `date`, `time`, `tasks`
 por um dispositivo virtio-blk com filas DMA. `make run` conecta `images/ext4-5g.img` (altere com `MAIOS_DISK=...`).
 Essa imagem de 5 GiB é criada por `make disk` (ou na primeira execução) a partir de
 uma cópia de `images/ext4-2g.netsurf.img`: o `e2fsck` corrige a cópia e o
-`resize2fs` a aumenta, mantendo tudo o que estava instalado; a imagem de 2 GiB
-não é alterada. O tamanho vem de `MAIOS_DISK_SIZE` (padrão `5G`) e a origem de
-`MAIOS_DISK_SOURCE`; sem a origem, é criada uma imagem vazia. O driver ext4 do
-maiOS aceita até 8 GiB (blocos de 1 KiB). Para outro tamanho, use outro nome, por
+`resize2fs` a aumenta, mantendo tudo o que estava instalado (e os blocos de 1 KiB,
+que não mudam depois de criados); a imagem de 2 GiB não é alterada. O tamanho vem de `MAIOS_DISK_SIZE` (padrão `5G`) e a origem de
+`MAIOS_DISK_SOURCE`; sem a origem, é criada uma imagem vazia no formato padrão do
+`mkfs.ext4`, com blocos de 4 KiB. O driver ext4 do maiOS aceita até 128 GiB com esses
+blocos e até 8 GiB com os de 1 KiB. Para outro tamanho, use outro nome, por
 exemplo `make disk MAIOS_DISK=images/ext4-8g.img MAIOS_DISK_SIZE=8G`.
 `make install-python-stdlib` cria `images/ext4-2g.img`, uma imagem ext4 de 2 GiB.
 O driver mapeia extents e, nos arquivos antigos, blocos diretos e indiretos.
@@ -432,17 +433,31 @@ admin, mantenha os apps e middlewares padrão do projeto, rode
 `django-admin migrate` e crie um usuário administrador com
 `django-admin createsuperuser` antes de acessar `/admin/`.
 
-O driver suporta até 1024 grupos ext4 com blocos de 1024 bytes (8 GiB). Ele não
-suporta blocos de 4 KiB, checksums, `flex_bg` ou partições, então ainda não abre uma
-imagem criada pelo `mkfs.ext4` com as opções padrão. A navegação por diretórios é limitada
-a 48 níveis. A imagem criada pelo Makefile desativa esses recursos.
+O driver abre imagens criadas pelo `mkfs.ext4` com as opções padrão: blocos de 1, 2 ou
+4 KiB, `flex_bg`, `64bit` e checksums (`metadata_csum` ou o antigo `uninit_bg`), até 1024
+grupos (128 GiB com blocos de 4 KiB, 8 GiB com os de 1 KiB):
+
+- Os checksums são conferidos em cada leitura de metadados. Um que não confere é um erro
+  de leitura, e a montagem falha se for o do superbloco ou de um descritor de grupo; o
+  `e2fsck -f` corrige.
+- Um diretório com índice de hashes (`dir_index`) é lido em sequência. Ao ganhar uma
+  entrada, ele perde o índice; o `e2fsck -fyD` o refaz.
+- Se o Linux caiu com a imagem montada, o maiOS pode recusá-la (diagnóstico 12): rode
+  `e2fsck -f` nela. Isso acontece com o recurso `orphan_file`, ligado por padrão no
+  e2fsprogs 1.47. O maiOS recupera o próprio log sozinho.
+- Arquivos têm até 4 GiB; os maiores aparecem, mas não abrem. Partições, `bigalloc`,
+  `inline_data`, `fast_commit`, cotas e criptografia não são suportados.
+- Imagens com blocos de 1 KiB continuam funcionando. Para passar a 4 KiB é preciso criar
+  outra imagem e copiar os arquivos.
+
+A navegação por diretórios é limitada a 48 níveis.
 Os arquivos novos usam extents: um trecho de até 32768 blocos seguidos ocupa uma
 entrada de 12 bytes, em vez de um ponteiro por bloco, e o alocador procura blocos
 seguidos. O formato vem da marca de cada inode, então uma imagem pode misturar os
 dois. As imagens novas já saem com extents. Numa antiga, feche o QEMU, faça uma
 cópia dela e rode `make extents`, que também converte os arquivos existentes; as
 versões do maiOS sem extents não montam a imagem depois disso.
-O driver usa um cache de blocos de 4 MiB com escrita adiada: gravações só
+O driver usa um cache de blocos de 4 MiB (8 MiB com blocos de 4 KiB) com escrita adiada: gravações só
 marcam o bloco como sujo, e no fim de cada operação de arquivos (quando o fs
 lock é solto) os blocos sujos vão ao disco em ordem, com blocos contíguos
 juntados num pedido só (até 32 KiB). Alocar um bloco escrevia bitmap,
