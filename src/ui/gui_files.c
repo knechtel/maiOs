@@ -2,10 +2,11 @@
 #include "console.h"
 #include "desktop_theme.h"
 #include "gui.h"
+#include "gui_config.h"
 #include "scheduler.h"
 #include "system.h"
 
-int gui_editor_maximized,gui_editor_return_window=2;
+int gui_editor_return_window=2;
 ext4_entry_t gui_files_entries[GUI_FILES_CAPACITY];
 char gui_files_path[512]="/";
 int gui_files_count, gui_files_selected, gui_files_scroll;
@@ -33,13 +34,17 @@ void gui_files_refresh(const char *destination){
  scheduler_critical_leave();
 }
 
+/* A narrow window leaves the sidebar out and moves the list to its place. */
+int gui_files_sidebar(int w){return w>=330;}
+
+/* Rows that fit in a window h units tall. */
+int gui_files_rows(int h){int rows=(h-106)/27;return rows<1?1:rows;}
+
 void gui_files_select(int delta){
  if(gui_files_count==0)return;
  gui_files_selected+=delta;
  if(gui_files_selected<0)gui_files_selected=0;
  if(gui_files_selected>=gui_files_count)gui_files_selected=gui_files_count-1;
- if(gui_files_selected<gui_files_scroll)gui_files_scroll=gui_files_selected;
- if(gui_files_selected>=gui_files_scroll+GUI_FILES_ROWS)gui_files_scroll=gui_files_selected-GUI_FILES_ROWS+1;
 }
 
 void gui_files_open_selected(void){
@@ -56,8 +61,10 @@ static size_t gui_editor_cursor, gui_editor_scroll;
 int gui_editor_dirty, gui_editor_new, gui_editor_ask_close;
 static int gui_editor_existing;
 
+enum { EDITOR_CELL_W = 9, EDITOR_CELL_H = 18 }; /* like the terminal: whole glyphs fit */
+
 static void gui_editor_bounds(int *x,int *y,int *w,int *h){gui_window_bounds(4,x,y,w,h);}
-static int gui_editor_columns(void){int x,y,w,h;gui_editor_bounds(&x,&y,&w,&h);return (w-36)/12;}
+static int gui_editor_columns(void){int x,y,w,h;gui_editor_bounds(&x,&y,&w,&h);return w<45?1:(w-36)/EDITOR_CELL_W;}
 
 const char *gui_editor_status;
 
@@ -100,17 +107,19 @@ static void gui_editor_save(void){
   (void)ext4_chdir(previous);
  }
  scheduler_critical_leave();
+ if(ok&&streq(gui_editor_path,GUI_CONFIG_DIRECTORY)&&streq(gui_editor_name,GUI_CONFIG_NAME))gui_config_changed=1;
  if(ok){gui_editor_existing=1;gui_editor_dirty=0;gui_editor_ask_close=0;gui_editor_status="ARQUIVO SALVO";}
  else gui_editor_status="ERRO AO SALVAR";
 }
 
 int gui_editor_close(void){
  if(gui_editor_dirty&&!gui_editor_ask_close){gui_editor_ask_close=1;gui_editor_status="NAO SALVO: ESC NOVAMENTE DESCARTA";return 0;}
- gui_editor_ask_close=0;gui_minimized[4]=0;gui_editor_maximized=0;if(gui_editor_return_window==2)gui_files_refresh(".");return 1;
+ gui_editor_ask_close=0;if(gui_editor_return_window==2)gui_files_refresh(".");return 1;
 }
 
 void gui_editor_draw(int x,int y,int w,int h){
- int columns=(w-36)/12,rows=(h-96)/18;
+ int columns=gui_editor_columns(),rows=(h-96)/EDITOR_CELL_H;
+ if(rows<1)rows=1;
  int label=theme_text(x+15,y+38,gui_editor_new?"Novo arquivo:":"Arquivo:",13,THEME_TEXT_MUTED);
  theme_text(x+21+label,y+38,gui_editor_name,13,THEME_TEXT);
  theme_fill(x+1,y+h-26,w-2,1,0,0xe0dce4,256);
@@ -128,10 +137,10 @@ void gui_editor_draw(int x,int y,int w,int h){
  row=col=0;
  for(size_t i=0;i<gui_editor_length;++i){unsigned char c=(unsigned char)gui_editor_text[i];
   if(c=='\n'){++row;col=0;continue;}if(c=='\r')continue;
-  if(row>=(int)gui_editor_scroll&&row<(int)gui_editor_scroll+rows)gui_char(x+18+col*12,y+67+(row-(int)gui_editor_scroll)*18,(c>=32&&c<127)?(char)c:'?',0x00263d66,2);
+  if(row>=(int)gui_editor_scroll&&row<(int)gui_editor_scroll+rows)theme_mono_char(x+18+col*EDITOR_CELL_W,y+66+(row-(int)gui_editor_scroll)*EDITOR_CELL_H,(c>=32&&c<127)?c:'?',EDITOR_CELL_W,EDITOR_CELL_H,0x263d66);
   if(++col>=columns){++row;col=0;}
  }
- theme_fill(x+18+cursor_col*12,y+66+(cursor_row-(int)gui_editor_scroll)*18,2,17,1,THEME_ACCENT,256);
+ theme_fill(x+18+cursor_col*EDITOR_CELL_W,y+66+(cursor_row-(int)gui_editor_scroll)*EDITOR_CELL_H,2,17,1,THEME_ACCENT,256);
 }
 
 void gui_editor_key(char key){
@@ -172,11 +181,23 @@ void gui_editor_key(char key){
  gui_editor_dirty=1;gui_editor_status="ALTERADO   CTRL S SALVA";
 }
 
-void gui_files_draw(int x,int y){
+/* Text of an editor buffer that does not come from a file on disk yet. */
+void gui_editor_fill(const char *text){
+ gui_editor_length=0;
+ while(text[gui_editor_length]&&gui_editor_length<GUI_EDITOR_CAPACITY){gui_editor_text[gui_editor_length]=text[gui_editor_length];++gui_editor_length;}
+}
+
+void gui_files_draw(int x,int y,int w,int h,int header){
+ int rows=gui_files_rows(h);
+ if(gui_files_selected<gui_files_scroll)gui_files_scroll=gui_files_selected;
+ if(gui_files_selected>=gui_files_scroll+rows)gui_files_scroll=gui_files_selected-rows+1;
+ int sidebar=gui_files_sidebar(w);
+ if(!sidebar){x-=GUI_FILES_SIDEBAR;w+=GUI_FILES_SIDEBAR;goto list;}
  /* Sidebar (hit boxes: Inicio y+62..93, Voltar y+93..123, x+4..129). */
- theme_fill(x+1,y+33,128,295,0,THEME_WINDOW_ALT,256);
- theme_fill(x+1,y+316,128,23,11,THEME_WINDOW_ALT,256);
- theme_fill(x+129,y+33,1,306,0,0xdcd8e0,256);
+ theme_fill(x+1,y+33,128,h-34,gui_config.rounding,THEME_WINDOW_ALT,256);
+ theme_fill(x+30,y+33,99,h-34,0,THEME_WINDOW_ALT,256);
+ if(header)theme_fill(x+1,y+33,40,30,0,THEME_WINDOW_ALT,256);
+ theme_fill(x+129,y+33,1,h-34,0,0xdcd8e0,256);
  theme_text(x+16,y+40,"Locais",12,THEME_TEXT_MUTED);
  theme_fill(x+8,y+63,116,28,8,0xe3dfe7,256);
  theme_icon(THEME_ICON_HOME,x+14,y+67,20);
@@ -185,20 +206,21 @@ void gui_files_draw(int x,int y){
  theme_text(x+40,y+98,"Voltar",14,THEME_TEXT);
  const char *hints[]={"Setas navegam","Enter abre","Backspace volta","F4 novo texto"};
  for(int i=0;i<4;++i)theme_text(x+16,y+150+i*20,hints[i],12,THEME_TEXT_MUTED);
+list:
  /* Location bar. */
- theme_fill(x+138,y+38,350,26,8,0xffffff,256);
- theme_outline(x+138,y+38,350,26,8,0xd5d1da,256);
+ theme_fill(x+138,y+38,w-150,26,8,0xffffff,256);
+ theme_outline(x+138,y+38,w-150,26,8,0xd5d1da,256);
  theme_icon(THEME_ICON_FOLDER,x+144,y+41,20);
- char path[44];int n=0;while(gui_files_path[n]&&n<43){path[n]=gui_files_path[n];++n;}path[n]=0;
+ char path[160];int n=0;while(gui_files_path[n]&&n<159){path[n]=gui_files_path[n];++n;}path[n]=0;
  theme_text(x+170,y+42,path,14,THEME_TEXT);
  if(gui_files_error){theme_text(x+145,y+84,"Disco ou pasta indispon\355vel",14,THEME_DANGER);return;}
  if(!gui_files_count)theme_text(x+145,y+84,"Pasta vazia",14,THEME_TEXT_MUTED);
- for(int row=0;row<GUI_FILES_ROWS;++row){int index=gui_files_scroll+row;if(index>=gui_files_count)break;
+ for(int row=0;row<rows;++row){int index=gui_files_scroll+row;if(index>=gui_files_count)break;
   int ry=y+70+row*27;
-  if(index==gui_files_selected)theme_fill(x+135,ry,352,25,7,THEME_SELECTION,256);
+  if(index==gui_files_selected)theme_fill(x+135,ry,w-148,25,7,THEME_SELECTION,256);
   theme_icon(gui_files_entries[index].directory?THEME_ICON_FOLDER:THEME_ICON_FILE,x+143,ry+2,21);
-  char name[44];int j=0;while(gui_files_entries[index].name[j]&&j<43){name[j]=gui_files_entries[index].name[j];++j;}name[j]=0;
+  char name[160];int j=0;while(gui_files_entries[index].name[j]&&j<159){name[j]=gui_files_entries[index].name[j];++j;}name[j]=0;
   theme_text(x+172,ry+3,name,14,THEME_TEXT);
  }
- if(gui_files_total>GUI_FILES_CAPACITY)theme_text(x+140,y+304,"Lista limitada a 128 itens",12,THEME_DANGER);
+ if(gui_files_total>GUI_FILES_CAPACITY)theme_text(x+140,y+h-36,"Lista limitada a 128 itens",12,THEME_DANGER);
 }

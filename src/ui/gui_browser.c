@@ -5,8 +5,9 @@
 #include "net.h"
 #include "system.h"
 
-#define GUI_BROWSER_COLUMNS 80
-#define GUI_BROWSER_ROWS 23
+/* Columns and rows of text in a window w x h; 80x23 at 500x340. */
+static size_t browser_columns(int w){return w<80?10:(size_t)(w-20)/6;}
+static size_t browser_rows(int h){return h<130?2:(size_t)(h-110)/10;}
 
 char gui_browser_url[256];
 char gui_browser_response[16385];
@@ -169,23 +170,25 @@ void gui_browser_fetch(void)
                     "Resposta HTTP incompleta.";
 }
 
-void gui_browser_draw(int x,int y)
+void gui_browser_draw(int x,int y,int w,int h)
 {
- size_t offset=gui_browser_length>GUI_BROWSER_ADDRESS_COLUMNS?
-               gui_browser_length-GUI_BROWSER_ADDRESS_COLUMNS:0;
- theme_fill(x+8,y+38,442,24,8,0xf1eef3,256);
- theme_outline(x+8,y+38,442,24,8,0xd5d1da,256);
- theme_fill(x+GUI_BROWSER_SLASH_X,y+GUI_BROWSER_SLASH_Y,
+ size_t columns=browser_columns(w),rows=browser_rows(h);
+ int slash_x=x+w-GUI_BROWSER_SLASH_RIGHT;
+ size_t address=w<100?7:(size_t)(w-62)/6;
+ size_t offset=gui_browser_length>address?gui_browser_length-address:0;
+ theme_fill(x+8,y+38,w-58,24,8,0xf1eef3,256);
+ theme_outline(x+8,y+38,w-58,24,8,0xd5d1da,256);
+ theme_fill(slash_x,y+GUI_BROWSER_SLASH_Y,
             GUI_BROWSER_SLASH_WIDTH,GUI_BROWSER_SLASH_HEIGHT,7,THEME_ACCENT,256);
- gui_char(x+GUI_BROWSER_SLASH_X+13,y+GUI_BROWSER_SLASH_Y+3,'/',0x00ffffff,2);
+ gui_char(slash_x+13,y+GUI_BROWSER_SLASH_Y+3,'/',0x00ffffff,2);
  gui_text(x+10,y+45,gui_browser_url+offset,0x002e242d,1);
  gui_text(x+10,y+66,gui_browser_status,0x002e242d,1);
- theme_text(x+10,y+318,"Enter abre   \342\206\225 rolam   Esc fecha",12,THEME_TEXT_MUTED);
+ theme_text(x+10,y+h-22,"Enter abre   \342\206\225 rolam   Esc fecha",12,THEME_TEXT_MUTED);
  size_t row=0, col=0;
  for(const char *p=gui_browser_text;*p;++p){
   if(*p!='\n'){
-   if(col==GUI_BROWSER_COLUMNS){++row;col=0;}
-   if(row>=gui_browser_scroll+GUI_BROWSER_ROWS)break;
+   if(col==columns){++row;col=0;}
+   if(row>=gui_browser_scroll+rows)break;
    if(row>=gui_browser_scroll)
     gui_char(x+10+(int)col*6,y+84+(int)(row-gui_browser_scroll)*10,*p,0x002e242d,1);
    ++col;
@@ -198,12 +201,13 @@ void gui_browser_key(char key)
  if(key=='\b'&&gui_browser_length)gui_browser_url[--gui_browser_length]=0;
  else if((uint8_t)key==0x80&&gui_browser_scroll)--gui_browser_scroll;
  else if((uint8_t)key==0x81){
-  size_t row=0,col=0;
+  int x,y,w,h;gui_content_bounds(5,&x,&y,&w,&h);
+  size_t row=0,col=0,columns=browser_columns(w);
   for(const char *p=gui_browser_text;*p;++p){
    if(*p=='\n'){++row;col=0;}
-   else if(++col>GUI_BROWSER_COLUMNS){++row;col=1;}
+   else if(++col>columns){++row;col=1;}
   }
-  if(gui_browser_scroll+GUI_BROWSER_ROWS<=row)++gui_browser_scroll;
+  if(gui_browser_scroll+browser_rows(h)<=row)++gui_browser_scroll;
  }else if((uint8_t)key>=32&&(uint8_t)key<127&&
           gui_browser_length<sizeof(gui_browser_url)-1){
   gui_browser_url[gui_browser_length++]=key;

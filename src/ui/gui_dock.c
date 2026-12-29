@@ -18,7 +18,7 @@ static int gui_dock_running(int target, int window)
   return 0;
  }
  switch (target) {
- case 2: case 3: case 4: case 5: return gui_window_shown(target) || gui_minimized[target];
+ case 2: case 3: case 4: case 5: return gui_window_exists(target);
  default: return 0;
  }
 }
@@ -41,7 +41,7 @@ static void gui_dock_layout(gui_dock_layout_t *dock, int window, int mouse_x, in
  if (gui_firefox_available) gui_dock_add(dock, 7, THEME_ICON_FIREFOX, "Firefox", 0);
  int trailing = 1;
  (void)window;
- if (gui_window_shown(4) || gui_minimized[4]) { gui_dock_add(dock, 4, THEME_ICON_EDITOR, "Editor de texto", 1); trailing = 0; }
+ if (gui_window_exists(4)) { gui_dock_add(dock, 4, THEME_ICON_EDITOR, "Editor de texto", 1); trailing = 0; }
  gui_dock_add(dock, 3, THEME_ICON_INFO, "Sobre o maiOS", trailing);
 
  int separators = 0;
@@ -86,6 +86,7 @@ static int gui_dock_band_top(void)
 
 void gui_dock_draw(int window)
 {
+ if (!gui_dock_visible()) return;
  gui_dock_layout_t dock;
  gui_dock_layout(&dock, window, gui_logical(gui_mouse_x), gui_logical(gui_mouse_y));
  theme_shadow(dock.panel_x, dock.panel_y, dock.panel_w, GUI_DOCK_PANEL, 20, 18, 120);
@@ -112,6 +113,7 @@ void gui_dock_draw(int window)
 /* Redraws only the dock band, unless a window reaches into it. */
 void gui_dock_refresh(int menu, int window)
 {
+ if (!gui_dock_visible()) return;
  int band_top = gui_dock_band_top();
  for (int i = 0; i < gui_stack_count; ++i) {
   int wx, wy, ww, wh;
@@ -128,6 +130,7 @@ void gui_dock_refresh(int menu, int window)
 
 int gui_dock_hit(int window, int x, int y)
 {
+ if (!gui_dock_visible()) return -1;
  gui_dock_layout_t dock;
  gui_dock_layout(&dock, window, x, y);
  return dock.hovered >= 0 ? dock.items[dock.hovered].target : -1;
@@ -137,7 +140,7 @@ int gui_dock_hit(int window, int x, int y)
 int gui_dock_hover_key(int window)
 {
  int x = gui_logical(gui_mouse_x), y = gui_logical(gui_mouse_y);
- if (y < gui_dock_band_top()) return -1;
+ if (!gui_dock_visible() || y < gui_dock_band_top()) return -1;
  gui_dock_layout_t dock;
  gui_dock_layout(&dock, window, x, y);
  if (x < dock.panel_x - GUI_DOCK_RANGE || x > dock.panel_x + dock.panel_w + GUI_DOCK_RANGE) return -1;

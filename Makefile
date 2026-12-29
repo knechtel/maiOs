@@ -121,7 +121,7 @@ KERNEL_OBJECTS = \
     $(addprefix $(OBJ_DIR)/shell/,shell.o autocomplete.o run.o text.o cmd_files.o cmd_git.o cmd_https.o cmd_net.o \
         cmd_pacman.o cmd_python.o cmd_ssh.o cmd_system.o) \
     $(addprefix $(OBJ_DIR)/ui/,console.o ansi.o keyboard.o login.o desktop.o gui_draw.o gui_terminal.o gui_mouse.o \
-        gui_files.o gui_apps.o gui_browser.o gui_dock.o) \
+        gui_files.o gui_apps.o gui_browser.o gui_dock.o gui_tiling.o gui_config.o) \
     $(OBJ_DIR)/linux/linux_compat.o $(OBJ_DIR)/linux/linux_socket.o $(OBJ_DIR)/linux/linux_pty.o \
     $(OBJ_DIR)/linux/linux_memfd.o $(OBJ_DIR)/linux/linux_tmpfs.o $(OBJ_DIR)/linux/linux_elf.o \
     $(OBJ_DIR)/linux/linux_fs.o $(OBJ_DIR)/linux/linux_signal.o $(OBJ_DIR)/linux/linux_job.o $(OBJ_DIR)/linux/linux_object.o \

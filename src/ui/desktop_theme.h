@@ -27,6 +27,9 @@ void theme_init(uint32_t *framebuffer, unsigned int pitch_bytes, int width, int 
 /* Everything below takes logical coordinates; percent maps them to pixels
  * (150: a 1920x1080 screen is drawn as a crisp 1280x720 layout). */
 void theme_set_scale(int percent);
+/* Limits all drawing to a box, until theme_clip_none or theme_init. */
+void theme_clip(int x, int y, int w, int h);
+void theme_clip_none(void);
 void theme_wallpaper(int x, int y, int w, int h);
 void theme_fill(int x, int y, int w, int h, int radius, uint32_t color, unsigned int opacity);
 void theme_gradient(int x, int y, int w, int h, int radius, uint32_t top, uint32_t bottom,

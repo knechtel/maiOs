@@ -20,6 +20,7 @@ static int width, height;
 static uint32_t wall[WALL_MAX_W * WALL_MAX_H];
 static int wall_cached;
 static int ui_scale = 100; /* logical -> physical, in percent */
+static int clip_x, clip_y, clip_w, clip_h; /* drawing area, in physical pixels */
 
 static int min(int a, int b) { return a < b ? a : b; }
 static int max(int a, int b) { return a > b ? a : b; }
@@ -36,8 +37,8 @@ static uint32_t blend(uint32_t a, uint32_t b, unsigned int opacity)
 
 static void point(int x, int y, uint32_t color, unsigned int opacity)
 {
-    if ((unsigned int)x >= (unsigned int)width || (unsigned int)y >= (unsigned int)height ||
-        !opacity) return;
+    if ((unsigned int)(x - clip_x) >= (unsigned int)clip_w ||
+        (unsigned int)(y - clip_y) >= (unsigned int)clip_h || !opacity) return;
     volatile uint32_t *pixel = pixels + (size_t)y * stride + x;
     *pixel = opacity >= 256 ? color : blend(*pixel, color, opacity);
 }
@@ -86,6 +87,7 @@ void theme_init(uint32_t *framebuffer, unsigned int pitch_bytes, int w, int h)
     stride = pitch_bytes / 4u;
     width = w;
     height = h;
+    theme_clip_none();
     if (!resized && wall_cached) return;
     wall_cached = 0;
     if (w > WALL_MAX_W || h > WALL_MAX_H) return;
@@ -96,10 +98,10 @@ void theme_init(uint32_t *framebuffer, unsigned int pitch_bytes, int w, int h)
 
 static void p_wallpaper(int x, int y, int w, int h)
 {
-    int right = min(width, x + w), bottom = min(height, y + h);
-    for (int row = max(0, y); row < bottom; ++row) {
+    int right = min(clip_x + clip_w, x + w), bottom = min(clip_y + clip_h, y + h);
+    for (int row = max(clip_y, y); row < bottom; ++row) {
         volatile uint32_t *line = pixels + (size_t)row * stride;
-        for (int col = max(0, x); col < right; ++col) line[col] = wallpaper_at(col, row);
+        for (int col = max(clip_x, x); col < right; ++col) line[col] = wallpaper_at(col, row);
     }
 }
 
@@ -376,3 +378,14 @@ void theme_mono_char(int x, int y, unsigned char c, int cell_w, int cell_h, uint
 void theme_mono_char_px(int x, int y, unsigned char c, int cell_w, int cell_h, uint32_t color)
 { p_mono_char(x, y, c, cell_w, cell_h, color); }
 void theme_icon(int kind, int x, int y, int size) { p_icon(kind, sc(x), sc(y), sc(size)); }
+
+void theme_clip_none(void) { clip_x = clip_y = 0; clip_w = width; clip_h = height; }
+
+void theme_clip(int x, int y, int w, int h)
+{
+    int right = min(width, sc(x + w)), bottom = min(height, sc(y + h));
+    clip_x = max(0, sc(x));
+    clip_y = max(0, sc(y));
+    clip_w = max(0, right - clip_x);
+    clip_h = max(0, bottom - clip_y);
+}

@@ -2,6 +2,7 @@
 #include "console.h"
 #include "desktop_theme.h"
 #include "gui.h"
+#include "gui_tiling.h"
 #include "scheduler.h"
 #include "system.h"
 
@@ -10,7 +11,7 @@ uint8_t gui_terminal_active;
 /* Each terminal window has its own screen, cursor, command line and working
  * directory. Only one of them lives in the console globals (term_shadow,
  * cursor_x...) at a time: the others wait here until they get the focus. */
-const int gui_terminal_ids[GUI_TERMINALS] = {1, 8, 9, 10, 11};
+const int gui_terminal_ids[GUI_TERMINALS] = {1, 8, 9, 10, 11, 12, 13, 14, 15, 16};
 gui_terminal_t gui_terminals[GUI_TERMINALS];
 int gui_terminal_current = -1; /* slot whose state is in the globals */
 char gui_command[INPUT_SIZE];
@@ -31,23 +32,17 @@ int gui_terminal_window(void)
  return gui_terminal_current >= 0 ? gui_terminal_ids[gui_terminal_current] : 1;
 }
 
-int gui_terminal_maximized(int window)
-{
- int slot = gui_terminal_slot(window);
- return slot >= 0 && gui_terminals[slot].maximized;
-}
-
 /* The terminal repaints changed cells straight to the screen, which is only
  * right when no window in front of it covers them. */
 static int gui_terminal_drawable(void)
 {
  if(gui_terminal_painting)return 1;
- int i=0;
- while(i<gui_stack_count&&gui_stack[i]!=gui_terminal_window())++i;
- if(i==gui_stack_count)return 0;
+ int order[GUI_WINDOWS],count=gui_draw_order(order),i=0;
+ while(i<count&&order[i]!=gui_terminal_window())++i;
+ if(i==count)return 0;
  int tx,ty,tw,th;gui_terminal_bounds(&tx,&ty,&tw,&th);
- for(++i;i<gui_stack_count;++i){
-  int wx,wy,ww,wh;gui_window_bounds(gui_stack[i],&wx,&wy,&ww,&wh);
+ for(++i;i<count;++i){
+  int wx,wy,ww,wh;gui_window_bounds(order[i],&wx,&wy,&ww,&wh);
   if(gui_rects_overlap(tx,ty,tw,th,wx,wy,ww,wh))return 0;
  }
  return 1;
@@ -72,8 +67,11 @@ static const uint32_t term_palette[16] = {
 static void gui_terminal_area_of(int window,int *x,int *y,int *w,int *h,int *cw,int *ch){
  int wx,wy,ww,wh; gui_window_bounds(window,&wx,&wy,&ww,&wh);
  gui_theme();
- *x=gui_scaled(wx+16);*y=gui_scaled(wy+40);
- *w=gui_scaled(wx+ww-16)-*x;*h=gui_scaled(wy+wh-12)-*y;
+ int top=gui_window_header(window)?40:10,side=gui_window_header(window)?16:12;
+ *x=gui_scaled(wx+side);*y=gui_scaled(wy+top);
+ *w=gui_scaled(wx+ww-side)-*x;*h=gui_scaled(wy+wh-(top>10?12:8))-*y;
+ if(*w<0)*w=0;
+ if(*h<0)*h=0;
  *cw=gui_scaled(TERM_CELL_W);*ch=gui_scaled(TERM_CELL_H);
  if(*cw<6)*cw=6;
  if(*ch<12)*ch=12;
@@ -83,32 +81,42 @@ static void gui_terminal_area(int *x,int *y,int *w,int *h,int *cw,int *ch){
  gui_terminal_area_of(gui_terminal_window(),x,y,w,h,cw,ch);
 }
 
-/* Resizes the grid to fit the window, keeping the lines around the cursor. */
-static void term_resize(size_t cols,size_t rows){
+/* Grid that fits the window. */
+static void term_grid(int window,size_t *cols,size_t *rows){
+ int x,y,w,h,cw,ch; gui_terminal_area_of(window,&x,&y,&w,&h,&cw,&ch);
+ *cols=(size_t)(w/cw);*rows=(size_t)(h/ch);
+ if(*cols<20)*cols=20;
+ if(*rows<5)*rows=5;
+ if(*cols>TERM_MAX_COLS)*cols=TERM_MAX_COLS;
+ if(*rows>TERM_MAX_ROWS)*rows=TERM_MAX_ROWS;
+}
+
+/* Resizes a grid in place, rewrapping its text. */
+static void term_resize(uint16_t *cells,size_t *old_cols,size_t *old_rows,size_t cols,size_t rows,size_t *x,size_t *y){
  static uint16_t previous[TERM_MAX_COLS*TERM_MAX_ROWS];
- if(term_cells!=term_shadow||linux_alt_screen_active)return;
- if(cols<20)cols=20;
- if(rows<5)rows=5;
- if(cols>TERM_MAX_COLS)cols=TERM_MAX_COLS;
- if(rows>TERM_MAX_ROWS)rows=TERM_MAX_ROWS;
+ for(size_t i=0;i<*old_cols**old_rows;++i)previous[i]=cells[i];
+ term_reflow(previous,*old_cols,*old_rows,cells,cols,rows,(uint16_t)((VGA_COLOR<<8)|' '),x,y);
+ *old_cols=cols;*old_rows=rows;
+}
+
+void gui_terminal_sync_size(void){
+ if(linux_process_active||gui_resizing||term_cells!=term_shadow||linux_alt_screen_active)return;
+ size_t cols,rows; term_grid(gui_terminal_window(),&cols,&rows);
  if(cols==term_cols&&rows==term_rows)return;
- size_t old_cols=term_cols,old_rows=term_rows;
- for(size_t i=0;i<old_cols*old_rows;++i)previous[i]=term_shadow[i];
- size_t skip=cursor_y+1>rows?cursor_y+1-rows:0;
- term_cols=cols;term_rows=rows;
- for(size_t i=0;i<cols*rows;++i)term_shadow[i]=(uint16_t)((VGA_COLOR<<8)|' ');
- for(size_t y=0;y<rows&&y+skip<old_rows;++y)
-  for(size_t x=0;x<cols&&x<old_cols;++x)term_shadow[y*cols+x]=previous[(y+skip)*old_cols+x];
- cursor_y-=skip;
- if(cursor_x>=cols)cursor_x=cols-1;
+ term_resize(term_shadow,&term_cols,&term_rows,cols,rows,&cursor_x,&cursor_y);
+ saved_cursor_x=saved_cursor_y=0;
  ansi_scroll_top=0;ansi_scroll_bottom=rows-1;
  term_view_x=-1;
 }
 
-void gui_terminal_sync_size(void){
- if(linux_process_active)return;
- int x,y,w,h,cw,ch; gui_terminal_area(&x,&y,&w,&h,&cw,&ch);
- term_resize((size_t)(w/cw),(size_t)(h/ch));
+/* The same for a terminal that is not the live one. */
+static void gui_terminal_sync_saved(int window){
+ gui_terminal_t *t=&gui_terminals[gui_terminal_slot(window)];
+ size_t cols,rows; term_grid(window,&cols,&rows);
+ if(gui_resizing||(cols==t->cols&&rows==t->rows))return;
+ term_resize(t->cells,&t->cols,&t->rows,cols,rows,&t->cursor_x,&t->cursor_y);
+ t->saved_x=t->saved_y=0;
+ t->scroll_top=0;t->scroll_bottom=rows-1;
 }
 
 static void term_fill(int x,int y,int w,int h,uint32_t c){
@@ -141,7 +149,7 @@ void gui_terminal_flush(int force){
  if(x!=term_view_x||y!=term_view_y||(int)term_cols!=term_view_cols||cw!=term_view_cell){
   force=1;term_view_x=x;term_view_y=y;term_view_cols=(int)term_cols;term_view_cell=cw;
  }
- size_t cursor=ansi_cursor_visible&&cursor_x<term_cols&&cursor_y<term_rows?cursor_y*term_cols+cursor_x:(size_t)-1;
+ size_t cursor=gui_terminal_active&&ansi_cursor_visible&&cursor_x<term_cols&&cursor_y<term_rows?cursor_y*term_cols+cursor_x:(size_t)-1;
  int pointer_hidden=0;
  for(size_t row=0;row<term_rows;++row){
   int py=y+(int)row*ch;
@@ -248,6 +256,7 @@ void gui_terminal_paint_saved(int window){
  if(slot<0)return;
  gui_terminal_t *t=&gui_terminals[slot];
  if(!t->started)return;
+ gui_terminal_sync_saved(window);
  int x,y,w,h,cw,ch; gui_terminal_area_of(window,&x,&y,&w,&h,&cw,&ch);
  for(size_t row=0;row<t->rows;++row){
   int py=y+(int)row*ch;

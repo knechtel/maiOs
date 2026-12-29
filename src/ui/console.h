@@ -52,8 +52,12 @@ extern void (*volatile linux_console_capture)(char c);
 
 /* keyboard.c */
 extern volatile uint8_t linux_process_active;
+/* Teclas que o próximo a ler o teclado recebe primeiro. */
+void maios_linux_console_unread(const uint8_t *text, size_t length);
 int keyboard_unread_waiting(void);
 char read_key_mode(int wait);
 char read_key(void);
+extern unsigned int keyboard_shortcut_mods, keyboard_shortcut_key;
+int keyboard_mod_down(void);
 
 #endif

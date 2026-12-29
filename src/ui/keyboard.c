@@ -1,6 +1,7 @@
 /* Teclado PS/2 ABNT2 e serial, Ctrl+C e entrada de console dos programas Linux. */
 #include "console.h"
 #include "gui.h"
+#include "gui_config.h"
 #include "io.h"
 #include "klock.h"
 #include "linux_compat.h"
@@ -123,9 +124,46 @@ void maios_linux_console_unread(const uint8_t *text, size_t length)
 
 int keyboard_unread_waiting(void) { return keyboard_unread_offset < keyboard_unread_length; }
 
+static uint8_t left_shift, right_shift, left_control, right_control, left_alt, altgr;
+static uint8_t left_super, right_super;
+
+/* Atalho do desktop que read_key acabou de devolver como 0x90. */
+unsigned int keyboard_shortcut_mods, keyboard_shortcut_key;
+
+/* MOD está apertado? Ctrl+Alt é AltGr, não atalho. */
+int keyboard_mod_down(void)
+{
+    if ((gui_config.mod_keys & GUI_KEY_SUPER) && (left_super || right_super)) return 1;
+    return (gui_config.mod_keys & GUI_KEY_ALT) && left_alt && !left_control && !right_control;
+}
+
+static unsigned int shortcut_key(uint8_t code, uint8_t is_extended)
+{
+    if (is_extended) {
+        switch (code) {
+        case 0x1C: return '\n';
+        case 0x35: return '/';
+        case 0x48: return GUI_KEY_UP;
+        case 0x50: return GUI_KEY_DOWN;
+        case 0x4B: return GUI_KEY_LEFT;
+        case 0x4D: return GUI_KEY_RIGHT;
+        case 0x47: return GUI_KEY_HOME;
+        case 0x4F: return GUI_KEY_END;
+        case 0x53: return GUI_KEY_DELETE;
+        case 0x49: return GUI_KEY_PAGE_UP;
+        case 0x51: return GUI_KEY_PAGE_DOWN;
+        case 0x52: return GUI_KEY_INSERT;
+        default: return 0;
+        }
+    }
+    if (code >= 0x3B && code <= 0x44) return GUI_KEY_F1 + code - 0x3Bu;
+    if (code == 0x57 || code == 0x58) return GUI_KEY_F1 + 10u + (code - 0x57u);
+    return keymap[code];
+}
+
 char read_key_mode(int wait)
 {
-    static uint8_t left_shift, right_shift, left_control, right_control, left_alt, altgr, caps_lock, extended;
+    static uint8_t caps_lock, extended;
     static uint8_t serial_pending[4], serial_pending_offset, serial_pending_length;
     static int dead_key;
     if (keyboard_pending_key >= 0) {
@@ -199,8 +237,21 @@ char read_key_mode(int wait)
             if (is_extended && code == 0x1D) { right_control = !released; if(gui_desktop_active)return 0; continue; }
             if (!is_extended && code == 0x38) { left_alt = !released; if(gui_desktop_active)return 0; continue; }
             if (is_extended && code == 0x38) { altgr = !released; if(gui_desktop_active)return 0; continue; }
+            if (is_extended && (code == 0x5B || code == 0x5C)) {
+                if (code == 0x5B) left_super = !released;
+                else right_super = !released;
+                if (gui_desktop_active) return 0;
+                continue;
+            }
             if (!is_extended && code == 0x3A && !released) { caps_lock = !caps_lock; if(gui_desktop_active)return 0; continue; }
             if (released) { if(gui_desktop_active)return 0; continue; }
+            if (gui_desktop_active && !gui_netsurf_active && keyboard_mod_down()) {
+                /* Com MOD nada é digitado, haja ou não atalho para a tecla. */
+                keyboard_shortcut_key = shortcut_key(code, is_extended);
+                keyboard_shortcut_mods = (left_shift || right_shift ? GUI_BIND_SHIFT : 0u) |
+                                         (left_control || right_control ? GUI_BIND_CTRL : 0u);
+                return keyboard_shortcut_key ? (char)0x90 : 0;
+            }
             if (!is_extended && code == 0x44 && gui_netsurf_active) return (char)0x8e; /* F10 */
             if (!is_extended && code == 0x57 && gui_netsurf_active) return (char)0x8f; /* F11 */
             if (!is_extended && code == 0x3c && gui_desktop_active) return (char)0x8b; /* F2 */
@@ -335,7 +386,7 @@ static int console_next_key(int wait)
             return -1;
         unsigned char key = (unsigned char)read_key_mode(wait);
         /* On the desktop read_key returns 0 for mouse bytes, key releases and
-           modifier changes, and 0x8b-0x8f for desktop shortcuts: none are input. */
+           modifier changes, and 0x8b-0x90 for desktop shortcuts: none are input. */
         if (key == 0) {
             if ((inb(0x64) & 0x21u) == 0x21u) {
                 if (gui_desktop_active || gui_mouse_available) (void)gui_mouse_poll();
@@ -343,7 +394,7 @@ static int console_next_key(int wait)
             }
             continue;
         }
-        if (key >= 0x8B && key <= 0x8F) continue;
+        if (key >= 0x8B && key <= 0x90) continue;
         return key;
     }
 }

@@ -6,12 +6,14 @@
 #include <stdint.h>
 #include "console.h"
 #include "ext4.h"
+#include "gui_config.h"
+#include "gui_tiling.h"
 #include "maios_display.h"
 #include "shell.h"
 
 /* Window ids: 1-5 are the built-in windows; 6 and 7 only launch NetSurf and
- * Firefox; 1 and 8-11 are the terminals. */
-enum { GUI_WINDOWS = 12, GUI_TERMINALS = 5 };
+ * Firefox; 1 and 8-16 are the terminals. */
+enum { GUI_WINDOWS = 17, GUI_TERMINALS = 10 };
 
 /* Taskbar along the top edge; windows and the browser view live below it. */
 enum { GUI_BAR_HEIGHT = 32 };
@@ -24,7 +26,7 @@ enum {
 };
 
 typedef struct {
- uint8_t open, started, maximized, color, sgr_fg, sgr_bg, sgr_bold, sgr_reverse, cursor_visible;
+ uint8_t open, started, color, sgr_fg, sgr_bg, sgr_bold, sgr_reverse, cursor_visible;
  uint16_t saved_x, saved_y;
  size_t cols, rows, cursor_x, cursor_y, scroll_top, scroll_bottom, command_length;
  uint16_t cells[TERM_MAX_COLS * TERM_MAX_ROWS];
@@ -36,15 +38,13 @@ typedef struct {
  * cima volta ao comando anterior, seta para baixo avança até a linha vazia. */
 #define GUI_HISTORY 32u
 #define GUI_FILES_CAPACITY 128
-#define GUI_FILES_ROWS 8
 #define GUI_EDITOR_CAPACITY 8192
 
 enum {
- GUI_BROWSER_SLASH_X = 454,
+ GUI_BROWSER_SLASH_RIGHT = 46, /* from the right edge */
  GUI_BROWSER_SLASH_Y = 40,
  GUI_BROWSER_SLASH_WIDTH = 36,
- GUI_BROWSER_SLASH_HEIGHT = 20,
- GUI_BROWSER_ADDRESS_COLUMNS = 73
+ GUI_BROWSER_SLASH_HEIGHT = 20
 };
 
 /* gui_draw.c */
@@ -79,11 +79,26 @@ void maios_busy_pump(void);
 
 /* desktop.c */
 extern int gui_minimized[GUI_WINDOWS];
-extern int gui_stack[GUI_WINDOWS], gui_stack_count;
+/* Windows of each workspace, from the least to the most recently focused; the
+ * last one has the keyboard. Minimized and closed windows are in none. */
+extern int gui_stacks[TILE_WORKSPACES + 1][GUI_WINDOWS], gui_stack_counts[TILE_WORKSPACES + 1];
+extern int gui_workspace;
+#define gui_stack gui_stacks[gui_workspace]
+#define gui_stack_count gui_stack_counts[gui_workspace]
+extern gui_config_t gui_config;
+extern int gui_config_changed; /* the editor saved the configuration file */
+extern int gui_resizing;       /* a border is being dragged: grids keep their size */
 extern int gui_terminal_painting;
 void gui_window_bounds(int window,int *x,int *y,int *w,int *h);
 void gui_terminal_bounds(int *x, int *y, int *w, int *h);
+/* Where the content is drawn. Every window lays it out for a 32-unit title bar;
+ * without one the origin moves up so that it starts at the window's edge. */
+void gui_content_bounds(int window,int *x,int *y,int *w,int *h);
+int gui_window_header(int window);
 int gui_window_shown(int window);
+int gui_window_exists(int window); /* open: on any workspace or minimized */
+int gui_draw_order(int *order);    /* shown windows, back to front */
+int gui_dock_visible(void);
 int gui_rects_overlap(int ax,int ay,int aw,int ah,int bx,int by,int bw,int bh);
 void gui_draw(int menu,int window);
 void win_desktop(void);
@@ -108,7 +123,6 @@ extern uint8_t gui_terminal_started;
 int gui_terminal_slot(int window);
 int gui_is_terminal(int window);
 int gui_terminal_window(void);
-int gui_terminal_maximized(int window);
 void gui_terminal_sync_size(void);
 void gui_terminal_flush(int force);
 void gui_console_char(char c);
@@ -121,7 +135,7 @@ void gui_terminal_switch(int slot);
 void gui_terminal_paint_saved(int window);
 
 /* gui_files.c */
-extern int gui_editor_maximized, gui_editor_return_window;
+extern int gui_editor_return_window;
 extern ext4_entry_t gui_files_entries[GUI_FILES_CAPACITY];
 extern char gui_files_path[512];
 extern int gui_files_count, gui_files_selected, gui_files_scroll;
@@ -131,12 +145,16 @@ extern int gui_editor_dirty, gui_editor_new, gui_editor_ask_close;
 extern const char *gui_editor_status;
 void gui_files_refresh(const char *destination);
 void gui_files_select(int delta);
+int gui_files_rows(int h);
+enum { GUI_FILES_SIDEBAR = 128 };
+int gui_files_sidebar(int w);
 void gui_files_open_selected(void);
 int gui_editor_open(int create,const char *path,const char *name);
 int gui_editor_close(void);
 void gui_editor_draw(int x,int y,int w,int h);
 void gui_editor_key(char key);
-void gui_files_draw(int x,int y);
+void gui_editor_fill(const char *text);
+void gui_files_draw(int x,int y,int w,int h,int header);
 
 /* gui_apps.c */
 extern int gui_netsurf_active;
@@ -163,7 +181,7 @@ extern char gui_browser_text[16385];
 extern size_t gui_browser_length, gui_browser_scroll;
 extern const char *gui_browser_status;
 void gui_browser_fetch(void);
-void gui_browser_draw(int x,int y);
+void gui_browser_draw(int x,int y,int w,int h);
 void gui_browser_key(char key);
 
 /* login.c */

@@ -594,7 +594,7 @@ Os módulos C agrupados em `src/` seguem o subsistema responsável por eles.
 - `src/fs/` reúne o ext4 e o driver de bloco VirtIO.
 - `src/linux/` reúne a camada de compatibilidade Linux, o carregador ELF e os adaptadores de arquivos, PTY e sockets.
 - `src/packages/` reúne o gerenciador de pacotes e a integração com os repositórios do Arch.
-- `src/ui/` reúne o console (`console.c`, `ansi.c`), o teclado, a tela de login, a autenticação local e o desktop (`desktop.c` e `gui_*.c`).
+- `src/ui/` reúne o console (`console.c`, `ansi.c`), o teclado, a tela de login, a autenticação local e o desktop (`desktop.c` e `gui_*.c`; `gui_tiling.c` divide a tela entre as janelas e `gui_config.c` lê a configuração).
 - `src/shell/` reúne o terminal: linha de comando (`shell.c`), Tab (`autocomplete.c`), execução de programas (`run.c`) e um `cmd_*.c` por família de comandos. Para criar um comando, escreva a função e acrescente uma linha à tabela no fim do `cmd_*.c`.
 
 - `src/kernel/` reúne o ponto de entrada do kernel, o escalonador, a memória, o LAPIC/timer (`apic.c`), a leitura da MADT (`acpi.c`), a partida dos APs (`smp.c`), o lock global (`klock.c`), os dados por CPU (`percpu.c`), o TLB shootdown (`tlb.c`), o controle de energia e a libc freestanding.
@@ -688,13 +688,43 @@ O alvo `run-pvh` apresenta o login no console de texto.
 No terminal gráfico, pressione Tab para completar comandos e caminhos; quando
 houver várias opções, elas são listadas no terminal.
 
+As janelas ficam lado a lado, no estilo do Hyprland: cada janela nova divide ao
+meio o espaço da que estava em foco. `MOD` é a tecla Super ou a Alt esquerda; use
+Alt se o sistema hospedeiro ficar com os atalhos de Super.
+
+| Atalho | Ação |
+|---|---|
+| MOD+Enter, MOD+E, MOD+B | terminal novo, Arquivos, Firefox |
+| MOD+Espaço | menu de aplicativos |
+| MOD+Q ou MOD+W | fecha a janela |
+| MOD+setas, MOD+Tab | muda o foco (que também segue o mouse) |
+| MOD+Shift+setas | troca a janela de lugar com a vizinha |
+| MOD+`-` / MOD+`=` (com Shift: altura) | diminui ou aumenta a janela |
+| MOD+J | troca a divisão entre lado a lado e uma sobre a outra |
+| MOD+V ou MOD+T | solta a janela ou a devolve à divisão |
+| MOD+F, MOD+N | tela cheia, minimiza (sem janela, restaura) |
+| MOD+1 a MOD+0, MOD+`,` e MOD+`.` | áreas de trabalho 1 a 10, anterior e seguinte |
+| MOD+Shift+1 a 0 | leva a janela para a área de trabalho |
+| MOD+C, MOD+Shift+R | abre a configuração, recarrega |
+| MOD+Shift+M | sai do desktop |
+| MOD+botão esquerdo, MOD+botão direito | move, redimensiona com o mouse |
+
+A configuração fica em `/etc/maios/desktop.conf`, com sintaxe parecida com a do
+Hyprland: espaçamento, bordas, cores, barra de título, dock e atalhos
+(`bind = MOD SHIFT, G, exec, git status`). MOD+C a abre no editor, já com os valores
+iniciais se o arquivo não existe, e salvar aplica na hora. Uma linha inválida é
+pulada e indicada no alto da tela. Se o arquivo tiver algum `bind`, só valem os
+atalhos dele. `layout = floating` volta às janelas soltas. Enquanto um programa Linux
+roda num terminal ou no Firefox, os atalhos não funcionam: o desktop espera ele
+terminar.
+
 Em **Arquivos**, use as setas e Enter para navegar e abrir um arquivo de texto,
 ou F4 para criar um arquivo na pasta atual. No editor, Ctrl+S salva e Esc volta;
 se houver alterações não salvas, pressione Esc novamente para descartá-las.
 O editor aceita arquivos de até 8192 bytes e sua tela usa caracteres ASCII.
 No terminal gráfico, `edit ARQUIVO` abre o arquivo indicado ou prepara um novo;
-caminhos relativos partem do diretório atual do terminal. No editor, F2
-maximiza ou restaura a janela e F3 minimiza ou restaura; também é possível
+caminhos relativos partem do diretório atual do terminal. Em qualquer janela, F2
+maximiza ou restaura e F3 minimiza ou restaura; também é possível
 usar os botões da janela e da barra de tarefas.
 
 Em **Iniciar → Navegador HTTP**, digite um endereço como
