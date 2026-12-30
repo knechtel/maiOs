@@ -2,6 +2,7 @@
 #include "console.h"
 #include "desktop_theme.h"
 #include "gui.h"
+#include "gui_clipboard.h"
 #include "gui_config.h"
 #include "scheduler.h"
 #include "system.h"
@@ -58,6 +59,10 @@ char gui_editor_text[GUI_EDITOR_CAPACITY], gui_editor_name[64];
 static char gui_editor_path[512];
 size_t gui_editor_length;
 static size_t gui_editor_cursor, gui_editor_scroll;
+/* The selection goes from here to the cursor. */
+#define EDITOR_NO_ANCHOR ((size_t)-1)
+static size_t gui_editor_anchor=EDITOR_NO_ANCHOR;
+static int gui_editor_selecting; /* the mouse button is down */
 int gui_editor_dirty, gui_editor_new, gui_editor_ask_close;
 static int gui_editor_existing;
 
@@ -68,6 +73,85 @@ static int gui_editor_columns(void){int x,y,w,h;gui_editor_bounds(&x,&y,&w,&h);r
 
 const char *gui_editor_status;
 
+static int gui_editor_rows(int h){int rows=(h-96)/EDITOR_CELL_H;return rows<1?1:rows;}
+
+/* Moves a screen position past one character of the text. */
+static void editor_step(char c,int columns,int *row,int *col){
+ if(c=='\n'){++*row;*col=0;}
+ else if(c!='\r'&&++*col>=columns){++*row;*col=0;}
+}
+
+static void editor_position(size_t offset,int *row,int *col){
+ int columns=gui_editor_columns();
+ *row=*col=0;
+ for(size_t i=0;i<offset;++i)editor_step(gui_editor_text[i],columns,row,col);
+}
+
+/* Offset nearest to a column of a row, or missing if there is no such row. */
+static size_t editor_offset(int target_row,int target_col,size_t missing){
+ int columns=gui_editor_columns(),row=0,col=0,best_distance=1000;
+ size_t best=missing;
+ for(size_t i=0;row<=target_row;++i){
+  if(row==target_row){int distance=col-target_col;if(distance<0)distance=-distance;if(distance<best_distance){best=i;best_distance=distance;}}
+  if(i==gui_editor_length)break;
+  editor_step(gui_editor_text[i],columns,&row,&col);
+ }
+ return best;
+}
+
+static int editor_selection(size_t *from,size_t *to){
+ size_t anchor=gui_editor_anchor==EDITOR_NO_ANCHOR?gui_editor_cursor:gui_editor_anchor;
+ *from=anchor<gui_editor_cursor?anchor:gui_editor_cursor;
+ *to=anchor<gui_editor_cursor?gui_editor_cursor:anchor;
+ return *from!=*to;
+}
+
+/* Puts a text in the place of the selection. Without room for all of it,
+ * changes nothing. */
+static void editor_replace(const char *text,size_t length){
+ size_t from,to;
+ (void)editor_selection(&from,&to);
+ if(gui_editor_length-(to-from)+length>GUI_EDITOR_CAPACITY){gui_editor_status="LIMITE DE 8192 BYTES";return;}
+ size_t tail=gui_editor_length-to;
+ if(from+length<to)for(size_t i=0;i<tail;++i)gui_editor_text[from+length+i]=gui_editor_text[to+i];
+ else for(size_t i=tail;i-->0;)gui_editor_text[from+length+i]=gui_editor_text[to+i];
+ for(size_t i=0;i<length;++i)gui_editor_text[from+i]=text[i];
+ gui_editor_length=from+length+tail;
+ gui_editor_cursor=from+length;gui_editor_anchor=EDITOR_NO_ANCHOR;
+ gui_editor_dirty=1;gui_editor_status="ALTERADO   CTRL S SALVA";
+}
+
+/* Offset under a point; above or below the text, one row beyond what is shown,
+ * so that dragging there scrolls. */
+static size_t editor_offset_at(int x,int y){
+ int cx,cy,cw,ch;gui_content_bounds(4,&cx,&cy,&cw,&ch);
+ int rows=gui_editor_rows(ch),row=y<cy+66?-1:(y-cy-66)/EDITOR_CELL_H;
+ int col=(x-cx-18+EDITOR_CELL_W/2)/EDITOR_CELL_W;
+ if(row>rows)row=rows;
+ row+=(int)gui_editor_scroll;
+ if(row<0)return 0;
+ return editor_offset(row,col<0?0:col,gui_editor_length);
+}
+
+int gui_editor_select_start(int x,int y){
+ int cx,cy,cw,ch;gui_content_bounds(4,&cx,&cy,&cw,&ch);
+ if(gui_editor_new||y<cy+62||y>=cy+66+gui_editor_rows(ch)*EDITOR_CELL_H)return 0;
+ size_t offset=editor_offset_at(x,y);
+ if(!keyboard_shift_down())gui_editor_anchor=offset;
+ else if(gui_editor_anchor==EDITOR_NO_ANCHOR)gui_editor_anchor=gui_editor_cursor;
+ gui_editor_cursor=offset;gui_editor_selecting=1;
+ return 1;
+}
+
+int gui_editor_select_update(int x,int y){
+ if(!gui_editor_selecting)return 0;
+ if(!(gui_mouse_buttons&1)){gui_editor_selecting=0;return 0;}
+ size_t offset=editor_offset_at(x,y);
+ if(offset==gui_editor_cursor)return 0;
+ gui_editor_cursor=offset;
+ return 1;
+}
+
 static int gui_editor_enter_directory(char previous[512]){
  return ext4_pwd(previous,512)&&ext4_chdir(gui_editor_path);
 }
@@ -75,7 +159,7 @@ static int gui_editor_enter_directory(char previous[512]){
 int gui_editor_open(int create,const char *path,const char *name){
  char previous[512];uint32_t size=0;uint8_t block[1024];int ok=1;
  for(int i=0;i<512;++i){gui_editor_path[i]=path[i];if(!path[i])break;}
- gui_editor_length=gui_editor_cursor=gui_editor_scroll=0;gui_editor_dirty=gui_editor_ask_close=0;gui_editor_new=create;gui_editor_existing=!create;
+ gui_editor_length=gui_editor_cursor=gui_editor_scroll=0;gui_editor_anchor=EDITOR_NO_ANCHOR;gui_editor_selecting=0;gui_editor_dirty=gui_editor_ask_close=0;gui_editor_new=create;gui_editor_existing=!create;
  gui_editor_status=create?"DIGITE O NOME E PRESSIONE ENTER":"CTRL S SALVA   ESC VOLTA";
  if(create){gui_editor_name[0]=0;return 1;}
  for(int i=0;i<64;++i){gui_editor_name[i]=name[i];if(!name[i])break;}
@@ -118,8 +202,7 @@ int gui_editor_close(void){
 }
 
 void gui_editor_draw(int x,int y,int w,int h){
- int columns=gui_editor_columns(),rows=(h-96)/EDITOR_CELL_H;
- if(rows<1)rows=1;
+ int columns=gui_editor_columns(),rows=gui_editor_rows(h);
  int label=theme_text(x+15,y+38,gui_editor_new?"Novo arquivo:":"Arquivo:",13,THEME_TEXT_MUTED);
  theme_text(x+21+label,y+38,gui_editor_name,13,THEME_TEXT);
  theme_fill(x+1,y+h-26,w-2,1,0,0xe0dce4,256);
@@ -129,13 +212,16 @@ void gui_editor_draw(int x,int y,int w,int h){
  for(size_t i=0;i<=gui_editor_length;++i){
   if(i==gui_editor_cursor){cursor_row=row;cursor_col=col;}
   if(i==gui_editor_length)break;
-  unsigned char c=(unsigned char)gui_editor_text[i];
-  if(c=='\n'){++row;col=0;}else if(c!='\r'){if(++col>=columns){++row;col=0;}}
+  editor_step(gui_editor_text[i],columns,&row,&col);
  }
  if(cursor_row<(int)gui_editor_scroll)gui_editor_scroll=(size_t)cursor_row;
  if(cursor_row>=(int)gui_editor_scroll+rows)gui_editor_scroll=(size_t)(cursor_row-rows+1);
+ size_t from,to;(void)editor_selection(&from,&to);
  row=col=0;
  for(size_t i=0;i<gui_editor_length;++i){unsigned char c=(unsigned char)gui_editor_text[i];
+  /* A selected line break shows as half a cell. */
+  if(i>=from&&i<to&&c!='\r'&&row>=(int)gui_editor_scroll&&row<(int)gui_editor_scroll+rows)
+   theme_fill(x+18+col*EDITOR_CELL_W,y+66+(row-(int)gui_editor_scroll)*EDITOR_CELL_H,c=='\n'?EDITOR_CELL_W/2:EDITOR_CELL_W,EDITOR_CELL_H,0,THEME_SELECTION,256);
   if(c=='\n'){++row;col=0;continue;}if(c=='\r')continue;
   if(row>=(int)gui_editor_scroll&&row<(int)gui_editor_scroll+rows)theme_mono_char(x+18+col*EDITOR_CELL_W,y+66+(row-(int)gui_editor_scroll)*EDITOR_CELL_H,(c>=32&&c<127)?c:'?',EDITOR_CELL_W,EDITOR_CELL_H,0x263d66);
   if(++col>=columns){++row;col=0;}
@@ -145,6 +231,12 @@ void gui_editor_draw(int x,int y,int w,int h){
 
 void gui_editor_key(char key){
  if(gui_editor_new){size_t n=0;while(gui_editor_name[n])++n;
+  if(key==22){
+   size_t offset=0;int c;
+   while((c=clipboard_next(&offset))>=32&&n<63)if(c<127&&c!='/')gui_editor_name[n++]=(char)c;
+   gui_editor_name[n]=0;
+   return;
+  }
   if(key=='\b'&&n)gui_editor_name[n-1]=0;
   else if(key=='\n'&&n&&!streq(gui_editor_name,".")&&!streq(gui_editor_name,"..")){
    char previous[512];int exists=1;scheduler_critical_enter();
@@ -156,29 +248,41 @@ void gui_editor_key(char key){
  }
  gui_editor_ask_close=0;
  if(key==19){gui_editor_save();return;}
- if((uint8_t)key==0x82){if(gui_editor_cursor)--gui_editor_cursor;return;}
- if((uint8_t)key==0x83){if(gui_editor_cursor<gui_editor_length)++gui_editor_cursor;return;}
- if((uint8_t)key==0x80||(uint8_t)key==0x81){
-  int columns=gui_editor_columns();
-  int row=0,col=0,target_row,target_col;size_t best=gui_editor_cursor;int best_distance=1000;
-  for(size_t i=0;i<gui_editor_cursor;++i){unsigned char c=(unsigned char)gui_editor_text[i];if(c=='\n'){++row;col=0;}else if(c!='\r'&&++col>=columns){++row;col=0;}}
-  target_row=row+((uint8_t)key==0x80?-1:1);target_col=col;row=col=0;
-  if(target_row<0)return;
-  for(size_t i=0;i<=gui_editor_length;++i){
-   if(row==target_row){int distance=col-target_col;if(distance<0)distance=-distance;if(distance<best_distance){best=i;best_distance=distance;}}
-   if(i==gui_editor_length||row>target_row)break;
-   unsigned char c=(unsigned char)gui_editor_text[i];if(c=='\n'){++row;col=0;}else if(c!='\r'&&++col>=columns){++row;col=0;}
-  }
-  gui_editor_cursor=best;return;
+ if(key==1){gui_editor_anchor=0;gui_editor_cursor=gui_editor_length;return;}
+ if(key==3||key==24){
+  size_t from,to;
+  if(!editor_selection(&from,&to)){gui_editor_status="NADA SELECIONADO";return;}
+  clipboard_set(gui_editor_text+from,to-from);
+  gui_editor_status="COPIADO   CTRL V COLA";
+  if(key==3)return;
+  editor_replace(0,0);
+  return;
  }
- if(key=='\b'){if(!gui_editor_cursor)return;--gui_editor_cursor;for(size_t i=gui_editor_cursor;i+1<gui_editor_length;++i)gui_editor_text[i]=gui_editor_text[i+1];--gui_editor_length;}
- else if((uint8_t)key==0x86){if(gui_editor_cursor==gui_editor_length)return;for(size_t i=gui_editor_cursor;i+1<gui_editor_length;++i)gui_editor_text[i]=gui_editor_text[i+1];--gui_editor_length;}
- else if(key=='\n'||((uint8_t)key>=32&&(uint8_t)key<127)){
-  if(gui_editor_length==GUI_EDITOR_CAPACITY){gui_editor_status="LIMITE DE 8192 BYTES";return;}
-  for(size_t i=gui_editor_length;i>gui_editor_cursor;--i)gui_editor_text[i]=gui_editor_text[i-1];
-  gui_editor_text[gui_editor_cursor++]=key;++gui_editor_length;
- }else return;
- gui_editor_dirty=1;gui_editor_status="ALTERADO   CTRL S SALVA";
+ if(key==22){if(clipboard_length)editor_replace(clipboard_text,clipboard_length);return;}
+ if((uint8_t)key>=0x80&&(uint8_t)key<=0x83){
+  size_t from,to;
+  int selected=editor_selection(&from,&to);
+  if(!keyboard_shift_down()){
+   gui_editor_anchor=EDITOR_NO_ANCHOR;
+   if(selected&&(uint8_t)key>=0x82){gui_editor_cursor=(uint8_t)key==0x82?from:to;return;}
+  }else if(gui_editor_anchor==EDITOR_NO_ANCHOR)gui_editor_anchor=gui_editor_cursor;
+  if((uint8_t)key==0x82){if(gui_editor_cursor)--gui_editor_cursor;}
+  else if((uint8_t)key==0x83){if(gui_editor_cursor<gui_editor_length)++gui_editor_cursor;}
+  else{
+   int row,col;editor_position(gui_editor_cursor,&row,&col);
+   row+=(uint8_t)key==0x80?-1:1;
+   if(row>=0)gui_editor_cursor=editor_offset(row,col,gui_editor_cursor);
+  }
+  return;
+ }
+ if(key=='\b'||(uint8_t)key==0x86){
+  size_t from,to;
+  if(!editor_selection(&from,&to)){
+   if(key=='\b'?!gui_editor_cursor:gui_editor_cursor==gui_editor_length)return;
+   gui_editor_anchor=key=='\b'?gui_editor_cursor-1:gui_editor_cursor+1;
+  }
+  editor_replace(0,0);
+ }else if(key=='\n'||((uint8_t)key>=32&&(uint8_t)key<127))editor_replace(&key,1);
 }
 
 /* Text of an editor buffer that does not come from a file on disk yet. */

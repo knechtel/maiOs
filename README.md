@@ -727,6 +727,22 @@ caminhos relativos partem do diretório atual do terminal. Em qualquer janela, F
 maximiza ou restaura e F3 minimiza ou restaura; também é possível
 usar os botões da janela e da barra de tarefas.
 
+O terminal, o editor e o navegador HTTP compartilham uma área de transferência.
+Arraste o mouse com o botão esquerdo para selecionar:
+
+| Onde | Copiar | Colar | Mais |
+|---|---|---|---|
+| Terminal | Ctrl+Shift+C | Ctrl+Shift+V | |
+| Editor | Ctrl+C | Ctrl+V | Ctrl+X recorta, Ctrl+A seleciona tudo, Shift+setas selecionam |
+| Navegador HTTP | Ctrl+C | Ctrl+V (no endereço) | Ctrl+A seleciona a página, Ctrl+L ou um clique seleciona o endereço |
+
+Ctrl+Insert e Shift+Insert copiam e colam nas três. No terminal os atalhos valem
+também com um programa Linux aberto, como o bash ou o Vim, que recebem o texto em
+UTF-8 e, se pedirem, marcado como colado (`ESC[?2004h`): o bash só executa as linhas
+depois do Enter. Na linha de comando do maiOS, as quebras de linha viram espaços. A
+área de transferência guarda até 32 KiB, é apagada no logout e ainda não alcança o
+Firefox nem o NetSurf.
+
 Em **Iniciar → Navegador HTTP**, digite um endereço como
 `http://10.0.2.2:8000/` e pressione Enter. Clique no botão `/` ao lado do
 endereço para inserir uma barra. Use as setas para rolar e Esc para fechar.

@@ -2,6 +2,7 @@
 #include "console.h"
 #include "desktop_theme.h"
 #include "gui.h"
+#include "gui_clipboard.h"
 #include "gui_tiling.h"
 #include "scheduler.h"
 #include "system.h"
@@ -34,7 +35,7 @@ int gui_terminal_window(void)
 
 /* The terminal repaints changed cells straight to the screen, which is only
  * right when no window in front of it covers them. */
-static int gui_terminal_drawable(void)
+int gui_terminal_drawable(void)
 {
  if(gui_terminal_painting)return 1;
  int order[GUI_WINDOWS],count=gui_draw_order(order),i=0;
@@ -62,6 +63,8 @@ static const uint32_t term_palette[16] = {
  0x4a4452, 0xe5574b, 0x6fbf4a, 0xe8b93a, 0x5a8fe0, 0xb16fd6, 0x3fb8c4, 0xd3d0d8,
  0x8a8494, 0xff7b6e, 0x9ae070, 0xffd866, 0x84b4ff, 0xd59bf5, 0x6fe0ea, 0xf7f2f5
 };
+
+static void select_clear(void);
 
 /* Text area of the terminal window in physical pixels, and the cell size. */
 static void gui_terminal_area_of(int window,int *x,int *y,int *w,int *h,int *cw,int *ch){
@@ -103,6 +106,7 @@ void gui_terminal_sync_size(void){
  if(linux_process_active||gui_resizing||term_cells!=term_shadow||linux_alt_screen_active)return;
  size_t cols,rows; term_grid(gui_terminal_window(),&cols,&rows);
  if(cols==term_cols&&rows==term_rows)return;
+ select_clear();
  term_resize(term_shadow,&term_cols,&term_rows,cols,rows,&cursor_x,&cursor_y);
  saved_cursor_x=saved_cursor_y=0;
  ansi_scroll_top=0;ansi_scroll_bottom=rows-1;
@@ -117,6 +121,91 @@ static void gui_terminal_sync_saved(int window){
  term_resize(t->cells,&t->cols,&t->rows,cols,rows,&t->cursor_x,&t->cursor_y);
  t->saved_x=t->saved_y=0;
  t->scroll_top=0;t->scroll_bottom=rows-1;
+}
+
+/* Selected cells of the live terminal, from the one where the button went down
+ * to the one under the pointer. The sum of their text tells when the program
+ * writes over them, which ends the selection. */
+static int select_active, select_dragging;
+static size_t select_anchor, select_end;
+static uint32_t select_sum;
+
+static size_t select_first(void){return select_anchor<select_end?select_anchor:select_end;}
+static size_t select_last(void){return select_anchor<select_end?select_end:select_anchor;}
+
+static uint32_t select_checksum(void){
+ uint32_t sum=2166136261u;
+ for(size_t i=select_first();i<=select_last();++i)sum=(sum^(uint8_t)term_shadow[i])*16777619u;
+ return sum;
+}
+
+static int select_valid(void){
+ if(select_active&&(select_last()>=term_cols*term_rows||select_checksum()!=select_sum))select_active=0;
+ return select_active;
+}
+
+static void select_clear(void){select_active=select_dragging=0;}
+
+/* Cell under the pointer; outside the text, the nearest one. */
+static size_t select_cell(int *inside){
+ int x,y,w,h,cw,ch; gui_terminal_area(&x,&y,&w,&h,&cw,&ch);
+ int col=(gui_mouse_x-x)/cw,row=(gui_mouse_y-y)/ch;
+ *inside=gui_mouse_x>=x&&gui_mouse_y>=y&&gui_mouse_x<x+w&&gui_mouse_y<y+h;
+ if(gui_mouse_y<y)col=row=0;
+ if(col<0)col=0;
+ if(col>=(int)term_cols)col=(int)term_cols-1;
+ if(row>=(int)term_rows){row=(int)term_rows-1;col=(int)term_cols-1;}
+ return (size_t)row*term_cols+(size_t)col;
+}
+
+int gui_terminal_select_start(void){
+ int inside;size_t cell=select_cell(&inside);
+ select_clear();
+ if(!inside||term_cells!=term_shadow)return 0;
+ select_anchor=select_end=cell;select_dragging=1;
+ return 1;
+}
+
+/* A click alone selects nothing: the pointer has to reach another cell. */
+int gui_terminal_select_update(void){
+ if(!select_dragging)return 0;
+ if(!(gui_mouse_buttons&1)){select_dragging=0;return 0;}
+ int inside;size_t cell=select_cell(&inside);
+ if(cell==select_end)return 0;
+ select_end=cell;select_active=1;select_sum=select_checksum();
+ return 1;
+}
+
+void gui_terminal_pointer(void){
+ static int x,y,buttons;
+ if(!gui_desktop_active||gui_netsurf_active)return;
+ int pressed=(gui_mouse_buttons&1)&&!(buttons&1);
+ buttons=gui_mouse_buttons;
+ if(gui_terminal_drawable()&&((pressed&&gui_terminal_select_start())||gui_terminal_select_update()))gui_terminal_flush(0);
+ if(x==gui_mouse_x&&y==gui_mouse_y)return;
+ x=gui_mouse_x;y=gui_mouse_y;
+ gui_cursor_restore();gui_cursor_draw();
+}
+
+void gui_terminal_copy(void){
+ if(select_valid())clipboard_set_cells(term_shadow,term_cols,select_first(),select_last());
+}
+
+/* The command line is a single one: line breaks become spaces, and nothing
+ * runs before Enter. */
+void gui_terminal_paste(void){
+ size_t offset=0;int c,gap=0;
+ ++term_defer_flush;
+ while((c=clipboard_next(&offset))>=0){
+  if(c=='\n'||c=='\t'){gap=1;continue;}
+  if(gap&&gui_command_length&&gui_command_length<sizeof(gui_command)-1){gui_command[gui_command_length++]=' ';put_char(' ');}
+  gap=0;
+  if(gui_command_length>=sizeof(gui_command)-1)break;
+  if(c>=0x7f)c='?'; /* the shell only takes ASCII */
+  gui_command[gui_command_length++]=(char)c;put_char((char)c);
+ }
+ --term_defer_flush;
+ gui_terminal_flush(0);
 }
 
 static void term_fill(int x,int y,int w,int h,uint32_t c){
@@ -136,6 +225,7 @@ static void term_draw_cell(int px,int py,int cw,int ch,uint32_t value){
  uint32_t background=bg?term_palette[bg]:gui_terminal_background;
  uint32_t foreground=fg?term_palette[fg]:bg?gui_terminal_background:term_palette[0];
  if(fg==15)foreground=gui_terminal_foreground;
+ if(value&0x20000u){background=0xf6d3c3;foreground=0x300a24;}
  if(value&0x10000u){uint32_t swap=background;background=foreground;foreground=swap;}
  term_fill(px,py,cw,ch,background);
  if(glyph>' ')theme_mono_char_px(px,py,glyph,cw,ch,foreground);
@@ -150,7 +240,8 @@ void gui_terminal_flush(int force){
   force=1;term_view_x=x;term_view_y=y;term_view_cols=(int)term_cols;term_view_cell=cw;
  }
  size_t cursor=gui_terminal_active&&ansi_cursor_visible&&cursor_x<term_cols&&cursor_y<term_rows?cursor_y*term_cols+cursor_x:(size_t)-1;
- int pointer_hidden=0;
+ int pointer_hidden=0,selected=select_valid();
+ size_t first=selected?select_first():1,last=selected?select_last():0;
  for(size_t row=0;row<term_rows;++row){
   int py=y+(int)row*ch;
   if(py+ch>y+h)break;
@@ -158,7 +249,7 @@ void gui_terminal_flush(int force){
    int px=x+(int)col*cw;
    if(px+cw>x+w)break;
    size_t i=row*term_cols+col;
-   uint32_t value=term_shadow[i]|(i==cursor?0x10000u:0u);
+   uint32_t value=term_shadow[i]|(i==cursor?0x10000u:0u)|(i>=first&&i<=last?0x20000u:0u);
    if(!force&&term_shown[i]==value)continue;
    /* gui_draw draws the pointer itself once the whole frame is painted. */
    if(!pointer_hidden&&!gui_terminal_painting){gui_cursor_restore();pointer_hidden=1;}
@@ -207,6 +298,7 @@ void gui_terminal_begin(void){
 }
 
 void gui_terminal_close(void){
+ select_clear();
  gui_terminal_started=0;clear_screen();gui_command_length=0;
  if(gui_terminal_current>=0)gui_terminals[gui_terminal_current].open=0;
 }
@@ -231,6 +323,7 @@ static void gui_terminal_save(void){
 void gui_terminal_switch(int slot){
  if(slot<0||slot==gui_terminal_current||term_cells!=term_shadow||linux_alt_screen_active)return;
  gui_terminal_save();
+ select_clear();
  gui_terminal_t *t=&gui_terminals[slot];
  gui_terminal_current=slot;
  term_view_x=-1;

@@ -120,6 +120,7 @@ static uint32_t terminal_lflag = TTY_ECHO | TTY_ICANON | TTY_ISIG;
 static uint32_t terminal_iflag = 0x500u; /* ICRNL | IXON */
 extern int maios_linux_console_read_char(void);
 extern int maios_linux_console_input_ready(void);
+extern int maios_linux_console_paste_interrupted(void);
 extern void maios_linux_console_write(const char *, size_t);
 extern void maios_linux_console_unread(const uint8_t *text, size_t length);
 extern int maios_background_ssh_context(void);
@@ -146,6 +147,8 @@ static void tty_flush(void)
 void linux_tty_poll(void)
 {
     if (maios_background_ssh_context()) return;
+    if (tty_input_count == sizeof(tty_input) && maios_linux_console_paste_interrupted())
+        tty_input_head = tty_input_count = 0;
     while (tty_input_count < sizeof(tty_input) && maios_linux_console_input_ready()) {
         uint8_t key = (uint8_t)maios_linux_console_read_char();
         if ((terminal_lflag & TTY_ISIG) &&

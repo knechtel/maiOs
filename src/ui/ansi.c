@@ -6,6 +6,7 @@
 uint8_t linux_console_echo = 1;
 static uint8_t ansi_state, ansi_private, ansi_param_count, ansi_param_index;
 uint8_t linux_application_cursor_keys;
+uint8_t linux_bracketed_paste;
 static uint8_t ansi_string_escape;
 uint16_t saved_cursor_x, saved_cursor_y;
 static uint16_t ansi_params[4];
@@ -204,6 +205,7 @@ static void ansi_finish_csi(char final)
     case 'h': case 'l':
         if (ansi_private && ansi_params[0] == 1)
             linux_application_cursor_keys = final == 'h';
+        if (ansi_private && ansi_params[0] == 2004) linux_bracketed_paste = final == 'h';
         if (ansi_private && ansi_params[0] == 25) ansi_cursor_visible = final == 'h';
         if (ansi_private && (ansi_params[0] == 47 || ansi_params[0] == 1047 ||
                              ansi_params[0] == 1049)) {
@@ -429,6 +431,8 @@ void maios_linux_console_reset(void)
     ansi_string_escape = 0;
     linux_wrap_pending = 0;
     linux_application_cursor_keys = 0;
+    linux_bracketed_paste = 0;
+    keyboard_paste_stop();
     linux_utf8_need = 0;
     ansi_reset_attributes();
     ansi_cursor_visible = 1;

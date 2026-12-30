@@ -133,6 +133,13 @@ void gui_terminal_begin(void);
 void gui_terminal_close(void);
 void gui_terminal_switch(int slot);
 void gui_terminal_paint_saved(int window);
+/* Text selected with the mouse in the live terminal. */
+int gui_terminal_drawable(void);
+int gui_terminal_select_start(void);  /* 1: the pointer is on the text */
+int gui_terminal_select_update(void); /* 1: the selection changed */
+void gui_terminal_pointer(void);      /* the same while a program blocks the desktop */
+void gui_terminal_copy(void);
+void gui_terminal_paste(void);        /* into the command line */
 
 /* gui_files.c */
 extern int gui_editor_return_window;
@@ -153,6 +160,8 @@ int gui_editor_open(int create,const char *path,const char *name);
 int gui_editor_close(void);
 void gui_editor_draw(int x,int y,int w,int h);
 void gui_editor_key(char key);
+int gui_editor_select_start(int x,int y);
+int gui_editor_select_update(int x,int y);
 void gui_editor_fill(const char *text);
 void gui_files_draw(int x,int y,int w,int h,int header);
 
@@ -183,6 +192,8 @@ extern const char *gui_browser_status;
 void gui_browser_fetch(void);
 void gui_browser_draw(int x,int y,int w,int h);
 void gui_browser_key(char key);
+int gui_browser_select_start(int x,int y);
+int gui_browser_select_update(int x,int y);
 
 /* login.c */
 void text_login(int *setup);

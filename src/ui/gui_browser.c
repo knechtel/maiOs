@@ -2,6 +2,7 @@
 #include "console.h"
 #include "desktop_theme.h"
 #include "gui.h"
+#include "gui_clipboard.h"
 #include "net.h"
 #include "system.h"
 
@@ -16,6 +17,80 @@ size_t gui_browser_length, gui_browser_scroll;
 const char *gui_browser_status = "Digite um endereco HTTP e pressione Enter.";
 static char gui_browser_http_status[9] = "HTTP 000";
 
+/* The whole address is selected (typing replaces it), or a piece of the page. */
+static int browser_url_selected, browser_selecting;
+static size_t browser_anchor, browser_end;
+
+/* Moves to the next character: where text[0] is drawn, wrapped at columns. */
+static void browser_wrap(char c,size_t columns,size_t *row,size_t *col){
+ if(c!='\n'&&*col==columns){++*row;*col=0;}
+}
+static void browser_advance(char c,size_t *row,size_t *col){
+ if(c=='\n'){++*row;*col=0;}else ++*col;
+}
+
+static size_t browser_last_row(size_t columns){
+ size_t row=0,col=0;
+ for(const char *p=gui_browser_text;*p;++p){browser_wrap(*p,columns,&row,&col);browser_advance(*p,&row,&col);}
+ return row;
+}
+
+/* Offset in the page of the character boundary nearest to a point. */
+static size_t browser_offset_at(int x,int y){
+ int cx,cy,cw,ch;gui_content_bounds(5,&cx,&cy,&cw,&ch);
+ size_t columns=browser_columns(cw),row=0,col=0,i=0;
+ int target_col=(x-cx-10+3)/6;
+ long target_row=(long)gui_browser_scroll+(y<cy+84?-1:(y-cy-84)/10);
+ if(target_row<0)return 0;
+ for(;gui_browser_text[i];++i){
+  browser_wrap(gui_browser_text[i],columns,&row,&col);
+  if((long)row>target_row)break;
+  if((long)row==target_row&&((int)col>=target_col||gui_browser_text[i]=='\n'))break;
+  browser_advance(gui_browser_text[i],&row,&col);
+ }
+ return i;
+}
+
+int gui_browser_select_start(int x,int y){
+ int cx,cy,cw,ch;gui_content_bounds(5,&cx,&cy,&cw,&ch);
+ browser_url_selected=0;browser_anchor=browser_end=0;
+ if(y>=cy+38&&y<cy+62){browser_url_selected=gui_browser_length&&x<cx+cw-GUI_BROWSER_SLASH_RIGHT;return 0;}
+ if(y<cy+80||y>=cy+ch-24)return 0;
+ browser_anchor=browser_end=browser_offset_at(x,y);browser_selecting=1;
+ return 1;
+}
+
+int gui_browser_select_update(int x,int y){
+ if(!browser_selecting)return 0;
+ if(!(gui_mouse_buttons&1)){browser_selecting=0;return 0;}
+ int cx,cy,cw,ch,scrolled=0;gui_content_bounds(5,&cx,&cy,&cw,&ch);
+ size_t rows=browser_rows(ch);
+ if(y<cy+84&&gui_browser_scroll){--gui_browser_scroll;scrolled=1;}
+ else if(y>=cy+84+(int)rows*10&&gui_browser_scroll+rows<=browser_last_row(browser_columns(cw))){++gui_browser_scroll;scrolled=1;}
+ size_t offset=browser_offset_at(x,y);
+ if(offset==browser_end)return scrolled;
+ browser_end=offset;
+ return 1;
+}
+
+static void browser_copy(void){
+ if(browser_anchor!=browser_end){
+  size_t from=browser_anchor<browser_end?browser_anchor:browser_end;
+  clipboard_set(gui_browser_text+from,browser_anchor+browser_end-2*from);
+ }else if(browser_url_selected)clipboard_set(gui_browser_url,gui_browser_length);
+}
+
+/* The address has no spaces, and only its first line counts. */
+static void browser_paste(void){
+ size_t offset=0;int c;
+ while((c=clipboard_next(&offset))>=0){
+  if(c==' '||c=='\t'||(c=='\n'&&!gui_browser_length))continue;
+  if(c=='\n'||gui_browser_length>=sizeof(gui_browser_url)-1)break;
+  gui_browser_url[gui_browser_length++]=c<127?(char)c:'?';
+ }
+ gui_browser_url[gui_browser_length]=0;
+}
+
 void gui_browser_fetch(void)
 {
  const char *url=gui_browser_url;
@@ -25,6 +100,7 @@ void gui_browser_fetch(void)
  size_t n=0;
  gui_browser_scroll=0;
  gui_browser_text[0]=0;
+ browser_url_selected=browser_selecting=0;browser_anchor=browser_end=0;
  gui_browser_status="Endereco HTTP invalido.";
  if(starts_with(url,"https://")){
   gui_browser_status="Este navegador aceita apenas HTTP.";
@@ -181,33 +257,50 @@ void gui_browser_draw(int x,int y,int w,int h)
  theme_fill(slash_x,y+GUI_BROWSER_SLASH_Y,
             GUI_BROWSER_SLASH_WIDTH,GUI_BROWSER_SLASH_HEIGHT,7,THEME_ACCENT,256);
  gui_char(slash_x+13,y+GUI_BROWSER_SLASH_Y+3,'/',0x00ffffff,2);
+ if(browser_url_selected)theme_fill(x+9,y+42,(int)(gui_browser_length-offset)*6+2,14,0,THEME_SELECTION,256);
  gui_text(x+10,y+45,gui_browser_url+offset,0x002e242d,1);
  gui_text(x+10,y+66,gui_browser_status,0x002e242d,1);
- theme_text(x+10,y+h-22,"Enter abre   \342\206\225 rolam   Esc fecha",12,THEME_TEXT_MUTED);
+ theme_text(x+10,y+h-22,"Enter abre   Setas rolam   Ctrl+C copia   Ctrl+V cola   Esc fecha",12,THEME_TEXT_MUTED);
  size_t row=0, col=0;
- for(const char *p=gui_browser_text;*p;++p){
-  if(*p!='\n'){
-   if(col==columns){++row;col=0;}
-   if(row>=gui_browser_scroll+rows)break;
-   if(row>=gui_browser_scroll)
-    gui_char(x+10+(int)col*6,y+84+(int)(row-gui_browser_scroll)*10,*p,0x002e242d,1);
-   ++col;
-  }else{++row;col=0;}
+ size_t from=browser_anchor<browser_end?browser_anchor:browser_end,to=browser_anchor+browser_end-from;
+ for(size_t i=0;gui_browser_text[i];++i){
+  char c=gui_browser_text[i];
+  browser_wrap(c,columns,&row,&col);
+  if(row>=gui_browser_scroll+rows)break;
+  if(row>=gui_browser_scroll){
+   int px=x+10+(int)col*6,py=y+84+(int)(row-gui_browser_scroll)*10;
+   if(i>=from&&i<to)theme_fill(px,py-1,c=='\n'?3:6,10,0,THEME_SELECTION,256);
+   if(c!='\n')gui_char(px,py,c,0x002e242d,1);
+  }
+  browser_advance(c,&row,&col);
  }
 }
 
 void gui_browser_key(char key)
 {
- if(key=='\b'&&gui_browser_length)gui_browser_url[--gui_browser_length]=0;
+ if(key==1){ /* the page or, without one, the address */
+  browser_anchor=browser_end=0;
+  while(gui_browser_text[browser_end])++browser_end;
+  browser_url_selected=!browser_end&&gui_browser_length;
+  return;
+ }
+ if(key==12){browser_url_selected=gui_browser_length!=0;browser_anchor=browser_end=0;return;}
+ if(key==3){browser_copy();return;}
+ if(key==24){
+  if(!browser_url_selected){browser_copy();return;}
+  browser_copy();key='\b';
+ }
+ if(key==22&&!clipboard_length)return;
+ if(browser_url_selected&&(key=='\b'||key==22||((uint8_t)key>=32&&(uint8_t)key<127))){
+  gui_browser_url[gui_browser_length=0]=0;browser_url_selected=0;
+  if(key=='\b')return;
+ }
+ if(key==22)browser_paste();
+ else if(key=='\b'&&gui_browser_length)gui_browser_url[--gui_browser_length]=0;
  else if((uint8_t)key==0x80&&gui_browser_scroll)--gui_browser_scroll;
  else if((uint8_t)key==0x81){
   int x,y,w,h;gui_content_bounds(5,&x,&y,&w,&h);
-  size_t row=0,col=0,columns=browser_columns(w);
-  for(const char *p=gui_browser_text;*p;++p){
-   if(*p=='\n'){++row;col=0;}
-   else if(++col>columns){++row;col=1;}
-  }
-  if(gui_browser_scroll+browser_rows(h)<=row)++gui_browser_scroll;
+  if(gui_browser_scroll+browser_rows(h)<=browser_last_row(browser_columns(w)))++gui_browser_scroll;
  }else if((uint8_t)key>=32&&(uint8_t)key<127&&
           gui_browser_length<sizeof(gui_browser_url)-1){
   gui_browser_url[gui_browser_length++]=key;

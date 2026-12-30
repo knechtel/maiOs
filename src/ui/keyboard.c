@@ -1,6 +1,7 @@
 /* Teclado PS/2 ABNT2 e serial, Ctrl+C e entrada de console dos programas Linux. */
 #include "console.h"
 #include "gui.h"
+#include "gui_clipboard.h"
 #include "gui_config.h"
 #include "io.h"
 #include "klock.h"
@@ -137,6 +138,27 @@ int keyboard_mod_down(void)
     return (gui_config.mod_keys & GUI_KEY_ALT) && left_alt && !left_control && !right_control;
 }
 
+int keyboard_shift_down(void) { return left_shift || right_shift; }
+
+static uint8_t keyboard_desktop_reader;
+
+char read_desktop_key(void)
+{
+    keyboard_desktop_reader = 1;
+    char key = read_key();
+    keyboard_desktop_reader = 0;
+    return key;
+}
+
+/* Ctrl+Shift+C e Ctrl+Shift+V, ou Ctrl+Insert e Shift+Insert. */
+static uint8_t copy_paste_key(uint8_t code, uint8_t is_extended)
+{
+    int shift = left_shift || right_shift, control = left_control || right_control;
+    if (is_extended && code == 0x52 && shift != control) return control ? KEY_COPY : KEY_PASTE;
+    if (is_extended || !shift || !control || left_alt || altgr) return 0;
+    return code == 0x2E ? KEY_COPY : code == 0x2F ? KEY_PASTE : 0;
+}
+
 static unsigned int shortcut_key(uint8_t code, uint8_t is_extended)
 {
     if (is_extended) {
@@ -172,6 +194,8 @@ char read_key_mode(int wait)
         return pending;
     }
     if (keyboard_unread_waiting()) return (char)keyboard_unread[keyboard_unread_offset++];
+    /* Um programa Linux recebe a colagem em UTF-8, por console_next_key. */
+    if (!linux_process_active && clipboard_paste_waiting()) return (char)clipboard_paste_key();
     for (;;) {
         if (wait && !gui_desktop_active && gui_mouse_available) (void)gui_mouse_poll();
         if (gui_desktop_active && (inb(0x64) & 0x21) == 0x21) return 0;
@@ -251,6 +275,13 @@ char read_key_mode(int wait)
                 keyboard_shortcut_mods = (left_shift || right_shift ? GUI_BIND_SHIFT : 0u) |
                                          (left_control || right_control ? GUI_BIND_CTRL : 0u);
                 return keyboard_shortcut_key ? (char)0x90 : 0;
+            }
+            uint8_t clipboard_key = gui_desktop_active && !gui_netsurf_active ? copy_paste_key(code, is_extended) : 0;
+            if (clipboard_key) {
+                if (keyboard_desktop_reader) return (char)clipboard_key;
+                if (clipboard_key == KEY_COPY) { gui_terminal_copy(); return 0; }
+                clipboard_paste_start(linux_process_active && linux_bracketed_paste);
+                return linux_process_active || !clipboard_paste_waiting() ? 0 : (char)clipboard_paste_key();
             }
             if (!is_extended && code == 0x44 && gui_netsurf_active) return (char)0x8e; /* F10 */
             if (!is_extended && code == 0x57 && gui_netsurf_active) return (char)0x8f; /* F11 */
@@ -376,11 +407,45 @@ static int console_key = -1;
 static char console_sequence[4];
 static size_t console_sequence_offset, console_sequence_length;
 
-/* Next key that a program can read, or -1 when wait is 0 and there is none. */
+void keyboard_paste_stop(void)
+{
+    clipboard_paste_stop();
+    if (console_key == KEY_PASTE) console_key = -1;
+}
+
+/* Mouse bytes that arrive while a program owns the keyboard. */
+static void console_mouse_poll(void)
+{
+    if ((inb(0x64) & 0x21u) != 0x21u) return;
+    if (gui_desktop_active || gui_mouse_available) {
+        (void)gui_mouse_poll();
+        gui_terminal_pointer();
+    } else (void)inb(0x60);
+}
+
+/* A program that does not read what was pasted must not lose Ctrl+C: looks for
+ * it past the rest of the text, which it cancels. */
+int maios_linux_console_paste_interrupted(void)
+{
+    if (!clipboard_paste_waiting()) return 0;
+    while (inb(0x64) & 1u) {
+        unsigned char key = (unsigned char)read_key_mode(0);
+        if (key == 0) console_mouse_poll();
+        if (key != 3) continue;
+        keyboard_paste_stop();
+        console_key = key;
+        return 1;
+    }
+    return 0;
+}
+
+/* Next key that a program can read, or -1 when wait is 0 and there is none.
+ * KEY_PASTE: the next byte is the clipboard's. */
 static int console_next_key(int wait)
 {
     if (console_key >= 0) { int key = console_key; console_key = -1; return key; }
     for (;;) {
+        if (clipboard_paste_waiting()) return KEY_PASTE;
         if (!wait && keyboard_pending_key < 0 && !keyboard_unread_waiting() &&
             !(serial_console_ready && (inb(0x3FD) & 1u)) && !(inb(0x64) & 1u))
             return -1;
@@ -388,10 +453,7 @@ static int console_next_key(int wait)
         /* On the desktop read_key returns 0 for mouse bytes, key releases and
            modifier changes, and 0x8b-0x90 for desktop shortcuts: none are input. */
         if (key == 0) {
-            if ((inb(0x64) & 0x21u) == 0x21u) {
-                if (gui_desktop_active || gui_mouse_available) (void)gui_mouse_poll();
-                else (void)inb(0x60);
-            }
+            console_mouse_poll();
             continue;
         }
         if (key >= 0x8B && key <= 0x90) continue;
@@ -408,6 +470,12 @@ int maios_linux_console_read_char(void)
         return (unsigned char)console_sequence[console_sequence_offset++];
     console_sequence_offset = console_sequence_length = 0;
     unsigned char key = (unsigned char)console_next_key(1);
+    if (key == KEY_PASTE) {
+        char echo;
+        int byte = clipboard_paste_byte(&echo);
+        if (linux_console_echo && echo) put_char(echo);
+        return byte;
+    }
     const char *tail = 0;
     char cursor = linux_application_cursor_keys ? 'O' : '[';
     switch (key) {

@@ -39,6 +39,7 @@ void print(const char *text);
 /* ansi.c */
 extern uint8_t linux_console_echo;
 extern uint8_t linux_application_cursor_keys;
+extern uint8_t linux_bracketed_paste; /* o programa pediu ESC[?2004h */
 extern uint16_t saved_cursor_x, saved_cursor_y;
 extern uint8_t sgr_fg, sgr_bg, sgr_bold, sgr_reverse;
 extern uint8_t linux_alt_screen_active;
@@ -59,5 +60,11 @@ char read_key_mode(int wait);
 char read_key(void);
 extern unsigned int keyboard_shortcut_mods, keyboard_shortcut_key;
 int keyboard_mod_down(void);
+int keyboard_shift_down(void);
+/* read_key para o laço do desktop, que recebe os atalhos de copiar e colar;
+ * nos outros leitores, read_key mesmo copia ou entrega o texto colado. */
+enum { KEY_COPY = 0x91, KEY_PASTE = 0x92 };
+char read_desktop_key(void);
+void keyboard_paste_stop(void);
 
 #endif

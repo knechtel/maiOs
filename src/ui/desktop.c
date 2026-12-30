@@ -2,6 +2,7 @@
 #include "console.h"
 #include "desktop_theme.h"
 #include "gui.h"
+#include "gui_clipboard.h"
 #include "io.h"
 #include "klock.h"
 #include "scheduler.h"
@@ -623,6 +624,28 @@ static void gui_drag_start(int window,int button,int x,int y){
  gui_resizing=button==2;
 }
 
+/* A click on the text of a window starts a selection there. */
+static void gui_select_start(int window,int x,int y){
+ if(gui_is_terminal(window))(void)gui_terminal_select_start();
+ else if(window==4)(void)gui_editor_select_start(x,y);
+ else if(window==5)(void)gui_browser_select_start(x,y);
+}
+
+/* Takes the selection to the pointer: when it moves and, so that holding it
+ * beyond the text scrolls, every few ticks. Returns 1 to redraw it all. */
+static int gui_select_update(void){
+ static int last_x,last_y;
+ static uint64_t next;
+ int moved=last_x!=gui_mouse_x||last_y!=gui_mouse_y;
+ if(!moved&&(gui_mouse_buttons&1)&&scheduler_ticks()<next)return 0;
+ last_x=gui_mouse_x;last_y=gui_mouse_y;next=scheduler_ticks()+5;
+ int x=gui_logical(last_x),y=gui_logical(last_y);
+ int redraw=gui_editor_select_update(x,y);
+ redraw|=gui_browser_select_update(x,y);
+ if(gui_terminal_select_update()){if(gui_terminal_drawable())gui_terminal_flush(0);else redraw=1;}
+ return redraw;
+}
+
 /* Follows the pointer; returns 1 when the screen has to be redrawn. A tile
  * being moved trades places with the one under the pointer on release. */
 static int gui_drag_update(void){
@@ -755,6 +778,7 @@ void win_desktop(void){
   if(gui_netsurf_active){gui_firefox_splash();browser_was_open=1;kernel_lock_wait_interrupt();continue;}
   if(browser_was_open){browser_was_open=0;gui_cursor_restore();gui_draw(menu,window);}
   if(gui_drag_update()){gui_cursor_restore();gui_draw(menu,window);old_x=gui_mouse_x;old_y=gui_mouse_y;}
+  if(gui_select_update()){gui_cursor_restore();gui_draw(menu,window);old_x=gui_mouse_x;old_y=gui_mouse_y;}
   int right_click=(gui_mouse_buttons&2)&&!(old_buttons&2);
   old_buttons=gui_mouse_buttons;
   /* MOD + left button moves the window under the pointer, right resizes it. */
@@ -806,6 +830,7 @@ void win_desktop(void){
            y>=cy+GUI_BROWSER_SLASH_Y&&y<cy+GUI_BROWSER_SLASH_Y+GUI_BROWSER_SLASH_HEIGHT){
     gui_browser_key('/');
    }
+   else if(!menu&&window&&x>=wx&&x<wx+ww&&y>=wy&&y<wy+wh&&window!=2)gui_select_start(window,x,y);
    else if(sidebar&&x>=cx+4&&x<cx+129&&y>=cy+62&&y<cy+93){gui_files_refresh("/");}
    else if(sidebar&&x>=cx+4&&x<cx+129&&y>=cy+93&&y<cy+123){gui_files_refresh("..");}
    else if(window==2&&x>=cx+135&&x<cx+cw-13&&y>=cy+70&&y<cy+70+gui_files_rows(ch)*27){int index=gui_files_scroll+(y-cy-70)/27;if(index<gui_files_count){if(index==gui_files_selected){if(gui_files_entries[index].directory)gui_files_open_selected();else gui_files_edit(&window,0);}else gui_files_selected=index;}}
@@ -830,8 +855,19 @@ void win_desktop(void){
   }
   if ((scheduler_ticks() % 100) == 0) { gui_cursor_restore(); gui_clock_draw(); gui_cursor_draw(); }
   if(!gui_netsurf_active&&(keyboard_unread_waiting()||((inb(0x64)&1)&&!(inb(0x64)&0x20)))){
-   char key=read_key();
+   keyboard_paste_stop(); /* what a command did not read is not typed here */
+   char key=read_desktop_key();
    if(!key)continue;
+   if((uint8_t)key==KEY_COPY||(uint8_t)key==KEY_PASTE){
+    if(menu)continue;
+    if(window==4||window==5)key=(uint8_t)key==KEY_COPY?3:22;
+    else if(!gui_terminal_active)continue;
+    else{
+     if((uint8_t)key==KEY_COPY)gui_terminal_copy();
+     else if(!pacman_job_owns(gui_terminal_current))gui_terminal_paste();
+     continue;
+    }
+   }
    if((uint8_t)key==0x90){
     const gui_bind_t *bind=gui_config_find(&gui_config,keyboard_shortcut_mods,keyboard_shortcut_key);
     if(!bind)continue;
@@ -938,6 +974,7 @@ void win_desktop(void){
   gui_terminals[i].command_length=0;
  }
  if(!local_session_active){
+  clipboard_clear();
   terminal_auth_clear(gui_command,sizeof(gui_command));
   terminal_auth_clear(gui_history,sizeof(gui_history));gui_history_count=gui_history_position=0;
   terminal_auth_clear(gui_editor_text,sizeof(gui_editor_text));
