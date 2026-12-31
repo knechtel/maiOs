@@ -10,3 +10,6 @@ __pycache__/
 # Imagens de disco ficam em images/
 /images/
 *.img
+
+# Projeto Django recuperado do disco do maiOS; fica só na máquina local
+/cad_os_django.recuperado/

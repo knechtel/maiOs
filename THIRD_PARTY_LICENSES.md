@@ -13,7 +13,3 @@ mantêm a licença e os avisos dos seus autores.
 | SQLite | `third_party/sqlite` (`sqlite3.c`, `sqlite3.h`) | Domínio público |
 | Django, Django REST framework, asgiref, sqlparse | `third_party/django_wheels` | BSD (`LICENSE` dentro de cada `.whl`) |
 | Fontes DejaVu | `assets/*.bin` | Bitstream Vera / Arev (`assets/*-LICENSE`) |
-
-A pasta `cad_os_django.recuperado/` também contém cópias de arquivos do Django,
-do Django REST framework e das bibliotecas que eles incluem, com as licenças
-originais.
