@@ -11,6 +11,7 @@ int64_t linux_memfd_retain_right(uint64_t fd);
 int64_t linux_memfd_receive_right(uint64_t entry);
 void linux_memfd_release_right(uint64_t entry);
 int linux_memfd_fd_valid(uint64_t fd);
+int linux_memfd_fd_used(unsigned int group, unsigned int fd); /* de outro grupo de arquivos */
 int64_t linux_memfd_reopen(const char *path, uint64_t flags);
 int linux_memfd_getfl(uint64_t fd);
 int64_t linux_memfd_seals(uint64_t fd, uint64_t seals, int add);

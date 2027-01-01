@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Roda programas de teste DENTRO do maiOS, comandado pela serial.
 
-uso: guest_test.py ISO SIGNALS FILES NETWORK EVENTS
+uso: guest_test.py ISO SIGNALS FILES NETWORK EVENTS PROC
 
 Sobe a ISO no QEMU com um disco vazio (não toca em images/), cria a conta, sai do
 desktop para o console de texto, roda os programas de tools/tests/guest e confere também o
@@ -118,6 +118,12 @@ def scenario(guest):
 
     guest.send("run events\n")
     result = guest.expect(r"EVENTOS: (\d+) falhas em (\d+) verificacoes", 240)
+    print(result.group().decode())
+    failed |= result.group(1) != b"0"
+    guest.expect("maiOs:.*# ")
+
+    guest.send("run procfs\n")
+    result = guest.expect(r"PROC: (\d+) falhas em (\d+) verificacoes", 120)
     print(result.group().decode())
     failed |= result.group(1) != b"0"
     guest.expect("maiOs:.*# ")
@@ -267,7 +273,7 @@ def power_loss(iso, disk, work):
 
 
 def main():
-    iso, signals, files, network, events = sys.argv[1:6]
+    iso, signals, files, network, events, proc = sys.argv[1:7]
     with tempfile.TemporaryDirectory() as work:
         disk = os.path.join(work, "disk.img")
         with open(disk, "wb") as image:
@@ -279,7 +285,7 @@ def main():
         if OLD_DISK and JOURNAL:
             subprocess.run(["tune2fs", "-j", disk], check=True, stdout=subprocess.DEVNULL)
         for program, name in ((signals, "signals"), (files, "files"), (network, "network"),
-                              (events, "events")):
+                              (events, "events"), (proc, "procfs")):
             subprocess.run(["debugfs", "-w", "-R", f"write {program} {name}", disk],
                            check=True, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
         guest_pacman.prepare(disk, work)

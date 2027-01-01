@@ -109,6 +109,20 @@ static int ignored(uint32_t pid, uint32_t number)
     return handler == SIG_IGN || (handler == SIG_DFL && (DEFAULT_IGNORED & BIT(number)));
 }
 
+void linux_signal_masks(uint32_t pid, unsigned int task, uint64_t masks[5])
+{
+    for (unsigned int i = 0; i < 5; ++i) masks[i] = 0;
+    if (!valid_pid(pid) || task >= MAIOS_TASK_LIMIT) return;
+    masks[0] = thread_pending[task];
+    masks[1] = process_pending[pid - 1u];
+    masks[2] = blocked[task];
+    for (unsigned int i = 0; i < SIGNAL_COUNT; ++i) {
+        uint64_t handler = actions[pid - 1u][i].handler;
+        if (handler == SIG_IGN) masks[3] |= 1ull << i;
+        else if (handler != SIG_DFL) masks[4] |= 1ull << i;
+    }
+}
+
 static void clear_thread(unsigned int task)
 {
     thread_pending[task] = blocked[task] = saved_mask[task] = waited[task] = 0;

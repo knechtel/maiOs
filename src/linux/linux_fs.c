@@ -12,6 +12,7 @@
 #include "linux_job.h"
 #include "linux_socket.h"
 #include "linux_tmpfs.h"
+#include "linux_proc.h"
 #include "net.h"
 #include "scheduler.h"
 #include "fslock.h"
@@ -45,6 +46,8 @@
 /* O maior registro dirent64 (cabeçalho de 19 bytes + nome de 255 + NUL, alinhado a 8). */
 #define DIRENT_RECORD_MAX 280u
 #define FD_DEVNULL UINT8_MAX
+/* st_ino em /proc e /sys: o número do nó com este bit, longe dos inodes do ext4. */
+#define PROC_INODE 0x80000000u
 /* O console num descritor que não é 0-2 (dup, /dev/tty). Em 0-2 ele é a
  * entrada vazia. */
 #define FD_CONSOLE (UINT8_MAX - 1u)
@@ -97,6 +100,8 @@ typedef struct {
     uint32_t dirty_start, dirty_end;
     uint32_t write_errors; /* falhas de gravação já relatadas (ext4_sync) */
     uint32_t tmpfs; /* tmpfs node handle; data lives in the node, not in pages[] */
+    uint32_t proc;  /* nó de /proc ou /sys: o conteúdo é gerado a cada leitura do começo */
+    uint8_t generated; /* o de proc já foi gerado */
     /* Two-level page table, allocated on demand: index page -> data pages. */
     uint64_t index_pages[FILE_INDEX_PAGES];
     char path[LINUX_PATH_MAX];
@@ -198,10 +203,11 @@ static int absolute_path(const char *path, char absolute[LINUX_PATH_MAX])
 typedef struct {
     char path[LINUX_PATH_MAX];
     uint8_t temporary;  /* em /tmp (tmpfs) */
+    uint8_t generated;  /* em /proc ou /sys (linux_proc.h) */
     uint8_t kind;       /* KIND_*; 0: só falta o último nome */
     uint32_t parent;    /* inode do diretório (ext4) */
     uint32_t inode;     /* ext4 */
-    uint32_t node;      /* tmpfs */
+    uint32_t node;      /* tmpfs, ou o nó de linux_proc.h */
     uint32_t parent_node; /* tmpfs; 0 para o próprio /tmp */
 } resolved_t;
 
@@ -231,6 +237,15 @@ static int resolve_step(resolved_t *at, const char *name)
     if (!at->temporary && strcmp(at->path, "/tmp") == 0) {
         at->temporary = 1;
         at->inode = at->parent = 0;
+    }
+    uint32_t mounted = at->temporary || at->generated ? 0 : linux_proc_mount(at->path);
+    if (at->generated || mounted) {
+        linux_proc_info_t info;
+        at->generated = 1;
+        at->inode = at->parent = 0;
+        at->node = mounted ? mounted : linux_proc_lookup(at->parent_node, name);
+        if (at->node && linux_proc_info(at->node, &info)) at->kind = mode_kind(info.mode);
+        return 0;
     }
     if (at->temporary) {
         int64_t node = tmpfs_lookup(at->path, 0);
@@ -278,7 +293,15 @@ static int resolve_parent(resolved_t *at)
     return 0;
 }
 
-/* Resolve um caminho absoluto, passando pelo ext4 e pelo /tmp. Se só o último
+/* Destino de um link (at->kind é KIND_SYMLINK): tamanho ou -errno. */
+static int64_t link_target(const resolved_t *at, char *target, size_t capacity)
+{
+    if (at->generated) return linux_proc_readlink(at->node, target, capacity);
+    return at->temporary ? tmpfs_readlink(at->path, target, capacity - 1)
+                         : ext4_inode_target(at->inode, target, capacity);
+}
+
+/* Resolve um caminho absoluto, passando pelo ext4, pelo /tmp e pelo /proc. Se só o último
  * nome não existe, devolve 0 com kind 0. follow: segue um link no último nome.
  * 0 ou -errno. */
 static int resolve(const char *absolute, int follow, resolved_t *at)
@@ -314,8 +337,7 @@ static int resolve(const char *absolute, int follow, resolved_t *at)
         if (at->kind == KIND_SYMLINK && (follow || !last || slash)) {
             if (++links > SYMLINK_LIMIT) return -LINUX_ELOOP;
             char target[2 * LINUX_PATH_MAX];
-            int64_t size = at->temporary ? tmpfs_readlink(at->path, target, LINUX_PATH_MAX - 1)
-                                         : ext4_inode_target(at->inode, target, LINUX_PATH_MAX);
+            int64_t size = link_target(at, target, LINUX_PATH_MAX);
             if (size <= 0) return size < 0 ? (int)size : -LINUX_EIO;
             size_t remaining = strlen(pending + cursor);
             if ((size_t)size + remaining >= sizeof(pending)) return -LINUX_ENAMETOOLONG;
@@ -337,12 +359,13 @@ static uint64_t tmpfs_key(uint32_t node) { return node ? 1ull << 63 | tmpfs_inod
 /* Identifica o inode para o inotify; 0 se o caminho não existe. */
 static uint64_t watch_key(const resolved_t *at)
 {
-    return !at->kind ? 0 : at->temporary ? tmpfs_key(at->node) : at->inode;
+    /* Nada em /proc gera eventos, mas ele pode ser vigiado. */
+    return !at->kind ? 0 : at->generated ? 1ull << 62 | at->node : at->temporary ? tmpfs_key(at->node) : at->inode;
 }
 
 static uint64_t parent_watch_key(const resolved_t *at)
 {
-    return !at->path[1] ? 0 : at->temporary ? tmpfs_key(at->parent_node) : at->parent;
+    return !at->path[1] || at->generated ? 0 : at->temporary ? tmpfs_key(at->parent_node) : at->parent;
 }
 
 /* Evento com o nome, para quem vigia o diretório. */
@@ -402,7 +425,8 @@ int linux_fs_exec_lookup(const char *path, linux_exec_file_t *file)
         uint16_t mode = 0;
         ext4_info_t info;
         tmpfs_info_t temporary;
-        if (found.temporary ? tmpfs_info(found.node, &temporary) : ext4_inode_info(found.inode, &info))
+        if (found.generated) mode = 0; /* nada em /proc é executável */
+        else if (found.temporary ? tmpfs_info(found.node, &temporary) : ext4_inode_info(found.inode, &info))
             mode = found.temporary ? temporary.mode : info.mode;
         /* Root também precisa de algum bit x para executar. */
         if (found.kind != KIND_FILE || !(mode & 0111)) error = -LINUX_EACCES;
@@ -469,10 +493,10 @@ static int user_path_at(uint64_t dirfd, uint64_t user_path, char absolute[LINUX_
     return join_path(directory->path, path, absolute);
 }
 
-/* O caminho só existe para open(): dispositivos e arquivos gerados. */
+/* O caminho só existe para open(): dispositivos e arquivos de rede gerados. */
 static int is_special_path(const char *path)
 {
-    return strncmp(path, "/dev/", 5) == 0 || strncmp(path, "/proc/", 6) == 0 ||
+    return strncmp(path, "/dev/", 5) == 0 ||
            strcmp(path, "/etc/hosts") == 0 || strcmp(path, "/etc/resolv.conf") == 0;
 }
 
@@ -942,30 +966,6 @@ static int64_t open_network_config(const char *path, uint64_t flags)
     return open_generated(flags, (const uint8_t *)text, (uint32_t)length);
 }
 
-static int64_t open_stack_map(uint64_t flags)
-{
-    if (flags & (O_ACCMODE | O_CREAT | O_TRUNC)) return -13;
-    if (flags & O_DIRECTORY) return -LINUX_ENOTDIR;
-    unsigned int group = files_group(), descriptor;
-    int index = find_file_slot(group, &descriptor);
-    if (index < 0) return -24;
-
-    uint8_t line[] = "0000000000000000-0000000000000000 rw-p 00000000 00:00 0 [stack]\n";
-    const char hex[] = "0123456789abcdef";
-    for (unsigned int i = 0; i < 16; ++i) {
-        unsigned int shift = (15u - i) * 4u;
-        line[i] = hex[((LINUX_ELF_STACK_TOP - LINUX_ELF_STACK_SIZE) >> shift) & 15u];
-        line[17u + i] = hex[(LINUX_ELF_STACK_TOP >> shift) & 15u];
-    }
-    linux_file_t *file = &files[index];
-    if (!reserve_pages(file, 1)) return -LINUX_ENOMEM;
-    file_store(file, 0, line, sizeof(line) - 1);
-    file->size = sizeof(line) - 1;
-    file->used = file->readable = 1;
-    file->flags = (uint32_t)flags;
-    return publish_file(group, descriptor, (unsigned int)index);
-}
-
 static uint16_t creation_mode(unsigned int group, uint64_t mode)
 {
     return (uint16_t)(mode & 07777u & ~(uint64_t)file_masks[group]);
@@ -1012,6 +1012,43 @@ static int64_t open_tmpfs(unsigned int group, resolved_t *at, uint64_t flags, ui
     return publish_file(group, descriptor, (unsigned int)index);
 }
 
+static int64_t open_proc(unsigned int group, const resolved_t *at, uint64_t flags)
+{
+    linux_proc_info_t info;
+    unsigned int descriptor;
+    if (!linux_proc_info(at->node, &info)) return -LINUX_ENOENT;
+    if ((flags & O_ACCMODE) && !(info.mode & 0200u)) return -LINUX_EACCES;
+    int index = find_file_slot(group, &descriptor);
+    if (index < 0) return -24;
+    linux_file_t *file = new_file(index, at, flags);
+    file->proc = at->node;
+    file->inode = PROC_INODE | at->node;
+    return publish_file(group, descriptor, (unsigned int)index);
+}
+
+static int proc_append(void *context, const char *text, size_t length)
+{
+    linux_file_t *file = context;
+    if (length > FILE_MAX_SIZE - file->size ||
+        !reserve_pages(file, (uint32_t)((file->size + length + 4095u) / 4096u))) return 0;
+    file_store(file, file->size, (const uint8_t *)text, length);
+    file->size += (uint32_t)length;
+    return 1;
+}
+
+/* Quem volta ao começo (lseek, pread) lê os valores de agora: o top mantém
+ * /proc/stat aberto. 0 ou -errno. */
+static int proc_refresh(linux_file_t *file, uint64_t position)
+{
+    if (position && file->generated) return 0;
+    scheduler_critical_enter(); /* nenhum processo muda no meio do texto */
+    file->size = 0;
+    file->generated = 1;
+    int error = linux_proc_generate(file->proc, proc_append, file);
+    scheduler_critical_leave();
+    return error;
+}
+
 static uint32_t current_size(const linux_file_t *file)
 {
     return file->tmpfs ? tmpfs_size(file->tmpfs) : file->size;
@@ -1019,6 +1056,7 @@ static uint32_t current_size(const linux_file_t *file)
 
 static int stat_tmpfs(uint32_t node, linux_stat_t *stat);
 static int stat_inode(uint32_t inode, linux_stat_t *stat);
+static int stat_resolved(const resolved_t *at, linux_stat_t *stat);
 
 /* Com OPEN_FIFO, fifo diz qual. */
 static int64_t linux_fs_openat_unlocked(uint64_t dirfd, uint64_t user_path, uint64_t flags, uint64_t mode,
@@ -1027,7 +1065,6 @@ static int64_t linux_fs_openat_unlocked(uint64_t dirfd, uint64_t user_path, uint
     char path[LINUX_PATH_MAX];
     int copied = user_path_at(dirfd, user_path, path);
     if (copied) return copied;
-    if (strcmp(path, "/proc/self/maps") == 0) return open_stack_map(flags);
     int64_t generated = open_network_config(path, flags);
     if (generated != -38) return generated;
     int64_t memfd = linux_memfd_reopen(path, flags);
@@ -1076,12 +1113,13 @@ static int64_t linux_fs_openat_unlocked(uint64_t dirfd, uint64_t user_path, uint
     if (at.kind && at.kind != KIND_DIRECTORY && (flags & O_DIRECTORY)) return -LINUX_ENOTDIR;
     if (at.kind == KIND_FIFO) {
         linux_stat_t stat;
-        if (!(at.temporary ? stat_tmpfs(at.node, &stat) : stat_inode(at.inode, &stat))) return -LINUX_EIO;
+        if (!stat_resolved(&at, &stat)) return -LINUX_EIO;
         *fifo = (linux_object_stat_t){ .device = stat.st_dev, .inode = stat.st_ino, .mode = stat.st_mode,
                                        .uid = stat.st_uid, .gid = stat.st_gid };
         notify_path(&at, IN_OPEN);
         return OPEN_FIFO;
     }
+    if (at.generated) return at.kind ? open_proc(group, &at, flags) : -LINUX_ENOENT;
     if (at.temporary) return open_tmpfs(group, &at, flags, mode);
 
     unsigned int descriptor;
@@ -1189,6 +1227,8 @@ static int64_t linux_fs_read_unlocked(uint64_t fd, uint64_t buffer, uint64_t cou
     int refreshed = file_refresh(file);
     if (refreshed) return refreshed;
     uint64_t position = positional ? offset : file->position;
+    if (file->proc) refreshed = proc_refresh(file, position);
+    if (refreshed) return refreshed;
     uint32_t file_size = current_size(file);
     if (position >= file_size || !count) return 0;
     uint64_t amount = file_size - position;
@@ -1218,6 +1258,13 @@ static int64_t linux_fs_write_unlocked(uint64_t fd, uint64_t buffer, uint64_t co
     if (file->directory) return -LINUX_EISDIR;
     if (file->random_device) return (int64_t)count;
     if (!count) return 0;
+    if (file->proc) {
+        char text[64];
+        size_t length = count < sizeof(text) ? (size_t)count : sizeof(text);
+        if (!memory_copy_from_user(text, buffer, length)) return -LINUX_EFAULT;
+        int64_t written = linux_proc_write(file->proc, text, length);
+        return written < 0 ? written : (int64_t)count;
+    }
     int refreshed = file_refresh(file);
     if (refreshed) return refreshed;
     uint64_t position = positional ? offset : file->position;
@@ -1290,19 +1337,25 @@ static int64_t linux_fs_statfs_unlocked(uint64_t target, int is_fd, uint64_t use
         int64_t namelen, frsize, flags, spare[4];
     } info = {0};
     int temporary;
+    uint32_t proc;
     if (is_fd) {
         linux_file_t *file = target >= 3 ? get_file(target) : 0;
         temporary = file && file->tmpfs;
+        proc = file ? file->proc : 0;
     } else {
         resolved_t at;
         int error = resolve_user((uint64_t)(int64_t)AT_FDCWD, target, 1, &at);
         if (error) return error;
         if (!at.kind) return -LINUX_ENOENT;
         temporary = at.temporary;
+        proc = at.generated ? at.node : 0;
     }
     /* Real capacities matter: Firefox sizes its site-data quota (localStorage,
        IndexedDB) from the free space here, and zero makes every write fail. */
-    if (temporary) {
+    if (proc) {
+        info.type = linux_proc_is_sysfs(proc) ? 0x62656572 : 0x9fa0; /* SYSFS_MAGIC, PROC_SUPER_MAGIC */
+        info.bsize = info.frsize = 4096;
+    } else if (temporary) {
         info.type = 0x01021994; /* TMPFS_MAGIC */
         info.bsize = info.frsize = 4096;
         tmpfs_space(&info.blocks, &info.bfree, &info.files, &info.ffree);
@@ -1348,6 +1401,23 @@ static int stat_inode(uint32_t inode, linux_stat_t *stat)
     return 1;
 }
 
+static int stat_proc(uint32_t node, linux_stat_t *stat)
+{
+    linux_proc_info_t info;
+    if (!linux_proc_info(node, &info)) return 0;
+    uint32_t now = ext4_time();
+    *stat = (linux_stat_t){ .st_dev = linux_proc_is_sysfs(node) ? 5 : 4, .st_ino = PROC_INODE | node,
+        .st_nlink = info.links, .st_mode = info.mode, .st_blksize = 1024,
+        .atime_sec = now, .mtime_sec = now, .ctime_sec = now }; /* st_size é 0, como no Linux */
+    return 1;
+}
+
+static int stat_resolved(const resolved_t *at, linux_stat_t *stat)
+{
+    return at->generated ? stat_proc(at->node, stat) :
+           at->temporary ? stat_tmpfs(at->node, stat) : stat_inode(at->inode, stat);
+}
+
 static int64_t linux_fs_fstat_unlocked(uint64_t fd, uint64_t user_stat)
 {
     if (linux_memfd_fd_valid(fd)) return linux_memfd_fstat(fd, user_stat);
@@ -1355,7 +1425,7 @@ static int64_t linux_fs_fstat_unlocked(uint64_t fd, uint64_t user_stat)
         linux_stat_t stat = {0};
         stat.st_dev = 1; stat.st_ino = 1; stat.st_nlink = 1;
         stat.st_mode = 0020600; /* console descriptors are character terminals */
-        stat.st_rdev = 0x880; stat.st_blksize = FILE_BLOCK_SIZE;
+        stat.st_rdev = LINUX_CONSOLE_DEVICE; stat.st_blksize = FILE_BLOCK_SIZE;
         return memory_copy_to_user(user_stat, &stat, sizeof(stat)) ? 0 : -LINUX_EFAULT;
     }
     if (is_devnull(files_group(), fd)) {
@@ -1374,7 +1444,9 @@ static int64_t linux_fs_fstat_unlocked(uint64_t fd, uint64_t user_stat)
         return memory_copy_to_user(user_stat, &stat, sizeof(stat)) ? 0 : -LINUX_EFAULT;
     }
     linux_stat_t stat;
-    if (file->tmpfs) {
+    if (file->proc) {
+        if (!stat_proc(file->proc, &stat)) return -LINUX_ENOENT; /* o processo acabou */
+    } else if (file->tmpfs) {
         if (!stat_tmpfs(file->tmpfs, &stat)) return -LINUX_EIO;
     } else if (file->unlinked || file->inode >= 0x7ffe0000u || !file->path[0]) {
         /* Sem inode no disco: arquivo apagado ou gerado. */
@@ -1406,7 +1478,15 @@ static int64_t linux_fs_getdents64_unlocked(uint64_t fd, uint64_t user_buffer, u
         uint32_t position = file->position, inode = 0;
         int found, kind = 0;
         uint8_t type = 0;
-        if (file->tmpfs) {
+        if (file->proc) {
+            linux_proc_info_t info;
+            uint32_t node;
+            found = linux_proc_child(file->proc, &position, name, &node);
+            if (found) {
+                inode = PROC_INODE | node;
+                type = !linux_proc_info(node, &info) ? 0 : (uint8_t)(info.mode >> 12); /* DT_* */
+            }
+        } else if (file->tmpfs) {
             found = tmpfs_child(file->tmpfs, &position, name, &kind);
             type = kind == 1 ? 4 : kind == 2 ? 10 : kind == 3 ? 1 : 8;
             inode = position + 1u;
@@ -1444,7 +1524,7 @@ static int64_t linux_fs_stat_path_unlocked(uint64_t dirfd, uint64_t user_path, i
     if (error) return error;
     if (!at.kind) return -LINUX_ENOENT;
     linux_stat_t stat;
-    if (!(at.temporary ? stat_tmpfs(at.node, &stat) : stat_inode(at.inode, &stat))) return -LINUX_EIO;
+    if (!stat_resolved(&at, &stat)) return -LINUX_ENOENT;
     return memory_copy_to_user(user_stat, &stat, sizeof(stat)) ? 0 : -LINUX_EFAULT;
 }
 
@@ -1477,7 +1557,7 @@ static int64_t linux_fs_access_unlocked(uint64_t dirfd, uint64_t user_path, uint
     if (error) return error;
     if (!at.kind) return -LINUX_ENOENT;
     linux_stat_t stat;
-    if (!(at.temporary ? stat_tmpfs(at.node, &stat) : stat_inode(at.inode, &stat))) return -LINUX_EIO;
+    if (!stat_resolved(&at, &stat)) return -LINUX_ENOENT;
     return (mode & 1u) && at.kind != KIND_DIRECTORY && !(stat.st_mode & 0111u) ? -LINUX_EACCES : 0;
 }
 
@@ -1509,6 +1589,7 @@ static int64_t linux_fs_set_attributes_unlocked(uint64_t dirfd, uint64_t user_pa
     if (!user_path) { /* no próprio descritor */
         linux_file_t *file = get_file(dirfd);
         if (!file) return linux_fs_fd_valid(dirfd) ? 0 : -LINUX_EBADF;
+        if (file->proc) return -1; /* EPERM */
         if (file->unlinked || file->random_device || !file->path[0]) return 0;
         int64_t changed = set_attributes(file->tmpfs, file->inode, which, info);
         if (!changed) notify_file(file, attribute_event(which));
@@ -1522,6 +1603,7 @@ static int64_t linux_fs_set_attributes_unlocked(uint64_t dirfd, uint64_t user_pa
     error = resolve(path, follow, &at);
     if (error) return error;
     if (!at.kind) return -LINUX_ENOENT;
+    if (at.generated) return -1; /* EPERM */
     if (at.kind == KIND_SYMLINK && which == EXT4_SET_MODE) return -95; /* EOPNOTSUPP */
     int64_t result = set_attributes(at.node, at.inode, which, info);
     if (!result) notify_path(&at, attribute_event(which));
@@ -1626,6 +1708,7 @@ static int64_t linux_fs_ftruncate_unlocked(uint64_t fd, int64_t length)
     linux_file_t *file = get_file(fd);
     if (!file || !file->writable) return -LINUX_EBADF;
     if (length < 0 || (uint64_t)length > FILE_MAX_SIZE) return -LINUX_EINVAL;
+    if (file->proc) return -LINUX_EINVAL;
     if (file->tmpfs) return tmpfs_truncate(file->tmpfs, (uint32_t)length);
     int refreshed = file_refresh(file);
     if (refreshed) return refreshed;
@@ -1661,6 +1744,7 @@ static int resolve_entry(uint64_t dirfd, uint64_t user_path, resolved_t *at)
     if (error) return error;
     const char *last = strrchr(path, '/') + 1;
     if (!at->path[1]) return -16; /* EBUSY: a raiz */
+    if (at->generated && !at->kind) return -LINUX_ENOENT; /* nada se cria em /proc */
     return strcmp(last, ".") == 0 ? -LINUX_EINVAL : strcmp(last, "..") == 0 ? -39 : 0;
 }
 
@@ -1701,6 +1785,7 @@ static int64_t linux_fs_unlink_unlocked(uint64_t dirfd, uint64_t user_path, int 
     int error = resolve_entry(dirfd, user_path, &at);
     if (error) return error;
     if (!at.kind) return -LINUX_ENOENT;
+    if (at.generated) return -1; /* EPERM */
     /* Antes de apagar, enquanto o inode ainda diz quem é. */
     uint64_t key = watch_key(&at), inode = at.temporary ? tmpfs_inode(at.node) : at.inode;
     int gone = removes_inode(&at);
@@ -1791,7 +1876,7 @@ static int64_t linux_fs_link_unlocked(uint64_t old_dirfd, uint64_t old_user_path
     if (error) return error;
     if (!source.kind) return -LINUX_ENOENT;
     if (target.kind) return -LINUX_EEXIST;
-    if (source.temporary != target.temporary) return -LINUX_EXDEV;
+    if (source.temporary != target.temporary || source.generated) return -LINUX_EXDEV;
     if (source.kind == KIND_DIRECTORY || source.temporary) return -1; /* EPERM: o tmpfs não tem */
     int64_t result = ext4_link_at(source.inode, target.parent, leaf_name(&target));
     if (result) return result;
@@ -1821,6 +1906,7 @@ static int64_t linux_fs_rename_unlocked(uint64_t old_dirfd, uint64_t old_user_pa
     if (error) return error;
     if (!source.kind) return -LINUX_ENOENT;
     if (target.kind && (flags & 1u)) return -LINUX_EEXIST;
+    if (source.generated || target.generated) return -1; /* EPERM */
     if (source.temporary != target.temporary) return -LINUX_EXDEV; /* /tmp is its own filesystem */
     size_t length = strlen(source.path);
     if (source.kind == KIND_DIRECTORY && strncmp(target.path, source.path, length) == 0 &&
@@ -1864,30 +1950,12 @@ static int64_t linux_fs_readlink_unlocked(uint64_t dirfd, uint64_t user_path, ui
     char path[LINUX_PATH_MAX], target[LINUX_PATH_MAX];
     int copied = user_path_at(dirfd, user_path, path);
     if (copied) return copied;
-    static const char self_exe[] = "/proc/self/exe";
-    size_t path_length = 0;
-    while (path_length < sizeof(path) && path[path_length]) ++path_length;
-    size_t self_exe_length = sizeof(self_exe) - 1;
-    size_t match = path_length == self_exe_length;
-    for (size_t i = 0; match && i < self_exe_length; ++i)
-        if (path[i] != self_exe[i]) match = 0;
-    if (match) {
-        unsigned int group = files_group();
-        if (group >= MAIOS_TASK_LIMIT) return -LINUX_ENOENT;
-        const char *process_executable_path = executable_paths[group];
-        size_t length = strlen(process_executable_path);
-        if (!length) return -LINUX_ENOENT;
-        if ((uint64_t)length > count) length = (size_t)count;
-        return memory_copy_to_user(user_buffer, process_executable_path, length)
-            ? (int64_t)length : -LINUX_EFAULT;
-    }
     resolved_t at;
     copied = resolve(path, 0, &at);
     if (copied) return copied;
     if (!at.kind) return -LINUX_ENOENT;
     if (at.kind != KIND_SYMLINK) return -LINUX_EINVAL;
-    int64_t length = at.temporary ? tmpfs_readlink(at.path, target, sizeof(target))
-                                  : ext4_inode_target(at.inode, target, sizeof(target));
+    int64_t length = link_target(&at, target, sizeof(target));
     if (length <= 0) return length < 0 ? length : -LINUX_EIO;
     if ((uint64_t)length > count) length = (int64_t)count;
     return memory_copy_to_user(user_buffer, target, (size_t)length) ? length : -LINUX_EFAULT;
@@ -1924,6 +1992,7 @@ static int64_t linux_fs_map_file_unlocked(uint64_t fd, uint64_t file_offset,
     linux_file_t *file = get_file(fd);
     if (!file || !file->readable) return -LINUX_EBADF;
     if (file->directory) return -LINUX_EISDIR;
+    if (file->proc) return -19; /* ENODEV */
     int refreshed = file_refresh(file);
     if (refreshed) return refreshed;
     uint32_t file_size = current_size(file);
@@ -1976,6 +2045,39 @@ static int64_t linux_fs_getcwd_unlocked(uint64_t user_buffer, uint64_t size)
      * int, so returning the buffer address made stack buffers (0x7fff...)
      * look like an error ("The working directory has disappeared" in nano). */
     return memory_copy_to_user(user_buffer, path, length) ? (int64_t)length : -LINUX_EFAULT;
+}
+
+/* ---- Para linux_proc.c: descritores e caminhos de outros processos ------- */
+
+uint64_t linux_fs_cached_pages(void) { return cache_pages; }
+
+int linux_fs_group_path(unsigned int group, int executable, char *path, size_t capacity)
+{
+    if (group >= MAIOS_TASK_LIMIT || capacity < LINUX_PATH_MAX) return 0;
+    const char *source = executable ? executable_paths[group] : working_directories[group];
+    if (!*source) return !executable && ext4_pwd(path, LINUX_PATH_MAX);
+    strcpy(path, source);
+    return 1;
+}
+
+int linux_fs_fd_path(unsigned int group, unsigned int fd, char *text, size_t capacity)
+{
+    if (group >= MAIOS_TASK_LIMIT || !capacity) return 0;
+    const char *name = 0, *suffix = "";
+    if (is_console(group, fd)) name = "/dev/console";
+    else if (is_devnull(group, fd)) name = "/dev/null";
+    else if (fd < FD_LIMIT && entry_is_file(file_fds[group][fd])) {
+        const linux_file_t *file = &files[file_fds[group][fd] - 1u];
+        name = file->random_device ? file->inode == 0x7ffe0009u ? "/dev/urandom" : "/dev/random" :
+               file->path[0] ? file->path : "anon_inode:[maios]"; /* /etc/hosts e /etc/resolv.conf gerados */
+        if (file->unlinked || file->name_removed) suffix = " (deleted)";
+    }
+    if (!name) return 0;
+    size_t used = 0;
+    while (*name && used + 1 < capacity) text[used++] = *name++;
+    while (*suffix && used + 1 < capacity) text[used++] = *suffix++;
+    text[used] = 0;
+    return 1;
 }
 
 /* ---- Entradas públicas: cada uma segura o fs lock (fslock.h) ---------- */

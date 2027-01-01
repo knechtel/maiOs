@@ -233,6 +233,22 @@ filhos por um FIFO em `/tmp`.
 - Os quatro funcionam com `poll`, `select`, `epoll`, `dup`, `fork` e `FD_CLOEXEC`
   (`src/linux/linux_object.c`).
 
+### /proc
+
+- `ps`, `top`, `free`, `uptime`, `vmstat`, `pgrep` e `htop` do Arch funcionam. O
+  conteúdo é gerado a cada leitura (`src/linux/linux_proc.c`).
+- Do sistema: `cpuinfo`, `filesystems`, `loadavg`, `meminfo`, `mounts`, `stat`,
+  `swaps`, `uptime`, `version`, `vmstat` e parte de `/proc/sys/kernel`. De cada
+  processo: `stat`, `status`, `statm`, `cmdline`, `comm`, `maps`, `exe`, `cwd`,
+  `root`, `fd/` e `task/`, entre outros.
+- Só aparecem os processos da sessão Linux atual; o shell, o desktop e as tarefas do
+  kernel não. O programa iniciado pelo `run` é sempre o processo 1.
+- `maps` traz os endereços e as permissões, sem o nome do arquivo de cada trecho.
+- `MemAvailable` é a memória livre: o cache de arquivos não encolhe sob pressão.
+- `/sys` tem só `devices/system/cpu`, que o `htop` usa para contar as CPUs.
+- `capget` mostra todas as capacidades e `capset` é aceito sem efeito, porque tudo
+  roda como root.
+
 Para obter Vim dos repositórios Arch, conecte a rede no maiOS e rode
 `pacman -S vim`. Abra o editor com `vi [ARQUIVO]`; o comando inicia
 `/usr/bin/vim` e repassa os argumentos. O terminal compatível oferece
@@ -619,7 +635,7 @@ os kernels `build/kernel-cpython.elf` e `build/kernel-pvh.elf` e a ISO `build/ma
 ```sh
 make test       # testes em C e Python que rodam no hospedeiro
 make boot-test  # gera a ISO, sobe no QEMU com um disco vazio e confere a serial
-make guest-test # sinais, jobs, scripts, arquivos, FIFO, inotify, rede e pacman, dentro do maiOS no QEMU
+make guest-test # sinais, jobs, scripts, arquivos, FIFO, inotify, /proc, rede e pacman, dentro do maiOS no QEMU
 ```
 
 O GitHub Actions (`.github/workflows/ci.yml`) roda os três a cada push na

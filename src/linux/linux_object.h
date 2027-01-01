@@ -26,6 +26,7 @@ int64_t linux_object_write(unsigned int handle, uint64_t buffer, uint64_t count,
 int linux_object_available(unsigned int handle); /* FIONREAD, ou -errno */
 unsigned int linux_object_access(unsigned int handle); /* O_RDONLY, O_WRONLY ou O_RDWR */
 void linux_object_stat(unsigned int handle, linux_object_stat_t *stat);
+const char *linux_object_name(unsigned int handle); /* "anon_inode:..."; 0 para um FIFO */
 
 /* Abre uma ponta do FIFO (access: O_ACCMODE); devolve o handle ou -errno. */
 int64_t linux_fifo_open(const linux_object_stat_t *file, unsigned int access, int nonblock);

@@ -37,6 +37,7 @@ typedef struct {
 
 static task_t tasks[MAIOS_TASK_LIMIT];
 uint32_t process_cpu_ticks[MAIOS_TASK_LIMIT];
+uint32_t task_cpu_ticks[MAIOS_TASK_LIMIT];
 static uint8_t slot_held[MAIOS_TASK_LIMIT];
 static uint8_t linux_file_groups[MAIOS_TASK_LIMIT];
 static uint8_t linux_file_group_refs[MAIOS_TASK_LIMIT];
@@ -604,6 +605,19 @@ void scheduler_critical_leave(void)
         __asm__ volatile("sti" : : : "memory");
 }
 
+char task_run_state(unsigned int id)
+{
+    if (id >= MAIOS_TASK_LIMIT || tasks[id].state == TASK_UNUSED) return 0;
+    return tasks[id].state == TASK_READY || tasks[id].state == TASK_RUNNING ? 'R' : 'S';
+}
+
+uint64_t task_address_space(unsigned int id)
+{
+    return id < MAIOS_TASK_LIMIT && tasks[id].state != TASK_UNUSED ? tasks[id].address_space : 0;
+}
+
+uint64_t scheduler_tsc_hz(void) { return tsc_per_tick * SCHEDULER_HZ; }
+
 unsigned int task_count(void)
 {
     unsigned int count = 0;
@@ -812,7 +826,10 @@ uint64_t *scheduler_tick(uint64_t *saved_stack, uint64_t hardware_irq)
         if (cpu->current_task < MAIOS_TASK_LIMIT && !was_halted) {
             ++cpu->busy_ticks;
             uint32_t pid = linux_process_pids[cpu->current_task];
-            if (pid) __atomic_add_fetch(&process_cpu_ticks[pid - 1u], 1, __ATOMIC_RELAXED);
+            if (pid) {
+                __atomic_add_fetch(&process_cpu_ticks[pid - 1u], 1, __ATOMIC_RELAXED);
+                ++task_cpu_ticks[cpu->current_task];
+            }
         }
         else ++cpu->idle_ticks;
         timer_eoi();

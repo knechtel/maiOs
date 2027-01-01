@@ -74,6 +74,11 @@ int linux_memfd_fd_valid(uint64_t fd)
     return memfd_index(fd) >= 0;
 }
 
+int linux_memfd_fd_used(unsigned int group, unsigned int fd)
+{
+    return group < MAIOS_TASK_LIMIT && fd < MEMFD_FD_LIMIT && memfd_fds[group][fd];
+}
+
 void linux_memfd_process_reset(void)
 {
     memset(memfd_fds, 0, sizeof(memfd_fds));
@@ -234,7 +239,7 @@ int64_t linux_memfd_reopen(const char *path, uint64_t flags)
     const char prefix[] = "/proc/self/fd/";
     if (strncmp(path, prefix, sizeof(prefix) - 1)) return -38;
     const char *name = path + sizeof(prefix) - 1;
-    if (!*name) return -2;
+    if (!*name) return -38; /* o próprio diretório */
     uint64_t fd = 0;
     for (; *name; ++name) {
         if (*name < '0' || *name > '9' || fd >= MEMFD_ALIAS_FIRST + MEMFD_ALIAS_COUNT)

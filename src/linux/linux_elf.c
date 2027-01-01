@@ -5,6 +5,7 @@
 #include "linux_compat.h"
 #include "linux_elf.h"
 #include "linux_fs.h"
+#include "linux_proc.h"
 #include "linux_tmpfs.h"
 #include "memory.h"
 #include "scheduler.h"
@@ -315,6 +316,7 @@ int linux_elf_run(const void *image, size_t image_size,
     int result = -1;
     linux_process_reset();
     linux_fs_set_executable_path(argument_count && arguments ? arguments[0] : 0);
+    if (argument_count && arguments) linux_proc_exec(task_current_id(), arguments[0], arguments, argument_count);
     const elf64_header_t *header;
     const elf64_program_header_t *programs;
     if (!rebase_fixed_executable(&image, image_size)) goto done;
@@ -746,6 +748,7 @@ static int64_t linux_elf_execve_unlocked(uint64_t user_path, uint64_t user_argv,
     linux_set_program_break(highest_address);
     linux_exec_set_state(user_stack);
     linux_fs_set_executable_path(path);
+    linux_proc_exec(task_current_id(), filename, arguments, argument_count);
     for (unsigned int i = 0; i < 15; ++i) saved_registers[i] = 0;
     saved_registers[12] = launch_entry;
     saved_registers[4] = 0x202;

@@ -15,6 +15,9 @@ typedef struct {
     uint32_t foreground; /* grupo que recebe Ctrl+C e pode ler */
 } linux_tty_t;
 extern linux_tty_t linux_console_tty, linux_pty_tty;
+/* st_rdev de /dev/console (5:1) e de /dev/pts/0 (136:0). */
+#define LINUX_CONSOLE_DEVICE 0x501u
+#define LINUX_PTY_DEVICE 0x8800u
 
 /* Ciclo de vida. console: o pid 1 fica com o console. */
 void linux_job_reset(int console);

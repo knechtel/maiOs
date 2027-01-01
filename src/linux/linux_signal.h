@@ -72,6 +72,8 @@ int linux_signal_reaps_children(uint32_t pid);
 int linux_signal_wants_stops(uint32_t pid);
 /* Parado por SIGSTOP, SIGTSTP, SIGTTIN ou SIGTTOU, à espera de SIGCONT. */
 int linux_signal_stopped(uint32_t pid);
+/* Para /proc: pendentes da thread e do processo, bloqueados, ignorados e com handler. */
+void linux_signal_masks(uint32_t pid, unsigned int task, uint64_t masks[5]);
 /* A thread atual bloqueia ou ignora o sinal? */
 int linux_signal_refused(uint32_t number);
 

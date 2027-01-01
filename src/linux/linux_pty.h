@@ -7,6 +7,8 @@ void linux_pty_process_reset(void);
 void linux_pty_process_fork(unsigned int parent_task, unsigned int child_task);
 void linux_pty_process_exit(unsigned int group, int last_group_reference);
 int linux_pty_fd_valid(uint64_t fd);
+/* Nome do terminal de um descritor de outro grupo de arquivos, ou 0. */
+const char *linux_pty_fd_name(unsigned int group, unsigned int fd);
 int linux_pty_read_ready(uint64_t fd);
 int linux_pty_write_ready(uint64_t fd);
 int64_t linux_pty_open_path(const char *path, uint64_t flags);

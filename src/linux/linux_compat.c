@@ -1,4 +1,5 @@
 #include <stdint.h>
+#include <string.h>
 #include "percpu.h"
 #include "klock.h"
 #include "fslock.h"
@@ -6,6 +7,7 @@
 #include "maios_display.h"
 #include "memory.h"
 #include "linux_fs.h"
+#include "linux_proc.h"
 #include "linux_elf.h"
 #include "linux_socket.h"
 #include "linux_pty.h"
@@ -751,6 +753,70 @@ int linux_process_alive(uint32_t pid)
 
 uint32_t linux_process_parent(uint32_t pid) { return linux_processes[pid - 1u].parent_pid; }
 
+/* ---- Para /proc (linux_proc.h) ---- */
+
+uint32_t linux_thread_id(uint32_t pid, unsigned int task)
+{
+    if (task >= MAIOS_TASK_LIMIT || !pid || linux_process_pids[task] != pid) return 0;
+    return pid == 1u && task == linux_root_task ? 1u : task + 1u;
+}
+
+/* gettid() do processo raiz é o número da tarefa dele, que pode não ser a 0: os
+ * dois números valem. */
+unsigned int linux_thread_task(uint32_t pid, uint32_t tid)
+{
+    if (!tid || tid > MAIOS_TASK_LIMIT) return MAIOS_TASK_LIMIT;
+    if (pid == 1u && tid == 1u) return linux_root_task;
+    return linux_process_pids[tid - 1u] == pid ? tid - 1u : MAIOS_TASK_LIMIT;
+}
+
+int linux_process_info(uint32_t pid, linux_process_info_t *info)
+{
+    if (!linux_process_exists(pid)) return 0;
+    const linux_process_t *process = &linux_processes[pid - 1u];
+    *info = (linux_process_info_t){ .task = pid == 1u ? linux_root_task : pid - 1u,
+        .cpu_ticks = process_cpu_ticks[pid - 1u], .children_ticks = linux_children_ticks[pid - 1u] };
+    if (pid != 1u) { /* o raiz não usa a tabela */
+        info->parent = process->parent_pid ? process->parent_pid : 1u;
+        info->exited = process->exited;
+        info->exit_status = process->exited ? process->exit_status : 0;
+    }
+    for (unsigned int task = 0; task < MAIOS_TASK_LIMIT; ++task) {
+        if (linux_task_pid(task) != pid) continue;
+        if (!info->threads++ && !linux_task_pid(info->task)) info->task = task;
+    }
+    if (!info->threads) info->threads = 1;
+    return 1;
+}
+
+int linux_fd_describe(unsigned int group, unsigned int fd, char *text, size_t capacity)
+{
+    const char *name = 0;
+    uint64_t inode = 0;
+    if (group >= MAIOS_TASK_LIMIT || fd >= LINUX_FD_NUMBERS || !capacity) return 0;
+    if (!(name = linux_pty_fd_name(group, fd)) && !(name = linux_socket_fd_kind(group, fd, &inode))) {
+        if (linux_memfd_fd_used(group, fd)) name = "/memfd: (deleted)";
+        else if (fd >= EVENTFD_FIRST && fd < EVENTFD_FIRST + EVENTFD_COUNT && task_event_fds[group][fd - EVENTFD_FIRST])
+            name = "anon_inode:[eventfd]";
+        else if (fd >= EPOLL_FD_FIRST && fd < EPOLL_FD_FIRST + EPOLL_COUNT && task_epoll_fds[group][fd - EPOLL_FD_FIRST])
+            name = "anon_inode:[eventpoll]";
+        else return linux_fs_fd_path(group, fd, text, capacity);
+    }
+    size_t used = 0;
+    while (*name && used + 1 < capacity) text[used++] = *name++;
+    if (inode) { /* pipe:[123] */
+        char digits[24];
+        size_t count = 0;
+        digits[count++] = ']';
+        do { digits[count++] = (char)('0' + inode % 10u); inode /= 10u; } while (inode);
+        digits[count++] = '[';
+        digits[count++] = ':';
+        while (count && used + 1 < capacity) text[used++] = digits[--count];
+    }
+    text[used] = 0;
+    return 1;
+}
+
 /* kill e rt_sigqueueinfo (com info). */
 static int64_t linux_kill(int64_t pid, uint64_t number, const linux_siginfo_t *info)
 {
@@ -872,6 +938,7 @@ static void linux_process_drop_timers(uint32_t pid)
 
 void linux_timer_tick(uint64_t now)
 {
+    linux_proc_tick(now);
     for (unsigned int i = 0; i < 16; ++i) {
         linux_posix_timer_t *timer = &linux_timers[i];
         if (!timer->id || !timer->active || !timer->deadline || now < timer->deadline) continue;
@@ -1002,6 +1069,9 @@ void linux_process_reset(void)
         linux_alarms[i].deadline = linux_alarms[i].interval = 0;
     linux_root_task = root_task;
     linux_root_exit_requested = 0;
+    process_cpu_ticks[0] = task_cpu_ticks[root_task] = 0; /* o programa novo começa do zero */
+    memset(linux_children_ticks, 0, sizeof(linux_children_ticks));
+    linux_proc_reset(root_task);
     linux_signal_reset();
     linux_job_reset(!maios_background_ssh_context());
     /* O que foi digitado e nenhum programa leu fica para o shell do maiOS. */
@@ -1112,6 +1182,7 @@ static int64_t linux_fork_process(uint64_t *saved_registers, uint64_t child_stac
     linux_alarms[child_task].deadline = linux_alarms[child_task].interval = 0;
     linux_job_fork(linux_processes[child_task].parent_pid, (uint32_t)child_task + 1u);
     linux_signal_fork(parent_task, (unsigned int)child_task, clear_handlers);
+    linux_proc_task_started(parent_task, (unsigned int)child_task, 1);
     *linux_vm_layout((unsigned int)child_task) = *linux_vm_layout(parent_task);
     if (linux_lifecycle_trace_count < 48) {
         linux_trace_write("maiOS Linux: fork pid=0x",
@@ -1621,12 +1692,13 @@ typedef struct { char fields[6][65]; } linux_utsname_t;
 /* 0 se o caminho (relativo a dirfd, como no *at) existe; senão o erro do open. */
 static int64_t linux_close_any(uint64_t fd);
 
-/* /dev/fd/N, /proc/self/fd/N e /dev/std*: devolve N, ou -1. */
-static int64_t linux_fd_path(uint64_t user_path)
+/* /dev/fd/N, /dev/std* e /proc/PID/fd/N do próprio processo (self, thread-self ou
+ * o número): devolve N, ou -1. Sem follow, o nome em /proc é o do link. */
+static int64_t linux_fd_path(uint64_t user_path, int follow)
 {
     static const struct { const char *text; int fd; } names[] = {
         { "/dev/stdin", 0 }, { "/dev/stdout", 1 }, { "/dev/stderr", 2 },
-        { "/dev/fd/", -1 }, { "/proc/self/fd/", -1 } };
+        { "/dev/fd/", -1 }, { "/fd/", -1 } };
     char path[32];
     size_t length = 0;
     for (; length < sizeof(path); ++length) {
@@ -1634,10 +1706,23 @@ static int64_t linux_fd_path(uint64_t user_path)
         if (!path[length]) break;
     }
     if (length == sizeof(path)) return -1;
-    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
-        size_t n = 0;
-        while (names[i].text[n] && names[i].text[n] == path[n]) ++n;
-        if (names[i].text[n]) continue;
+    size_t start = 0; /* depois de /proc/PID */
+    if (!strncmp(path, "/proc/", 6)) {
+        if (!follow) return -1;
+        uint32_t pid = 0;
+        start = 6;
+        if (!strncmp(path + start, "self/", 5)) start += 4;
+        else if (!strncmp(path + start, "thread-self/", 12)) start += 11;
+        else {
+            while (path[start] >= '0' && path[start] <= '9' && pid <= MAIOS_TASK_LIMIT)
+                pid = pid * 10u + (uint32_t)(path[start++] - '0');
+            if (!pid || pid != linux_process_pids[task_current_id()]) return -1;
+        }
+    }
+    for (size_t i = start ? 4 : 0; i < (start ? 5u : 4u); ++i) {
+        size_t n = start;
+        while (names[i].text[n - start] && names[i].text[n - start] == path[n]) ++n;
+        if (names[i].text[n - start]) continue;
         if (names[i].fd >= 0) return path[n] ? -1 : names[i].fd;
         if (!path[n]) return -1;
         int64_t fd = 0;
@@ -1661,7 +1746,7 @@ static int64_t linux_duplicate_any(uint64_t fd)
 
 static int64_t linux_open(uint64_t dirfd, uint64_t user_path, uint64_t flags, uint64_t mode)
 {
-    int64_t fd = linux_fd_path(user_path);
+    int64_t fd = linux_fd_path(user_path, 1);
     /* linux_memfd_reopen trata os memfds, que podem ser reabertos só para leitura. */
     if (fd >= 0 && !linux_memfd_fd_valid((uint64_t)fd)) return linux_duplicate_any((uint64_t)fd);
     return linux_fs_openat(dirfd, user_path, flags, mode);
@@ -1675,7 +1760,7 @@ static int64_t linux_stat_at(uint64_t dirfd, uint64_t user_path, uint64_t flags,
         if (user_path && !memory_copy_from_user(&first, user_path, 1)) return -14;
         if (!first) return linux_fstat(dirfd, user_stat);
     }
-    int64_t same = linux_fd_path(user_path);
+    int64_t same = linux_fd_path(user_path, !(flags & 0x100u));
     if (same >= 0) return linux_fstat((uint64_t)same, user_stat);
     int64_t result = linux_fs_stat_path(dirfd, user_path, !(flags & 0x100u), user_stat);
     if (result != -LINUX_ENOSYS) return result;
@@ -1689,7 +1774,7 @@ static int64_t linux_stat_at(uint64_t dirfd, uint64_t user_path, uint64_t flags,
 static int64_t linux_access_at(uint64_t dirfd, uint64_t user_path, uint64_t mode, uint64_t flags)
 {
     if ((mode & ~7ull) || (flags & ~0x1300ull)) return -22;
-    if (linux_pty_path_is_virtual(user_path) || linux_fd_path(user_path) >= 0) return 0;
+    if (linux_pty_path_is_virtual(user_path) || linux_fd_path(user_path, !(flags & 0x100u)) >= 0) return 0;
     int64_t result = linux_fs_access(dirfd, user_path, mode, !(flags & 0x100u));
     if (result != -LINUX_ENOSYS) return result;
     int64_t fd = linux_fs_openat(dirfd, user_path, 0, 0);
@@ -1748,12 +1833,39 @@ static int64_t linux_socket_descriptor_flags(uint64_t fd, uint64_t command, uint
     return 0;
 }
 
+/* capget/capset. Tudo roda como root e nada confere permissões: toda tarefa tem
+ * todas as capacidades, e abrir mão delas é aceito sem efeito. */
+static int64_t linux_capabilities(uint64_t user_header, uint64_t user_data, int set)
+{
+    struct { uint32_t version; int32_t pid; } header;
+    uint32_t data[2][3] = {{0}}; /* efetivas, permitidas, herdáveis: 32 bits por vez */
+    if (!memory_copy_from_user(&header, user_header, sizeof(header))) return -14;
+    size_t words = header.version == 0x19980330u ? 1 :
+                   header.version == 0x20071026u || header.version == 0x20080522u ? 2 : 0;
+    if (!words) {
+        header.version = 0x20080522u; /* quem chama descobre assim a versão atual */
+        if (!memory_copy_to_user(user_header, &header, sizeof(header))) return -14;
+        return !set && !user_data ? 0 : -22;
+    }
+    if (header.pid < 0) return -22;
+    unsigned int current = task_current_id(), task = current;
+    if (header.pid) task = linux_thread_task(linux_process_pids[current], (uint32_t)header.pid);
+    if (set) {
+        if (task != current) return -1; /* só as da própria thread */
+        return memory_copy_from_user(data, user_data, words * sizeof(data[0])) ? 0 : -14;
+    }
+    if (task >= MAIOS_TASK_LIMIT && !linux_process_exists((uint32_t)header.pid)) return -3;
+    if (!user_data) return 0;
+    for (size_t i = 0; i < words; ++i) data[i][0] = data[i][1] = (uint32_t)(LINUX_ALL_CAPABILITIES >> (32u * i));
+    return memory_copy_to_user(user_data, data, words * sizeof(data[0])) ? 0 : -14;
+}
+
 static int64_t linux_uname(uint64_t destination)
 {
     linux_utsname_t name = {{
         /* O sistema se diz Linux: o config.guess dos ./configure e outros
          * programas escolhem o que fazer por este nome. */
-        "Linux", "maiOS", "6.6.0-maios", "#1 maiOS 0.1", "x86_64", "(none)"
+        "Linux", LINUX_HOSTNAME, LINUX_RELEASE, LINUX_VERSION, "x86_64", "(none)"
     }};
     return memory_copy_to_user(destination, &name, sizeof(name)) ? 0 : -14;
 }
@@ -2407,6 +2519,7 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
     if (nr == 109) return linux_setpgid(a1, a2);
     if (nr == 111) return linux_getpgid(0); /* getpgrp */
     if (nr == 112) return linux_setsid();
+    if (nr == 125 || nr == 126) return linux_capabilities(a1, a2, nr == 126);
     if (nr == 121) return linux_getpgid(a1);
     if (nr == 124) return linux_getsid(a1);
     if (nr == 102 || nr == 107 || nr == 104 || nr == 108) return 0;
@@ -2504,6 +2617,7 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
         linux_process_pids[tid] = linux_process_pids[task_current_id()];
         linux_thread_clear_tid[tid] = a1 & clone_child_cleartid ? a4 : 0;
         linux_signal_clone_thread(task_current_id(), (unsigned int)tid);
+        linux_proc_task_started(task_current_id(), (unsigned int)tid, 0);
         scheduler_critical_leave();
             fs_lock_leave();
         linux_trace_thread_clone(a1, (int64_t)tid + 1);
@@ -2574,6 +2688,9 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
     if (nr == 99) { /* sysinfo */
         uint64_t info[14] = { [0] = scheduler_time_ns() / 1000000000u,
                               [4] = memory_usable_bytes(), [5] = memory_free_bytes(), [13] = 1 };
+        uint32_t load[3];
+        linux_proc_load(load);
+        for (unsigned int i = 0; i < 3; ++i) info[1 + i] = (uint64_t)load[i] << (16u - LINUX_LOAD_SHIFT);
         for (unsigned int i = 1; i < MAIOS_TASK_LIMIT; ++i) info[10] += linux_processes[i].used != 0;
         return memory_copy_to_user(a1, info, sizeof(info)) ? 0 : -14;
     }
@@ -2650,25 +2767,28 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
         return 0;
     }
     if (nr == 157) { /* prctl process attributes used by libc and Gecko */
-        static char process_name[16] = "firefox";
         switch (a1) {
         case 1: case 4: case 8: case 14: case 28: case 29:
         case 36: case 38:
         case 0x59616d61u: /* PR_SET_PTRACER */
             return 0;
         case 15:
-            return a2 && memory_copy_from_user(process_name, a2, sizeof(process_name)) ? 0 : -14;
+        { /* PR_SET_NAME: até 15 bytes, e o texto pode acabar junto com a página */
+            char name[LINUX_TASK_NAME] = {0};
+            for (size_t i = 0; i + 1 < sizeof(name); ++i) {
+                if (!memory_copy_from_user(&name[i], a2 + i, 1)) return -14;
+                if (!name[i]) break;
+            }
+            linux_proc_set_task_name(task_id, name);
+            return 0;
+        }
         case 16:
-            return a2 && memory_copy_to_user(a2, process_name, sizeof(process_name)) ? 0 : -14;
+            return memory_copy_to_user(a2, linux_proc_task_name(task_id), LINUX_TASK_NAME) ? 0 : -14;
         case 2: case 3: case 7: case 13: case 19: case 21:
         case 25: case 27: case 30: case 32: case 34: case 37:
         case 39: case 40: case 42: case 46: case 58: case 66:
             if (a1 == 2 && a2)
                 return memory_copy_to_user(a2, &(int){0}, sizeof(int)) ? 0 : -14;
-            if (a1 == 16 && a2) {
-                static const char process_name[16] = "firefox";
-                return memory_copy_to_user(a2, process_name, sizeof(process_name)) ? 0 : -14;
-            }
             if (a1 == 40 && a2) {
                 uint64_t clear_tid = 0;
                 unsigned int id = task_current_id();
@@ -2676,6 +2796,7 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
                 return memory_copy_to_user(a2, &clear_tid, sizeof(clear_tid)) ? 0 : -14;
             }
             return 0;
+        case 23: return a2 <= LINUX_LAST_CAPABILITY ? 1 : -22; /* PR_CAPBSET_READ */
         case 22: /* PR_SET_SECCOMP: no seccomp implementation */
         case 59: /* PR_SET_SYSCALL_USER_DISPATCH */
             return -LINUX_ENOSYS;

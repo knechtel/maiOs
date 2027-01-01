@@ -508,6 +508,16 @@ void linux_object_stat(unsigned int handle, linux_object_stat_t *stat)
     else *stat = (linux_object_stat_t){ .device = 3, .inode = 0x7fd00000u + handle, .mode = 0600 };
 }
 
+const char *linux_object_name(unsigned int handle)
+{
+    switch (objects[handle - 1u].type) {
+    case OBJECT_TIMER: return "anon_inode:[timerfd]";
+    case OBJECT_SIGNALS: return "anon_inode:[signalfd]";
+    case OBJECT_INOTIFY: return "anon_inode:inotify";
+    default: return 0;
+    }
+}
+
 /* ---- Syscalls ------------------------------------------------------------ */
 
 /* O objeto de um descritor: -EBADF se não está aberto, -EINVAL se é de outro tipo. */

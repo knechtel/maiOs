@@ -37,8 +37,8 @@ int64_t linux_fs_fstat(uint64_t fd, uint64_t user_stat);
 /* statfs (is_fd 0, target is a user path) and fstatfs (is_fd 1). */
 int64_t linux_fs_statfs(uint64_t target, int is_fd, uint64_t user_buffer);
 int64_t linux_fs_getdents64(uint64_t fd, uint64_t user_buffer, uint64_t count);
-/* dirfd: AT_FDCWD (-100) ou um diretório aberto. Dispositivos e arquivos gerados
- * (/dev, /proc) devolvem -38: abra-os e use fstat. */
+/* dirfd: AT_FDCWD (-100) ou um diretório aberto. Dispositivos e arquivos de rede
+ * gerados devolvem -38: abra-os e use fstat. */
 int64_t linux_fs_stat_path(uint64_t dirfd, uint64_t user_path, int follow, uint64_t user_stat);
 int64_t linux_fs_access(uint64_t dirfd, uint64_t user_path, uint64_t mode, int follow);
 /* Converte, no próprio buffer do usuário (256 bytes), um struct stat em statx. */
@@ -48,6 +48,11 @@ int64_t linux_fs_stat_to_statx(uint64_t user_buffer);
 int64_t linux_fs_set_attributes(uint64_t dirfd, uint64_t user_path, int follow, unsigned int which,
                                 const ext4_info_t *info);
 int64_t linux_fs_umask(uint64_t mask);
+/* Para /proc: o cache de arquivos, o executável ou o diretório atual de um grupo de
+ * arquivos (caminho de até 512 bytes) e o que um descritor dele abriu. */
+uint64_t linux_fs_cached_pages(void);
+int linux_fs_group_path(unsigned int group, int executable, char *path, size_t capacity);
+int linux_fs_fd_path(unsigned int group, unsigned int fd, char *text, size_t capacity);
 /* Põe o diretório do processo como diretório atual do ext4 (para o kernel). */
 void linux_fs_export_directory(void);
 int64_t linux_fs_fcntl(uint64_t fd, uint64_t command, uint64_t argument);

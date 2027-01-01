@@ -437,6 +437,46 @@ static uint64_t *user_pte(uint64_t virtual_address, int create)
     return &pt[pt_index];
 }
 
+/* A PTE de address em outro espaço, ou 0: *size diz quanto pular. */
+static uint64_t space_pte(uint64_t address_space, uint64_t address, uint64_t *size)
+{
+    const uint64_t *table = (const uint64_t *)(uintptr_t)address_space;
+    for (unsigned int shift = 39;; shift -= 9) {
+        uint64_t entry = table[address >> shift & 0x1ffu];
+        *size = 1ull << shift;
+        if (shift == 12) return entry;
+        if (!(entry & PAGE_PRESENT) || (entry & 0x80u)) return 0;
+        table = (const uint64_t *)(uintptr_t)(entry & PAGE_ADDRESS);
+    }
+}
+
+int memory_next_region(uint64_t address_space, uint64_t address, memory_region_t *region)
+{
+    int found = 0;
+    uint64_t size;
+    *region = (memory_region_t){0};
+    if (address < MAIOS_USER_BASE) address = MAIOS_USER_BASE;
+    for (; address < MAIOS_USER_LIMIT; address = (address & ~(size - 1)) + size) {
+        uint64_t entry = space_pte(address_space, address, &size);
+        if (!(entry & PAGE_USER) || !(entry & (PAGE_PRESENT | PAGE_RESERVED))) {
+            if (found) return 1;
+            continue;
+        }
+        uint8_t readable = (entry & (PAGE_PRESENT | PAGE_LAZY)) != 0;
+        uint8_t writable = readable && (entry & (PAGE_WRITABLE | PAGE_COW_WRITABLE | PAGE_LAZY_WRITABLE)) != 0;
+        uint8_t shared = (entry & PAGE_SHARED) != 0;
+        if (found && (region->readable != readable || region->writable != writable || region->shared != shared))
+            return 1;
+        if (!found) {
+            found = 1;
+            *region = (memory_region_t){ .start = address, .readable = readable, .writable = writable, .shared = shared };
+        }
+        region->end = address + PAGE_SIZE;
+        region->present_pages += (entry & PAGE_ADDRESS) != 0;
+    }
+    return found;
+}
+
 /* Gives a lazily reserved page its zero-filled physical page. */
 static int materialize_lazy(uint64_t *entry, uint64_t virtual_address, int write)
 {

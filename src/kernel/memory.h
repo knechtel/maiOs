@@ -49,6 +49,15 @@ int memory_unmap_user(uint64_t address, size_t length);
 int memory_protect_user(uint64_t address, size_t length, int protection);
 int memory_copy_from_user(void *destination, uint64_t source, size_t length);
 int memory_copy_to_user(uint64_t destination, const void *source, size_t length);
+/* Trecho de páginas seguidas com as mesmas permissões, para /proc/PID/maps. */
+typedef struct {
+    uint64_t start, end;
+    uint32_t present_pages; /* com memória física; as outras ainda não foram tocadas */
+    uint8_t readable, writable, shared;
+} memory_region_t;
+/* O primeiro trecho que começa em address ou depois dele: 1, ou 0 no fim. O
+ * espaço pode ser o de outro processo. */
+int memory_next_region(uint64_t address_space, uint64_t address, memory_region_t *region);
 uint64_t memory_current_address_space(void);
 uint64_t memory_kernel_address_space(void);
 /* User page fault: lazily reserved page (not present) or copy-on-write. */

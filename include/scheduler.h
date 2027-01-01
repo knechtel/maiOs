@@ -65,6 +65,11 @@ uint64_t scheduler_time_ns(void);
 /* Ticks de CPU gastos por cada processo Linux (índice pid - 1). */
 extern uint32_t process_cpu_ticks[MAIOS_TASK_LIMIT];
 extern uint32_t linux_process_pids[MAIOS_TASK_LIMIT];
+extern uint32_t task_cpu_ticks[MAIOS_TASK_LIMIT]; /* idem, por tarefa */
+/* 'R' se a tarefa roda ou está pronta, 'S' se espera algo, 0 se não existe. */
+char task_run_state(unsigned int id);
+uint64_t task_address_space(unsigned int id);
+uint64_t scheduler_tsc_hz(void); /* 0: TSC não calibrado */
 uint64_t *scheduler_tick(uint64_t *saved_stack, uint64_t hardware_irq);
 void scheduler_init(void);
 /* Carrega a IDT do kernel na CPU atual (BSP ou AP). */

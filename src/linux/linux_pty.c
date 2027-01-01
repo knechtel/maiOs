@@ -181,6 +181,12 @@ void linux_pty_process_exit(unsigned int task, int last_group_reference)
 
 int linux_pty_fd_valid(uint64_t fd) { return endpoint_for_fd(fd) != PTY_NONE; }
 
+const char *linux_pty_fd_name(unsigned int group, unsigned int fd)
+{
+    if (group >= MAIOS_TASK_LIMIT || fd >= PTY_FD_MAX || !task_fd_pty[group][fd]) return 0;
+    return task_fd_pty[group][fd] == PTY_MASTER ? "/dev/ptmx" : "/dev/pts/0";
+}
+
 int64_t linux_pty_open_path(const char *path, uint64_t flags)
 {
     if (!path) return -EFAULT;
@@ -431,7 +437,7 @@ int64_t linux_pty_fstat(uint64_t fd, uint64_t user_stat)
     stat.st_ino = endpoint == PTY_MASTER ? 0x100u : 0x101u;
     stat.st_nlink = 1;
     stat.st_mode = 0020620u;
-    stat.st_rdev = endpoint == PTY_MASTER ? 0x880u : 0x881u;
+    stat.st_rdev = endpoint == PTY_MASTER ? 0x502u : LINUX_PTY_DEVICE;
     stat.st_blksize = 4096;
     return memory_copy_to_user(user_stat, &stat, sizeof(stat)) ? 0 : -EFAULT;
 }

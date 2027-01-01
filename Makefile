@@ -124,7 +124,7 @@ KERNEL_OBJECTS = \
         gui_files.o gui_apps.o gui_browser.o gui_dock.o gui_tiling.o gui_config.o gui_clipboard.o) \
     $(OBJ_DIR)/linux/linux_compat.o $(OBJ_DIR)/linux/linux_socket.o $(OBJ_DIR)/linux/linux_pty.o \
     $(OBJ_DIR)/linux/linux_memfd.o $(OBJ_DIR)/linux/linux_tmpfs.o $(OBJ_DIR)/linux/linux_elf.o \
-    $(OBJ_DIR)/linux/linux_fs.o $(OBJ_DIR)/linux/linux_signal.o $(OBJ_DIR)/linux/linux_job.o $(OBJ_DIR)/linux/linux_object.o \
+    $(OBJ_DIR)/linux/linux_fs.o $(OBJ_DIR)/linux/linux_signal.o $(OBJ_DIR)/linux/linux_job.o $(OBJ_DIR)/linux/linux_object.o $(OBJ_DIR)/linux/linux_proc.o \
     $(OBJ_DIR)/packages/archpkg.o $(OBJ_DIR)/packages/archrepo.o $(OBJ_DIR)/packages/pacman.o \
     $(OBJ_DIR)/packages/transaction.o \
     $(OBJ_DIR)/packages/gitpack.o $(OBJ_DIR)/packages/syncdb.o \
@@ -380,8 +380,8 @@ build/tests/guest-%: tools/tests/guest/%.c
 	@mkdir -p $(dir $@)
 	$(CC) -O1 -Wall -Wextra -Wno-infinite-recursion -static-pie -fPIE $< -o $@
 
-guest-test: grub-iso build/tests/guest-signals build/tests/guest-files build/tests/guest-network build/tests/guest-events
-	python3 tools/tests/guest_test.py $(GRUB_ISO) build/tests/guest-signals build/tests/guest-files build/tests/guest-network build/tests/guest-events
+guest-test: grub-iso build/tests/guest-signals build/tests/guest-files build/tests/guest-network build/tests/guest-events build/tests/guest-proc
+	python3 tools/tests/guest_test.py $(GRUB_ISO) build/tests/guest-signals build/tests/guest-files build/tests/guest-network build/tests/guest-events build/tests/guest-proc
 
 clean:
 	rm -rf $(OBJ_DIR) build/bearssl

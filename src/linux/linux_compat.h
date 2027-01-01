@@ -5,6 +5,13 @@
 #define MAIOS_SYS_DJANGO_RUNSERVER 0x10000
 #define MAIOS_SYS_DJANGO_STOP 0x10001
 
+/* uname, /proc/version e /proc/sys/kernel. */
+#define LINUX_RELEASE "6.6.0-maios"
+#define LINUX_VERSION "#1 maiOS 0.1"
+#define LINUX_HOSTNAME "maiOS"
+#define LINUX_LAST_CAPABILITY 40u
+#define LINUX_ALL_CAPABILITIES ((2ull << LINUX_LAST_CAPABILITY) - 1u)
+
 #include <stddef.h>
 #include <stdint.h>
 

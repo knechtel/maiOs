@@ -15,6 +15,9 @@ void linux_socket_exec_close(void);
 void linux_socket_mark_pipe(uint64_t fd);
 int linux_socket_is_pipe(uint64_t fd);
 uint64_t linux_socket_inode(uint64_t fd);
+/* Um descritor de outro grupo de arquivos: o que ele é (como em /proc/PID/fd) e
+ * o inode, que é 0 se o nome já basta. 0: não é daqui. */
+const char *linux_socket_fd_kind(unsigned int group, unsigned int fd, uint64_t *inode);
 /* Descritor novo para um objeto de linux_object.h (O_NONBLOCK e O_CLOEXEC em
  * flags). Sem descritor livre, solta o objeto e devolve -EMFILE. */
 int64_t linux_socket_install_object(unsigned int handle, uint64_t flags);

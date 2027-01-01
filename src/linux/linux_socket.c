@@ -423,6 +423,20 @@ int linux_socket_is_pipe(uint64_t fd)
 
 uint64_t linux_socket_inode(uint64_t fd) { return 0x7ff00000ull + (uint64_t)socket_index(fd); }
 
+const char *linux_socket_fd_kind(unsigned int group, unsigned int fd, uint64_t *inode)
+{
+    if (group >= MAIOS_TASK_LIMIT || fd >= SOCKET_FD_LIMIT || !task_fd_socket[group][fd]) return 0;
+    unsigned int index = task_fd_socket[group][fd] - 1u;
+    *inode = 0x7ff00000ull + index;
+    if (!sockets[index].object) return sockets[index].is_pipe ? "pipe" : "socket";
+    const char *name = linux_object_name(sockets[index].object);
+    if (name) { *inode = 0; return name; }
+    linux_object_stat_t stat; /* FIFO */
+    linux_object_stat(sockets[index].object, &stat);
+    *inode = stat.inode;
+    return "pipe";
+}
+
 unsigned int linux_socket_object(uint64_t fd)
 {
     const linux_socket_t *socket = socket_get(fd);
