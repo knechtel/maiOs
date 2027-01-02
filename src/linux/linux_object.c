@@ -103,15 +103,6 @@ static int64_t object_create(unsigned int type)
     return -ENFILE;
 }
 
-void linux_object_reset(void)
-{
-    memset(objects, 0, sizeof(objects));
-    memset(fifos, 0, sizeof(fifos));
-    memset(inotifies, 0, sizeof(inotifies));
-    memset(watches, 0, sizeof(watches));
-    watch_end = 0;
-}
-
 /* ---- FIFO ---------------------------------------------------------------- */
 
 int64_t linux_fifo_open(const linux_object_stat_t *file, unsigned int access, int nonblock)

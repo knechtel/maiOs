@@ -99,9 +99,8 @@ int clipboard_paste_key(void)
     return key;
 }
 
-int clipboard_paste_byte(char *echo)
+int clipboard_paste_byte(void)
 {
-    *echo = 0;
     if (paste_state == PASTE_BEGIN || paste_state == PASTE_END) {
         uint8_t byte = (uint8_t)(paste_state == PASTE_BEGIN ? paste_begin : paste_end)[paste_offset];
         if (++paste_offset == PASTE_MARK) {
@@ -112,10 +111,6 @@ int clipboard_paste_byte(char *echo)
     }
     if (paste_state != PASTE_TEXT) return -1;
     uint8_t byte = (uint8_t)clipboard_text[paste_offset];
-    if ((byte & 0xC0) != 0x80) {
-        size_t offset = paste_offset;
-        *echo = (char)clipboard_next(&offset);
-    }
     if (++paste_offset == clipboard_length) {
         paste_offset = 0;
         paste_state = paste_bracketed ? PASTE_END : PASTE_IDLE;

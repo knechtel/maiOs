@@ -70,9 +70,8 @@ static void test_cells(void)
 static void pasted(int bracketed, const char *want)
 {
     clipboard_paste_start(bracketed);
-    char echo;
-    for (; *want; ++want) assert(clipboard_paste_waiting() && clipboard_paste_byte(&echo) == (uint8_t)*want);
-    assert(!clipboard_paste_waiting() && clipboard_paste_byte(&echo) == -1);
+    for (; *want; ++want) assert(clipboard_paste_waiting() && clipboard_paste_byte() == (uint8_t)*want);
+    assert(!clipboard_paste_waiting() && clipboard_paste_byte() == -1);
 }
 
 static void test_paste(void)
@@ -84,11 +83,6 @@ static void test_paste(void)
     clipboard_paste_start(0);
     assert(clipboard_paste_key() == 'a' && clipboard_paste_key() == '\n' && clipboard_paste_key() == 0xE7);
     assert(!clipboard_paste_waiting() && clipboard_paste_key() == -1);
-    char echo;
-    clipboard_paste_start(0);
-    clipboard_paste_byte(&echo); assert(echo == 'a');
-    clipboard_paste_byte(&echo); clipboard_paste_byte(&echo); assert((uint8_t)echo == 0xE7);
-    clipboard_paste_byte(&echo); assert(!echo);
     clipboard_paste_start(1);
     set("outro"); /* copiar no meio cancela a colagem */
     assert(!clipboard_paste_waiting());

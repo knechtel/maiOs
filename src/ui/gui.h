@@ -11,8 +11,8 @@
 #include "maios_display.h"
 #include "shell.h"
 
-/* Window ids: 1-5 are the built-in windows; 6 and 7 only launch NetSurf and
- * Firefox; 1 and 8-16 are the terminals. */
+/* Window ids: 1-5 are the built-in windows; 6 and 7 are NetSurf and Firefox; 1
+ * and 8-16 are the terminals. */
 enum { GUI_WINDOWS = 17, GUI_TERMINALS = 10 };
 
 /* Taskbar along the top edge; windows and the browser view live below it. */
@@ -24,15 +24,6 @@ enum {
  GUI_DOCK_PAD = 12, GUI_DOCK_PANEL = 66, GUI_DOCK_MARGIN = 8, GUI_DOCK_SEPARATOR = 14,
  GUI_DOCK_RESERVE = GUI_DOCK_PANEL + GUI_DOCK_MARGIN + 6, GUI_DOCK_MAX_ITEMS = 8
 };
-
-typedef struct {
- uint8_t open, started, color, sgr_fg, sgr_bg, sgr_bold, sgr_reverse, cursor_visible;
- uint16_t saved_x, saved_y;
- size_t cols, rows, cursor_x, cursor_y, scroll_top, scroll_bottom, command_length;
- uint16_t cells[TERM_MAX_COLS * TERM_MAX_ROWS];
- char command[INPUT_SIZE];
- char cwd[512];
-} gui_terminal_t;
 
 /* Histórico do terminal gráfico (compartilhado entre as janelas): seta para
  * cima volta ao comando anterior, seta para baixo avança até a linha vazia. */
@@ -89,8 +80,8 @@ extern gui_config_t gui_config;
 extern int gui_config_changed; /* the editor saved the configuration file */
 extern int gui_resizing;       /* a border is being dragged: grids keep their size */
 extern int gui_terminal_painting;
+extern int gui_menu_shown;
 void gui_window_bounds(int window,int *x,int *y,int *w,int *h);
-void gui_terminal_bounds(int *x, int *y, int *w, int *h);
 /* Where the content is drawn. Every window lays it out for a 32-unit title bar;
  * without one the origin moves up so that it starts at the window's edge. */
 void gui_content_bounds(int window,int *x,int *y,int *w,int *h);
@@ -98,6 +89,8 @@ int gui_window_header(int window);
 int gui_window_shown(int window);
 int gui_window_exists(int window); /* open: on any workspace or minimized */
 int gui_draw_order(int *order);    /* shown windows, back to front */
+int gui_window_at(int x,int y);    /* topmost window under a point, or 0 */
+int gui_pointer_free(void);        /* the pointer acts on the window under it */
 int gui_dock_visible(void);
 int gui_rects_overlap(int ax,int ay,int aw,int ah,int bx,int by,int bw,int bh);
 void gui_draw(int menu,int window);
@@ -112,32 +105,28 @@ int gui_dock_hover_key(int window);
 /* gui_terminal.c */
 extern uint8_t gui_terminal_active;
 extern const int gui_terminal_ids[GUI_TERMINALS];
-extern gui_terminal_t gui_terminals[GUI_TERMINALS];
 extern int gui_terminal_current;
-extern char gui_command[INPUT_SIZE];
-extern size_t gui_command_length;
 extern char gui_history[GUI_HISTORY][INPUT_SIZE];
 extern size_t gui_history_count, gui_history_position;
 extern const uint32_t gui_terminal_background;
-extern uint8_t gui_terminal_started;
+console_t *gui_terminal_console(int slot);
 int gui_terminal_slot(int window);
 int gui_is_terminal(int window);
 int gui_terminal_window(void);
-void gui_terminal_sync_size(void);
-void gui_terminal_flush(int force);
-void gui_console_char(char c);
+int gui_window_uncovered(int window,int overlays);
+void gui_terminal_flush(void);
+int gui_terminals_refresh(void);      /* 1: one that changed is partly covered */
+void gui_terminal_paint(int window);
 void gui_terminal_prompt(void);
 void gui_history_add(void);
 void gui_history_move(int direction);
-void gui_terminal_begin(void);
-void gui_terminal_close(void);
 void gui_terminal_switch(int slot);
-void gui_terminal_paint_saved(int window);
-/* Text selected with the mouse in the live terminal. */
-int gui_terminal_drawable(void);
+void gui_terminal_close(int slot);
+void gui_terminal_done(int slot);
+void gui_programs_poll(void);
+/* Text selected with the mouse in a terminal. */
 int gui_terminal_select_start(void);  /* 1: the pointer is on the text */
 int gui_terminal_select_update(void); /* 1: the selection changed */
-void gui_terminal_pointer(void);      /* the same while a program blocks the desktop */
 void gui_terminal_copy(void);
 void gui_terminal_paste(void);        /* into the command line */
 
@@ -165,23 +154,27 @@ int gui_editor_select_update(int x,int y);
 void gui_editor_fill(const char *text);
 void gui_files_draw(int x,int y,int w,int h,int header);
 
-/* gui_apps.c */
-extern int gui_netsurf_active;
-extern int gui_firefox_pending;
-extern int gui_netsurf_maximized;
-extern int gui_netsurf_x, gui_netsurf_y;
-extern uint32_t gui_browser_frame_width;
-extern uint32_t gui_browser_frame_height;
+/* gui_apps.c: NetSurf (window 6) and Firefox (window 7) */
+enum { GUI_NETSURF = 6, GUI_FIREFOX = 7 };
+extern int gui_browser_focused;  /* one of them has the keyboard */
 extern const char gui_netsurf_binary[];
 extern int gui_netsurf_available;
 extern const char gui_firefox_compositor[];
 extern int gui_firefox_available;
-void gui_netsurf_view_size(int *width, int *height);
-void gui_netsurf_set_maximized(int maximized);
-void gui_netsurf_mouse_push(uint32_t type, int x, int y, uint32_t value, uint32_t pressed);
-void gui_netsurf_launch(void);
-void gui_firefox_splash(void);
-void gui_firefox_launch(void);
+static inline int gui_is_app(int window){return window==GUI_NETSURF||window==GUI_FIREFOX;}
+int gui_app_running(int window);
+int gui_app_launch(int window);  /* 1: running; otherwise gui_app_error says why */
+extern const char *gui_app_error;
+void gui_app_quit(int window);
+void gui_apps_quit(void);        /* the desktop ends */
+/* Each round of the desktop: collects those that ended (their windows are
+ * returned, one at a time) and updates the screen. */
+int gui_app_ended(void);
+int gui_apps_refresh(void);      /* 1: one that changed is partly covered */
+void gui_app_paint(int window,int x,int y,int w,int h);
+void gui_app_size(int window,int *w,int *h); /* frame, in logical units */
+void gui_app_key(int window,uint8_t key);
+void gui_apps_pointer(int old_buttons,int wheel);
 
 /* gui_browser.c */
 extern char gui_browser_url[256];

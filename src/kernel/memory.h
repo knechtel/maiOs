@@ -25,8 +25,9 @@ uint64_t memory_usable_bytes(void);
 uint64_t memory_free_bytes(void);
 uint64_t memory_alloc_page(void);
 void memory_free_page(uint64_t physical_address);
-uint64_t memory_checkpoint(void);
-void memory_reset_user(uint64_t checkpoint);
+/* Sem memória livre, memory_alloc_page() chama reclaim e tenta de novo se ele
+ * devolver 1 (linux_fs.c: páginas do cache de arquivos). */
+void memory_set_reclaim(int (*reclaim)(void));
 int memory_map_user_page(uint64_t virtual_address, uint64_t physical_address,
                          int writable);
 int memory_map_user_page_shared(uint64_t virtual_address, uint64_t physical_address,
@@ -42,7 +43,6 @@ int memory_map_user_page_cow(uint64_t virtual_address, uint64_t physical_address
 int memory_user_page_mapped(uint64_t virtual_address);
 uint64_t memory_user_shared_page(uint64_t virtual_address, int *writable);
 unsigned int memory_shared_page_mappings(uint64_t physical_address);
-void memory_reset_shared_page_mappings(uint64_t physical_address);
 int memory_reserve_user(uint64_t address, size_t length);
 int memory_load_to_user(uint64_t destination, const void *source, size_t length);
 int memory_unmap_user(uint64_t address, size_t length);
@@ -65,7 +65,6 @@ int memory_handle_user_write_fault(uint64_t address, uint64_t error);
 int memory_create_address_space(uint64_t *address_space);
 int memory_clone_address_space(uint64_t *address_space);
 void memory_switch_address_space(uint64_t address_space);
-void memory_clear_user_space(uint64_t address_space);
 void memory_destroy_address_space(uint64_t address_space);
 
 #endif

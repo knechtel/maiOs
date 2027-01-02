@@ -4,6 +4,7 @@
 #include "e1000.h"
 #include "gui.h"
 #include "io.h"
+#include "linux_compat.h"
 #include "memory.h"
 #include "net.h"
 #include "netthread.h"
@@ -159,6 +160,7 @@ static void journal_task(void *argument)
     volatile uint32_t never = 0;
     for (;;) {
         ext4_journal_service();
+        linux_init_service();
         (void)task_block_on_if_u32_unchanged((uint64_t)(uintptr_t)&never, &never, 0,
                                              scheduler_ticks() + SCHEDULER_HZ / 5u);
     }
@@ -166,6 +168,7 @@ static void journal_task(void *argument)
 
 void kernel_main(uint32_t boot_magic_value, uint32_t boot_info_address)
 {
+    console_init();
     /* TSS da CPU 0 antes de tudo: é por ele que o kernel lock identifica a
      * CPU, e o lock já é usado no boot (virtio, DHCP). */
     extern uint8_t kernel_stack_top[];
@@ -191,7 +194,7 @@ void kernel_main(uint32_t boot_magic_value, uint32_t boot_info_address)
             uint8_t type = *(volatile uint8_t *)(uintptr_t)(boot_info_address + 109);
             if (bpp == 32 && type == 1 && address < 0x100000000ull && width <= 4096 && height <= 2160 && pitch >= width * 4) {
                 gui_fb = (uint32_t *)(uintptr_t)address; gui_pitch = pitch; gui_width = width; gui_height = height;
-                term_cells = term_shadow; /* the text buffer is not visible in graphics mode */
+                console->cells = console->shadow; /* the text buffer is not visible in graphics mode */
             }
         }
     }

@@ -538,10 +538,7 @@ linux_syscall_entry:
     andq $-16, %rsp
     call linux_syscall_dispatch
     movq %r12, %rsp
-    movabsq $0x8000000000000000, %rcx
-    cmpq %rcx, %rax
-    je .Llinux_syscall_exit
-    incq %rcx
+    movabsq $0x8000000000000001, %rcx
     cmpq %rcx, %rax
     je .Llinux_syscall_iret
     movq %rax, 112(%rsp)
@@ -585,68 +582,6 @@ linux_syscall_entry:
     movq $0x2b, 152(%rsp)
     swapgs
     jmp .Lscheduler_return
-/* O processo raiz morreu por um sinal fora de uma syscall: o quadro de
-   interrupção foi desviado para cá, em ring 0 e com IF=0. */
-.global linux_signal_exit_stub
-linux_signal_exit_stub:
-    swapgs
-.Llinux_syscall_exit:
-    movq %gs:24, %rax
-    movq %gs:32, %r11
-    movq %gs:16, %rsp
-    popq %r15
-    popq %r14
-    popq %r13
-    popq %r12
-    popq %rbx
-    popq %rbp
-    pushq %r11
-    popfq
-    retq
-
-.global linux_enter_user
-linux_enter_user:
-    pushq %rbp
-    pushq %rbx
-    pushq %r12
-    pushq %r13
-    pushq %r14
-    pushq %r15
-    movq %rsp, %gs:16
-    movq %rdx, %gs:8
-    pushfq
-    popq %rax
-    movq %rax, %gs:32
-    movq %rsi, %rsp
-    andq $-16, %rsp
-    pushq $0x2b
-    pushq %rsi
-    pushq $0x202
-    pushq $0x33
-    pushq %rdi
-    movw $0x2b, %ax
-    movw %ax, %ds
-    movw %ax, %es
-    movw %ax, %fs
-    swapgs
-    /* Preserve KERNEL_GS_BASE while installing the user GS selector. */
-    movw %ax, %gs
-    xorq %rax, %rax
-    xorq %rbx, %rbx
-    xorq %rcx, %rcx
-    xorq %rdx, %rdx
-    xorq %rbp, %rbp
-    xorq %rdi, %rdi
-    xorq %rsi, %rsi
-    xorq %r8, %r8
-    xorq %r9, %r9
-    xorq %r10, %r10
-    xorq %r11, %r11
-    xorq %r12, %r12
-    xorq %r13, %r13
-    xorq %r14, %r14
-    xorq %r15, %r15
-    iretq
 
 .section .data
 .align 16

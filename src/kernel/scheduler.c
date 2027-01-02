@@ -142,7 +142,7 @@ void scheduler_load_idt(void)
 
 void scheduler_init(void)
 {
-    task_linux_files_reset();
+    for (unsigned int i = 0; i < MAIOS_TASK_LIMIT; ++i) linux_file_groups[i] = 0xffu;
     idt_set_gate(TIMER_VECTOR, irq0_stub, 0x8E);
     for (unsigned int vector = PIC_SPURIOUS_FIRST; vector <= PIC_SPURIOUS_LAST; ++vector)
         idt_set_gate(vector, interrupt_ignore_stub, 0x8E);
@@ -306,6 +306,11 @@ done:
     return id;
 }
 
+void task_reset_fpu(unsigned int id)
+{
+    for (unsigned int n = 0; n < sizeof(initial_fpu_state); ++n) tasks[id].fpu_state[n] = initial_fpu_state[n];
+}
+
 unsigned int task_current_id(void)
 {
     uint64_t flags = irq_save();
@@ -341,26 +346,6 @@ int task_linux_files_exit(unsigned int task, unsigned int *group)
     linux_file_groups[task] = 0xffu;
     if (linux_file_group_refs[id]) --linux_file_group_refs[id];
     return linux_file_group_refs[id] == 0;
-}
-void task_linux_files_reset(void)
-{
-    for (unsigned int i = 0; i < MAIOS_TASK_LIMIT; ++i) {
-        linux_file_groups[i] = 0xffu;
-        linux_file_group_refs[i] = 0;
-    }
-    /* Linux ELF applications may run on a dedicated kernel task while the
-     * desktop remains on task 0. Give the invoking task its own fd group. */
-    if (current_task < MAIOS_TASK_LIMIT) {
-        linux_file_groups[current_task] = 0;
-        linux_file_group_refs[0] = 1;
-    }
-}
-void task_set_current_kernel_stack(uint64_t top)
-{
-    if (!top) return;
-    uint64_t flags = irq_save();
-    tasks[current_task].kernel_stack_top = top;
-    irq_restore(flags);
 }
 void task_set_current_address_space(uint64_t address_space)
 {
@@ -527,27 +512,6 @@ void task_reap(unsigned int id)
         tasks[id].address_space = 0;
     }
     kernel_lock_irqrestore(flags);
-}
-
-void task_kill_linux_threads(void)
-{
-    uint64_t flags = kernel_lock_irqsave();
-    /* Uma thread no meio de uma operação de arquivos (que solta o kernel
-     * lock enquanto espera o disco) segura o fs lock: matá-la ali deixaria o
-     * lock preso para sempre. Com o lock nas mãos de quem mata, nenhuma
-     * vítima o segura. */
-    kernel_lock_irqrestore(flags);
-    fs_lock_enter();
-    flags = kernel_lock_irqsave();
-    for (unsigned int i = 1; i < MAIOS_TASK_LIMIT; ++i) {
-        if (!tasks[i].linux_user) continue;
-        tasks[i].state = TASK_UNUSED;
-        tasks[i].linux_user = 0;
-        tasks[i].wait_key = 0;
-        if (tasks[i].on_cpu) kick_cpu_running(i);
-    }
-    kernel_lock_irqrestore(flags);
-    fs_lock_leave();
 }
 
 void task_exit_if_killed(void)

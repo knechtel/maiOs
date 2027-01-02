@@ -327,6 +327,8 @@ static uint32_t inode_position(uint32_t ino,uint32_t *offset){
     *offset=at%block_size;
     return rd32(group_desc((ino-1)/inodes_per_group)+8)+at/block_size;
 }
+static void (*inode_changed)(uint32_t inode);
+void ext4_set_inode_changed(void (*changed)(uint32_t inode)){inode_changed=changed;}
 /* Lê e grava só os 128 bytes clássicos; inode_write() mantém o resto. */
 static int inode_read(uint32_t ino,uint8_t *out){
     uint32_t offset;
@@ -338,6 +340,7 @@ static int inode_read(uint32_t ino,uint8_t *out){
 static int inode_write(uint32_t ino,const uint8_t *in){
     static uint8_t table[BLOCK_MAX];uint32_t offset;
     if(!ino||ino>inodes_count)return 0;
+    if(inode_changed)inode_changed(ino);
     uint32_t block=inode_position(ino,&offset);
     for(uint8_t attempt=0;attempt<3;attempt++){
         if(!block_read(block,table))continue;
@@ -595,6 +598,7 @@ static int ext4_mount_impl(void){
         }
     }
     cwd_depth=0;cwd_inode=ROOT_INODE;cwd_stack[0]=ROOT_INODE;
+    ssh_directory.depth=0;ssh_directory.inode=ssh_directory.stack[0]=ROOT_INODE;
     mounted=1;return 1;
 }
 

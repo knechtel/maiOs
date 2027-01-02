@@ -255,9 +255,13 @@ static void p_mono_char(int x, int y, unsigned char c, int cell_w, int cell_h, u
     int advance = 14 * em / SOURCE_EM, rows = SOURCE_H * em / SOURCE_EM;
     /* Stay inside the cell: ink above it (the accent of É, Õ...) would not be
        erased when the cell is redrawn and would linger on the screen. */
-    int top = y + (cell_h - rows) / 2;
+    int top = y + (cell_h - rows) / 2, old_x = clip_x, old_w = clip_w;
+    int left = max(clip_x, x), right = min(clip_x + clip_w, x + cell_w);
+    if (right <= left) return;
+    clip_x = left; clip_w = right - left; /* the same for the bars of '#' */
     draw_glyph_rows(glyph(theme_mono_font, c), x + (cell_w - advance) / 2, top, em, color,
                     max(0, y - top), min(rows, y + cell_h - top));
+    clip_x = old_x; clip_w = old_w;
 }
 
 static void ring(int cx, int cy, int radius, int thickness, uint32_t color, int gap_top)

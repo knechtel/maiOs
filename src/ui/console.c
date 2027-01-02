@@ -3,39 +3,52 @@
 #include "desktop_theme.h"
 #include "gui.h"
 #include "io.h"
+#include "scheduler.h"
 
-uint16_t term_shadow[TERM_MAX_COLS * TERM_MAX_ROWS];
-volatile uint16_t *term_cells = (volatile uint16_t *)0xB8000;
-size_t term_cols = 80, term_rows = 25;
-size_t cursor_x;
-size_t cursor_y;
-uint8_t color = VGA_COLOR;
+console_t consoles[LINUX_CONSOLES];
+console_t *console = &consoles[0];
 int serial_console_ready;
 uint8_t linux_console_batch;
+uint8_t console_shared;
 
-/* VT100 "pending wrap": a Linux program that writes the last column leaves the
- * cursor there; the line only breaks when the next printable character comes.
- * ncurses (terminfo xenl) counts on it and positions relative to that column. */
-uint8_t linux_wrap_pending;
-size_t ansi_scroll_top, ansi_scroll_bottom = 24;
-uint8_t ansi_cursor_visible = 1;
+void console_init(void)
+{
+    for (unsigned int i = 0; i < LINUX_CONSOLES; ++i) {
+        console_t *c = &consoles[i];
+        c->cells = i ? c->shadow : (volatile uint16_t *)0xB8000;
+        c->cols = 80; c->rows = 25; c->scroll_bottom = 24;
+        c->color = VGA_COLOR; c->sgr_fg = 15;
+        c->cursor_visible = c->primary.cursor_visible = 1;
+    }
+}
+
+void console_enter(void) { if (console_shared) scheduler_critical_enter(); }
+void console_leave(void) { if (console_shared) scheduler_critical_leave(); }
+
+console_t *console_select(console_t *target)
+{
+    console_t *previous = console;
+    console = target;
+    return previous;
+}
 
 void clear_screen(void)
 {
     for (size_t i = 0; i < VGA_WIDTH * VGA_HEIGHT; ++i)
-        VGA_MEMORY[i] = (uint16_t)((color << 8) | ' ');
-    cursor_x = 0;
-    cursor_y = 0;
+        VGA_MEMORY[i] = (uint16_t)((console->color << 8) | ' ');
+    console->x = 0;
+    console->y = 0;
+    console->dirty = 1;
 }
 
 static void scroll_screen(void)
 {
-    for (size_t y = ansi_scroll_top; y < ansi_scroll_bottom; ++y)
+    for (size_t y = console->scroll_top; y < console->scroll_bottom; ++y)
         for (size_t x = 0; x < VGA_WIDTH; ++x)
             VGA_MEMORY[y * VGA_WIDTH + x] = VGA_MEMORY[(y + 1) * VGA_WIDTH + x];
     for (size_t x = 0; x < VGA_WIDTH; ++x)
-        VGA_MEMORY[ansi_scroll_bottom * VGA_WIDTH + x] = (uint16_t)((color << 8) | ' ');
-    cursor_y = ansi_scroll_bottom;
+        VGA_MEMORY[console->scroll_bottom * VGA_WIDTH + x] = (uint16_t)((console->color << 8) | ' ');
+    console->y = console->scroll_bottom;
 }
 
 void scroll_region_down(size_t top, size_t bottom, size_t count)
@@ -47,7 +60,7 @@ void scroll_region_down(size_t top, size_t bottom, size_t count)
             VGA_MEMORY[y * VGA_WIDTH + x] = VGA_MEMORY[(y - count) * VGA_WIDTH + x];
     for (size_t y = top; y < top + count; ++y)
         for (size_t x = 0; x < VGA_WIDTH; ++x)
-            VGA_MEMORY[y * VGA_WIDTH + x] = (uint16_t)((color << 8) | ' ');
+            VGA_MEMORY[y * VGA_WIDTH + x] = (uint16_t)((console->color << 8) | ' ');
 }
 
 void scroll_region_up(size_t top, size_t bottom, size_t count)
@@ -59,7 +72,7 @@ void scroll_region_up(size_t top, size_t bottom, size_t count)
             VGA_MEMORY[y * VGA_WIDTH + x] = VGA_MEMORY[(y + count) * VGA_WIDTH + x];
     for (size_t y = bottom + 1 - count; y <= bottom; ++y)
         for (size_t x = 0; x < VGA_WIDTH; ++x)
-            VGA_MEMORY[y * VGA_WIDTH + x] = (uint16_t)((color << 8) | ' ');
+            VGA_MEMORY[y * VGA_WIDTH + x] = (uint16_t)((console->color << 8) | ' ');
 }
 
 /* Writes diagnostics to the serial log only, never to the screen. */
@@ -82,54 +95,62 @@ int console_mirror_to_serial(void)
     return serial_console_ready && !gui_desktop_active;
 }
 
-void put_char(char c)
+static void put_cell(char c)
 {
-    if (pacman_job_current()) { pacman_job_put(c); return; }
-    if (console_mirror_to_serial() && !linux_console_batch) {
+    if (console == &consoles[0] && console_mirror_to_serial() && !linux_console_batch) {
         unsigned int spins = 1000000;
         while (!(inb(0x3FD) & 0x20) && --spins) { }
         if (spins) outb(0x3F8, (uint8_t)c);
     }
-    if (c == '\n' || c == '\r' || c == '\b') linux_wrap_pending = 0;
+    if (c == '\n' || c == '\r' || c == '\b') console->wrap_pending = 0;
     if (c == '\n') {
-        cursor_x = 0;
-        ++cursor_y;
+        console->x = 0;
+        ++console->y;
     } else if (c == '\r') {
-        cursor_x = 0;
+        console->x = 0;
     } else if (c == '\b') {
-        if (cursor_x > 0) {
-            --cursor_x;
-            VGA_MEMORY[cursor_y * VGA_WIDTH + cursor_x] = (uint16_t)((color << 8) | ' ');
+        if (console->x > 0) {
+            --console->x;
+            VGA_MEMORY[console->y * VGA_WIDTH + console->x] = (uint16_t)((console->color << 8) | ' ');
         }
     } else {
-        if (linux_wrap_pending) {
-            linux_wrap_pending = 0;
-            cursor_x = 0;
-            ++cursor_y;
-            if (cursor_y == ansi_scroll_bottom + 1 || cursor_y >= VGA_HEIGHT)
+        if (console->wrap_pending) {
+            console->wrap_pending = 0;
+            console->x = 0;
+            ++console->y;
+            if (console->y == console->scroll_bottom + 1 || console->y >= VGA_HEIGHT)
                 scroll_screen();
         }
-        VGA_MEMORY[cursor_y * VGA_WIDTH + cursor_x] = (uint16_t)((color << 8) | (uint8_t)c);
-        if (linux_console_batch && cursor_x + 1 == VGA_WIDTH) linux_wrap_pending = 1;
-        else if (++cursor_x == VGA_WIDTH) {
-            cursor_x = 0;
-            ++cursor_y;
+        VGA_MEMORY[console->y * VGA_WIDTH + console->x] = (uint16_t)((console->color << 8) | (uint8_t)c);
+        if (linux_console_batch && console->x + 1 == VGA_WIDTH) console->wrap_pending = 1;
+        else if (++console->x == VGA_WIDTH) {
+            console->x = 0;
+            ++console->y;
         }
     }
-    if (cursor_y == ansi_scroll_bottom + 1 || cursor_y >= VGA_HEIGHT)
+    if (console->y == console->scroll_bottom + 1 || console->y >= VGA_HEIGHT)
         scroll_screen();
     update_hardware_cursor();
-    if (!linux_console_batch) gui_terminal_flush(0);
+}
+
+void put_char(char c)
+{
+    if (pacman_job_current()) { pacman_job_put(c); return; }
+    console_enter();
+    put_cell(c);
+    console->dirty = 1;
+    console_leave();
+    if (!linux_console_batch) gui_terminal_flush();
 }
 
 void update_hardware_cursor(void)
 {
-    if (linux_console_batch) return;
-    uint16_t position = (uint16_t)(cursor_y * VGA_WIDTH + cursor_x);
+    if (linux_console_batch || console != &consoles[0]) return;
+    uint16_t position = (uint16_t)(console->y * VGA_WIDTH + console->x);
     outb(0x3D4, 0x0A);
     uint8_t start = inb(0x3D5);
     outb(0x3D4, 0x0A);
-    outb(0x3D5, ansi_cursor_visible ? (uint8_t)(start & ~0x20u) :
+    outb(0x3D5, console->cursor_visible ? (uint8_t)(start & ~0x20u) :
                                            (uint8_t)(start | 0x20u));
     outb(0x3D4, 0x0F); outb(0x3D5, (uint8_t)position);
     outb(0x3D4, 0x0E); outb(0x3D5, (uint8_t)(position >> 8));
@@ -140,16 +161,16 @@ int term_defer_flush;
 void maios_python_move_cursor_back(unsigned int count)
 {
     while(count--){
-        if(cursor_x)cursor_x--;
-        else if(cursor_y){cursor_y--;cursor_x=VGA_WIDTH-1;}
+        if(console->x)console->x--;
+        else if(console->y){console->y--;console->x=VGA_WIDTH-1;}
     }
 }
 
 void maios_python_erase_line_from_cursor(unsigned int count)
 {
-    size_t x=cursor_x,y=cursor_y;
+    size_t x=console->x,y=console->y;
     while(count--&&y<VGA_HEIGHT){
-        VGA_MEMORY[y*VGA_WIDTH+x]=(uint16_t)((color<<8)|' ');
+        VGA_MEMORY[y*VGA_WIDTH+x]=(uint16_t)((console->color<<8)|' ');
         if(++x==VGA_WIDTH){x=0;y++;}
     }
 }
@@ -164,5 +185,5 @@ void print(const char *text)
     while (*text)
         put_char(*text++);
     --term_defer_flush;
-    gui_terminal_flush(0);
+    gui_terminal_flush();
 }

@@ -14,6 +14,9 @@ typedef struct {
 } ext4_entry_t;
 
 int ext4_mount(void);
+/* Avisado de cada inode gravado: o cache de arquivos do Linux (linux_fs.c) dura
+ * enquanto o kernel também escreve no disco. */
+void ext4_set_inode_changed(void (*changed)(uint32_t inode));
 /* Totals and free counts of blocks (in units of 1 KiB, whatever the disk uses) and inodes. */
 void ext4_space(uint64_t *blocks, uint64_t *free_blocks, uint64_t *inodes, uint64_t *free_inodes);
 /* 0 ou por que a montagem falhou: 1 a 3 disco, 4 não é ext4, 5 e 7 geometria, 6

@@ -127,16 +127,13 @@ arquivos, e uma falha até ali não altera nada. Os scripts `.INSTALL` dos pacot
   `/dev/null` o desliga.
 - `vercmp`, que os scripts usam, existe dentro deles mesmo sem o pacote `pacman`.
   Os que chamam o `systemctl` falham sem maiores efeitos: não há systemd.
-- Só roda um programa Linux por vez. No desktop, o pacman espera o que estiver
-  aberto (Firefox, `ssh-server`) terminar, ou Ctrl+C para pular o script; durante um
-  script, outros programas Linux pedem para aguardar. No modo texto, use `ssh-stop`
-  antes.
+- Os scripts rodam ao lado dos programas que estiverem abertos nas outras janelas.
 - Pacotes instalados antes desta versão não têm o `.INSTALL` guardado, e os hooks
   deles só rodam na próxima atualização.
 
 No desktop, o `pacman` roda numa tarefa própria: o mouse, as janelas e os outros
 terminais seguem funcionando durante downloads e extrações. A saída aparece no
-terminal que iniciou o comando (acumulada enquanto ele não está em foco), e esse
+terminal que iniciou o comando, e esse
 terminal só aceita Ctrl+C, que cancela o download ou o script em andamento, até o
 pacman terminar. Fechar esse terminal também cancela o download e descarta a saída.
 Só um `pacman` roda por vez, e enquanto ele usa a rede outros comandos de rede
@@ -241,10 +238,12 @@ filhos por um FIFO em `/tmp`.
   `swaps`, `uptime`, `version`, `vmstat` e parte de `/proc/sys/kernel`. De cada
   processo: `stat`, `status`, `statm`, `cmdline`, `comm`, `maps`, `exe`, `cwd`,
   `root`, `fd/` e `task/`, entre outros.
-- Só aparecem os processos da sessão Linux atual; o shell, o desktop e as tarefas do
-  kernel não. O programa iniciado pelo `run` é sempre o processo 1.
+- Aparecem os processos Linux de todas as janelas; o shell, o desktop e as tarefas do
+  kernel não. O processo 1 é o `init`, que é o próprio kernel: ele adota os órfãos e
+  recolhe os que terminam.
 - `maps` traz os endereços e as permissões, sem o nome do arquivo de cada trecho.
-- `MemAvailable` é a memória livre: o cache de arquivos não encolhe sob pressão.
+- `MemAvailable` é a memória livre: o cache de arquivos, que é
+  devolvido quando a memória acaba, conta como usado.
 - `/sys` tem só `devices/system/cpu`, que o `htop` usa para contar as CPUs.
 - `capget` mostra todas as capacidades e `capset` é aceito sem efeito, porque tudo
   roda como root.
@@ -263,17 +262,16 @@ de syscalls inclui memória (`brk`, `mmap` anônimo e de arquivo, `mprotect`,
 setas e um subconjunto ANSI. O Vim 9.2 do Arch foi testado no console serial
 do QEMU, incluindo a gravação de um arquivo. A ABI Linux continua incompleta.
 Para programas Linux, `/tmp` é um tmpfs em memória (até 512 MiB): arquivos ali
-não tocam o ext4 e duram uma sessão Linux (o programa iniciado pelo shell ou
-pelo desktop e seus filhos). O perfil do Firefox fica em `/tmp/firefox-profile`,
-então ele é recriado a cada vez que o Firefox é aberto.
+não tocam o ext4, são comuns a todos os programas e duram até o desligamento. O
+perfil do Firefox fica em `/tmp/firefox-profile`.
 Programas Linux têm rede IPv4: sockets TCP (vários simultâneos, não
 bloqueantes) e UDP usam portas 40000-48999, e o resolvedor do glibc lê um
 `/etc/resolv.conf` gerado com o DNS do kernel. Não há IPv6.
 Servidores Linux escutam em qualquer porta, com várias conexões ao mesmo tempo, e
 `127.0.0.1` (`localhost`) funciona em TCP e UDP. O Django do maiOS
 (`django-admin runserver &`) também atende em `http://127.0.0.1:8070/`, inclusive
-no Firefox. Só roda uma sessão Linux por vez: um servidor Linux e seus clientes
-precisam estar no mesmo `bash`.
+no Firefox. Um servidor numa janela atende clientes em outras, pela rede local ou
+por sockets Unix.
 `/dev/urandom` e `/dev/random` existem. Arquivos ext4 abertos só para leitura
 ficam num cache de páginas compartilhado (mapeado copy-on-write), e `mmap`
 anônimo recebe páginas físicas só no primeiro acesso.
@@ -427,10 +425,9 @@ porta 8070. Digite `exit` para fechar a sessão SSH. O Django continua ativo ap�
 Use `ssh-server &` para iniciar o SSH em segundo plano na porta 22 e liberar
 o terminal local. Para escolher outra porta, use `ssh-server PORTA &`.
 O servidor aceita uma sessão por vez e volta a escutar após a desconexão.
-Use `ssh-stop` no terminal local para encerrá-lo. O comando aguarda a liberação
-do ambiente Linux antes de devolver o prompt. Enquanto o SSH estiver ativo,
-`run` e `vi` ficam indisponíveis porque compartilham o ambiente Linux com o
-Dropbear.
+Use `ssh-stop` no terminal local para encerrá-lo. O SSH não impede o uso de outros
+programas Linux. Ele grava o próprio `/bin/sh` no ext4 e por isso não inicia num disco
+em que `/bin` é um link, como o de uma instalação com os pacotes base do Arch.
 
 Após `django-admin runserver &`, execute `django-perf` para consultar as etapas
 de inicialização e o tempo total, inclusive enquanto ela estiver em andamento.
@@ -596,11 +593,21 @@ tem uma sessão dona e um grupo em primeiro plano (`tcsetpgrp`), em
   recebem `SIGHUP`.
 - `/dev/tty` e `dup` de um descritor do console funcionam.
 
+Cada `run` cria um processo numa tabela única, líder de uma sessão nova
+(`linux_launch`, em `src/linux/linux_console.h`), e vários rodam ao mesmo tempo:
+
+- Cada terminal do desktop tem a própria tela, entrada, modo do termios, tamanho e
+  grupo em primeiro plano. O do modo texto é `/dev/tty1`; os das janelas, `/dev/tty2`
+  a `/dev/tty11`. Ctrl+C vale só para o terminal em foco.
+- Mudar o tamanho da janela envia `SIGWINCH`; fechá-la, `SIGHUP`. Quem ignora o
+  `SIGHUP` continua sem terminal. Sair do desktop fecha todas.
+- Há 16 ptys (`/dev/pts/0` a `/dev/pts/15`), para quem abre `/dev/ptmx`, como o SSH.
+- São no máximo 192 tarefas somadas, contando as threads; o Firefox usa umas 140.
+
 Limites atuais: o programa iniciado direto pelo shell do maiOS (`run`, `vi`) não
-para com Ctrl+Z, porque esse shell não tem `fg`; use o bash para isso. Há um
-único pty, e a leitura dele não bloqueia. Não há `ITIMER_VIRTUAL` nem
-`ITIMER_PROF`. O `accept` do servidor SSH, na pilha TCP antiga, não é
-interrompido por sinais.
+para com Ctrl+Z, porque esse shell não tem `fg`; use o bash para isso. A leitura de um
+pty não bloqueia. Não há `ITIMER_VIRTUAL` nem `ITIMER_PROF`. No modo texto só há um
+terminal, e o shell espera o programa acabar.
 
 ## Organização do código
 
@@ -635,7 +642,7 @@ os kernels `build/kernel-cpython.elf` e `build/kernel-pvh.elf` e a ISO `build/ma
 ```sh
 make test       # testes em C e Python que rodam no hospedeiro
 make boot-test  # gera a ISO, sobe no QEMU com um disco vazio e confere a serial
-make guest-test # sinais, jobs, scripts, arquivos, FIFO, inotify, /proc, rede e pacman, dentro do maiOS no QEMU
+make guest-test # várias sessões no desktop, sinais, jobs, scripts, arquivos, FIFO, inotify, /proc, rede e pacman, dentro do maiOS no QEMU
 ```
 
 O GitHub Actions (`.github/workflows/ci.yml`) roda os três a cada push na
@@ -767,8 +774,12 @@ por resposta. Páginas que exigem HTTPS, JavaScript ou imagens
 precisam de outro navegador.
 
 O menu **Iniciar → NetSurf** aparece quando o pacote `netsurf-maios` está
-instalado. Use F10 para voltar ao desktop. Esta versão usa o frontend
-framebuffer de 640 × 400 e foi compilada com JavaScript desativado.
+instalado. Esta versão usa o frontend framebuffer de 640 × 400 e foi compilada com
+JavaScript desativado.
+
+O NetSurf e o Firefox abrem em janelas, ao lado dos terminais. O quadro deles tem
+tamanho fixo (640 × 400 e 960 × 680) e é ampliado ou reduzido para caber na janela.
+F10 fecha o navegador em foco, e F11 o maximiza.
 
 Para gerar o pacote novamente num host Linux x86-64, baixe o arquivo
 `netsurf-all-3.11.tar.gz` da distribuição do NetSurf e execute

@@ -11,6 +11,7 @@
 #include "scheduler.h"
 
 int maios_background_ssh_context(void) { return 0; }
+int linux_signal_interrupted(void) { return 0; }
 unsigned int task_current_id(void) { return 0; }
 void task_yield(void) { }
 

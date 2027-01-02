@@ -5,14 +5,12 @@
 #include "gui_config.h"
 #include "io.h"
 #include "klock.h"
-#include "linux_compat.h"
 #include "net.h"
 #include "scheduler.h"
 #include "system.h"
 
 static volatile uint8_t keyboard_ctrl_down;
 static volatile uint8_t keyboard_interrupt;
-volatile uint8_t linux_process_active;
 
 /* Network waits run in C, so they must poll the PS/2 controller too. */
 int maios_poll_keyboard_interrupt(void)
@@ -23,8 +21,9 @@ int maios_poll_keyboard_interrupt(void)
         kernel_lock_yield_if_contended(); /* let the desktop run */
         return pacman_job_cancel;
     }
+    if (task_current_id() != 0) return 0; /* nor must the Linux programs */
     maios_busy_pump();
-    if (background_python_state == 1 || linux_process_active) return 0;
+    if (background_python_state == 1) return 0;
     while ((inb(0x64) & 0x21) == 1) {
         uint8_t scan = inb(0x60);
         if (scan == 0xE0) continue;
@@ -111,7 +110,7 @@ static int keyboard_pending_key = -1;
 
 /* Typed while a Linux program ran and never read by it: the next reader (the
  * maiOS shell) gets these keys first. */
-static uint8_t keyboard_unread[256];
+static uint8_t keyboard_unread[1024];
 static size_t keyboard_unread_offset, keyboard_unread_length;
 
 void maios_linux_console_unread(const uint8_t *text, size_t length)
@@ -183,10 +182,12 @@ static unsigned int shortcut_key(uint8_t code, uint8_t is_extended)
     return keymap[code];
 }
 
+/* Bytes da serial lidos depois de um ESC que não era uma seta. */
+static uint8_t serial_pending[4], serial_pending_offset, serial_pending_length;
+
 char read_key_mode(int wait)
 {
     static uint8_t caps_lock, extended;
-    static uint8_t serial_pending[4], serial_pending_offset, serial_pending_length;
     static int dead_key;
     if (keyboard_pending_key >= 0) {
         char pending = (char)keyboard_pending_key;
@@ -194,8 +195,8 @@ char read_key_mode(int wait)
         return pending;
     }
     if (keyboard_unread_waiting()) return (char)keyboard_unread[keyboard_unread_offset++];
-    /* Um programa Linux recebe a colagem em UTF-8, por console_next_key. */
-    if (!linux_process_active && clipboard_paste_waiting()) return (char)clipboard_paste_key();
+    /* Um programa Linux recebe a colagem em UTF-8 (gui_terminal.c). */
+    if (!keyboard_desktop_reader && clipboard_paste_waiting()) return (char)clipboard_paste_key();
     for (;;) {
         if (wait && !gui_desktop_active && gui_mouse_available) (void)gui_mouse_poll();
         if (gui_desktop_active && (inb(0x64) & 0x21) == 0x21) return 0;
@@ -269,22 +270,22 @@ char read_key_mode(int wait)
             }
             if (!is_extended && code == 0x3A && !released) { caps_lock = !caps_lock; if(gui_desktop_active)return 0; continue; }
             if (released) { if(gui_desktop_active)return 0; continue; }
-            if (gui_desktop_active && !gui_netsurf_active && keyboard_mod_down()) {
+            if (gui_desktop_active && keyboard_mod_down()) {
                 /* Com MOD nada é digitado, haja ou não atalho para a tecla. */
                 keyboard_shortcut_key = shortcut_key(code, is_extended);
                 keyboard_shortcut_mods = (left_shift || right_shift ? GUI_BIND_SHIFT : 0u) |
                                          (left_control || right_control ? GUI_BIND_CTRL : 0u);
                 return keyboard_shortcut_key ? (char)0x90 : 0;
             }
-            uint8_t clipboard_key = gui_desktop_active && !gui_netsurf_active ? copy_paste_key(code, is_extended) : 0;
+            uint8_t clipboard_key = gui_desktop_active && !gui_browser_focused ? copy_paste_key(code, is_extended) : 0;
             if (clipboard_key) {
                 if (keyboard_desktop_reader) return (char)clipboard_key;
                 if (clipboard_key == KEY_COPY) { gui_terminal_copy(); return 0; }
-                clipboard_paste_start(linux_process_active && linux_bracketed_paste);
-                return linux_process_active || !clipboard_paste_waiting() ? 0 : (char)clipboard_paste_key();
+                clipboard_paste_start(0);
+                return clipboard_paste_waiting() ? (char)clipboard_paste_key() : 0;
             }
-            if (!is_extended && code == 0x44 && gui_netsurf_active) return (char)0x8e; /* F10 */
-            if (!is_extended && code == 0x57 && gui_netsurf_active) return (char)0x8f; /* F11 */
+            if (!is_extended && code == 0x44 && gui_browser_focused) return (char)0x8e; /* F10 */
+            if (!is_extended && code == 0x57 && gui_browser_focused) return (char)0x8f; /* F11 */
             if (!is_extended && code == 0x3c && gui_desktop_active) return (char)0x8b; /* F2 */
             if (!is_extended && code == 0x3d && gui_desktop_active) return (char)0x8c; /* F3 */
             if (!is_extended && code == 0x3e && gui_desktop_active) return (char)0x8d; /* F4 */
@@ -357,170 +358,105 @@ char read_key(void)
     return read_key_mode(1);
 }
 
-/* Reads the keyboard for a running Linux program even when it is not reading
- * (computing, sleeping, waiting for a child), so that Ctrl+C reaches it. Idle
- * while there is no program or while a graphical one owns the keyboard. */
-#define CONSOLE_WATCH_KEY 0x434f4e5700000001ull /* "CONW" */
+/* ---- Entrada dos programas Linux ------------------------------------------- */
 
-static volatile uint32_t console_watch_generation;
-
-static void console_watcher(void *argument)
+void console_program_key(const console_t *target, uint8_t key)
 {
-    (void)argument;
-    for (;;) {
-        uint32_t seen = console_watch_generation;
-        uint64_t deadline = UINT64_MAX;
-        if (linux_process_active) {
-            deadline = scheduler_ticks() + (gui_netsurf_active ? 10u : 1u);
-            if (!gui_netsurf_active) {
-                scheduler_critical_enter();
-                linux_tty_poll();
-                scheduler_critical_leave();
-            }
-        }
-        (void)task_block_on_if_u32_unchanged(CONSOLE_WATCH_KEY, &console_watch_generation,
-                                             seen, deadline);
-    }
-}
-
-void maios_linux_console_process_active(int active)
-{
-    static uint8_t watcher_started;
-    if (maios_background_ssh_context() || linux_console_capture) return;
-    linux_process_active = active != 0;
-    if (active) {
-        if (!watcher_started) watcher_started = task_create(console_watcher, 0) >= 0;
-        ++console_watch_generation;
-        (void)task_wake_key(CONSOLE_WATCH_KEY, 1);
-    }
-    if (active && linux_full_screen_pending) {
-        static const char enter[] = "\033[?1049h\033[H\033[2J";
-        linux_full_screen_pending = 0;
-        maios_linux_console_write(enter, sizeof(enter) - 1);
-    }
-}
-
-/* Console input for Linux programs. A key decoded by input_ready (to see
- * whether a scancode really produces a character) waits in console_key, and
- * the rest of a multi-byte key sequence waits in console_sequence. */
-static int console_key = -1;
-static char console_sequence[4];
-static size_t console_sequence_offset, console_sequence_length;
-
-void keyboard_paste_stop(void)
-{
-    clipboard_paste_stop();
-    if (console_key == KEY_PASTE) console_key = -1;
-}
-
-/* Mouse bytes that arrive while a program owns the keyboard. */
-static void console_mouse_poll(void)
-{
-    if ((inb(0x64) & 0x21u) != 0x21u) return;
-    if (gui_desktop_active || gui_mouse_available) {
-        (void)gui_mouse_poll();
-        gui_terminal_pointer();
-    } else (void)inb(0x60);
-}
-
-/* A program that does not read what was pasted must not lose Ctrl+C: looks for
- * it past the rest of the text, which it cancels. */
-int maios_linux_console_paste_interrupted(void)
-{
-    if (!clipboard_paste_waiting()) return 0;
-    while (inb(0x64) & 1u) {
-        unsigned char key = (unsigned char)read_key_mode(0);
-        if (key == 0) console_mouse_poll();
-        if (key != 3) continue;
-        keyboard_paste_stop();
-        console_key = key;
-        return 1;
-    }
-    return 0;
-}
-
-/* Next key that a program can read, or -1 when wait is 0 and there is none.
- * KEY_PASTE: the next byte is the clipboard's. */
-static int console_next_key(int wait)
-{
-    if (console_key >= 0) { int key = console_key; console_key = -1; return key; }
-    for (;;) {
-        if (clipboard_paste_waiting()) return KEY_PASTE;
-        if (!wait && keyboard_pending_key < 0 && !keyboard_unread_waiting() &&
-            !(serial_console_ready && (inb(0x3FD) & 1u)) && !(inb(0x64) & 1u))
-            return -1;
-        unsigned char key = (unsigned char)read_key_mode(wait);
-        /* On the desktop read_key returns 0 for mouse bytes, key releases and
-           modifier changes, and 0x8b-0x90 for desktop shortcuts: none are input. */
-        if (key == 0) {
-            console_mouse_poll();
-            continue;
-        }
-        if (key >= 0x8B && key <= 0x90) continue;
-        return key;
-    }
-}
-
-int maios_linux_console_read_char(void)
-{
-    if (maios_background_ssh_context() || linux_console_capture) return 0;
-    if (console_reply_offset < console_reply_length)
-        return (unsigned char)console_reply[console_reply_offset++];
-    if (console_sequence_offset < console_sequence_length)
-        return (unsigned char)console_sequence[console_sequence_offset++];
-    console_sequence_offset = console_sequence_length = 0;
-    unsigned char key = (unsigned char)console_next_key(1);
-    if (key == KEY_PASTE) {
-        char echo;
-        int byte = clipboard_paste_byte(&echo);
-        if (linux_console_echo && echo) put_char(echo);
-        return byte;
-    }
+    char text[4] = {(char)key};
+    size_t length = 1;
     const char *tail = 0;
-    char cursor = linux_application_cursor_keys ? 'O' : '[';
     switch (key) {
-    case 0x80: tail = cursor == 'O' ? "OA" : "[A"; break;
-    case 0x81: tail = cursor == 'O' ? "OB" : "[B"; break;
-    case 0x82: tail = cursor == 'O' ? "OD" : "[D"; break;
-    case 0x83: tail = cursor == 'O' ? "OC" : "[C"; break;
-    case 0x84: tail = "[H"; break;
-    case 0x85: tail = "[F"; break;
-    case 0x86: tail = "[3~"; break;
-    case 0x88: tail = "[5~"; break;
-    case 0x89: tail = "[6~"; break;
-    case 0x8A: tail = "[2~"; break;
+    case 0x80: tail = "A"; break;
+    case 0x81: tail = "B"; break;
+    case 0x82: tail = "D"; break;
+    case 0x83: tail = "C"; break;
+    case 0x84: tail = "H"; break;
+    case 0x85: tail = "F"; break;
+    case 0x86: tail = "3~"; break;
+    case 0x88: tail = "5~"; break;
+    case 0x89: tail = "6~"; break;
+    case 0x8A: tail = "2~"; break;
     default: break;
     }
     if (tail) {
-        while (tail[console_sequence_length]) {
-            console_sequence[console_sequence_length] = tail[console_sequence_length];
-            ++console_sequence_length;
+        text[0] = 0x1b;
+        text[1] = target->application_cursor_keys && key <= 0x83 ? 'O' : '[';
+        for (length = 2; tail[length - 2]; ++length) text[length] = tail[length - 2];
+    } else if (key >= 0xA0) { /* Latin-1 from the keyboard: programs read UTF-8 */
+        text[0] = (char)(0xC0 | (key >> 6));
+        text[1] = (char)(0x80 | (key & 0x3F));
+        length = 2;
+    } else if (!key || key >= 0x80) return; /* desktop shortcuts are no input */
+    scheduler_critical_enter();
+    unsigned int number = (unsigned int)(target - consoles);
+    if (linux_console_room(number) >= length || key < 0x20)
+        linux_console_input(number, (const uint8_t *)text, length);
+    scheduler_critical_leave();
+}
+
+/* Gives the program every key that is waiting. Mouse bytes are consumed. */
+static void console_program_feed(const console_t *target)
+{
+    while (keyboard_pending_key >= 0 || keyboard_unread_waiting() ||
+           serial_pending_offset < serial_pending_length ||
+           (serial_console_ready && (inb(0x3FD) & 1u)) || (inb(0x64) & 1u)) {
+        /* With its buffer full the program is not reading: only the serial port
+         * can wait, and Ctrl+C has to go through. */
+        if (linux_console_room((unsigned int)(target - consoles)) < 4u && !(inb(0x64) & 1u)) return;
+        if ((inb(0x64) & 0x21u) == 0x21u) {
+            if (gui_mouse_available) (void)gui_mouse_poll();
+            else (void)inb(0x60);
+            continue;
         }
-        return 0x1b;
+        console_program_key(target, (uint8_t)read_key_mode(0));
     }
-    /* Control characters are not echoed raw; the tty echoes ^C and the like. */
-    if (linux_console_echo && ((key >= 0x20 && key < 0x80) || key >= 0xA0 ||
-                               key == '\n' || key == '\b' || key == '\t')) put_char((char)key);
-    if (key >= 0xA0) { /* Latin-1 from the keyboard: programs read UTF-8 */
-        console_sequence[0] = (char)(0x80 | (key & 0x3F));
-        console_sequence_length = 1;
-        return 0xC0 | (key >> 6);
-    }
-    return key;
 }
 
-int maios_linux_console_input_ready(void)
+int console_program_wait(uint32_t pid)
 {
-    if (maios_background_ssh_context() || linux_console_capture) return 0;
-    if (console_reply_offset < console_reply_length ||
-        console_sequence_offset < console_sequence_length || console_key >= 0) return 1;
-    console_key = console_next_key(0);
-    return console_key >= 0;
+    int status = 0;
+    do {
+        if (gui_desktop_active) maios_busy_pump();
+        else console_program_feed(console);
+    } while (!linux_launch_wait(pid, scheduler_ticks() + 1u, &status));
+    return status;
 }
 
-void maios_linux_console_size(unsigned short *rows, unsigned short *cols)
+void console_program_unread(const console_t *target)
 {
-    int ssh = maios_background_ssh_context() || linux_console_capture;
-    *rows = ssh ? 25 : (unsigned short)term_rows;
-    *cols = ssh ? 80 : (unsigned short)term_cols;
+    int byte;
+    while ((byte = linux_console_take((unsigned int)(target - consoles))) >= 0) {
+        uint8_t key = (uint8_t)byte;
+        maios_linux_console_unread(&key, 1);
+    }
+}
+
+/* ---- Colagem ---------------------------------------------------------------- */
+
+static const console_t *paste_target;
+
+void console_paste_start(const console_t *target)
+{
+    paste_target = target;
+    clipboard_paste_start(target->bracketed_paste);
+}
+
+void console_paste_stop(const console_t *target)
+{
+    if (paste_target != target) return;
+    paste_target = 0;
+    clipboard_paste_stop();
+}
+
+void console_paste_pump(void)
+{
+    if (!paste_target) return;
+    unsigned int number = (unsigned int)(paste_target - consoles);
+    scheduler_critical_enter();
+    while (clipboard_paste_waiting() && linux_console_room(number)) {
+        uint8_t byte = (uint8_t)clipboard_paste_byte();
+        linux_console_input(number, &byte, 1);
+    }
+    scheduler_critical_leave();
+    if (!clipboard_paste_waiting()) paste_target = 0;
 }

@@ -2,25 +2,31 @@
 #define MAIOS_LINUX_JOB_H
 
 #include <stdint.h>
+#include "linux_console.h"
 #include "linux_signal.h"
 
 /* Sessões, grupos de processos e o terminal de controle de cada sessão.
  *
  * Um processo tem o terminal t como terminal de controle quando t.session é a
- * sua sessão. O pid 1, que o shell do maiOS inicia, é líder da sessão 1 e do
- * grupo 1 e já nasce com o console. Tudo aqui roda com o kernel lock. */
+ * sua sessão. Cada programa que o maiOS inicia é líder de uma sessão nova e já
+ * nasce com o console dele. Tudo aqui roda com o kernel lock. */
 
 typedef struct {
     uint32_t session;    /* 0: não é terminal de controle de ninguém */
     uint32_t foreground; /* grupo que recebe Ctrl+C e pode ler */
 } linux_tty_t;
-extern linux_tty_t linux_console_tty, linux_pty_tty;
-/* st_rdev de /dev/console (5:1) e de /dev/pts/0 (136:0). */
-#define LINUX_CONSOLE_DEVICE 0x501u
+/* O último console é o dos programas sem terminal: nunca controla uma sessão. */
+enum { LINUX_PTYS = 16 };
+extern linux_tty_t linux_console_ttys[LINUX_CONSOLES + 1], linux_pty_ttys[LINUX_PTYS];
+/* st_rdev de /dev/tty1 (4:1) e de /dev/pts/0 (136:0); os outros vêm em seguida. */
+#define LINUX_CONSOLE_DEVICE 0x401u
 #define LINUX_PTY_DEVICE 0x8800u
+uint32_t linux_tty_device(const linux_tty_t *tty);
+/* O terminal de controle de uma sessão, ou 0. */
+linux_tty_t *linux_session_tty(uint32_t session);
 
-/* Ciclo de vida. console: o pid 1 fica com o console. */
-void linux_job_reset(int console);
+/* Ciclo de vida. pid é um programa do kernel, que fica com o terminal tty (ou 0). */
+void linux_job_start(uint32_t pid, linux_tty_t *tty);
 void linux_job_fork(uint32_t parent, uint32_t child);
 void linux_job_exec(uint32_t pid);
 /* pid acabou de sair e ainda consta como pai dos filhos: SIGHUP para quem
@@ -55,7 +61,8 @@ void linux_tty_hangup(linux_tty_t *tty);
 /* TIOCSCTTY, TIOCNOTTY, TIOCGPGRP, TIOCSPGRP e TIOCGSID; 1: não é um deles. */
 int64_t linux_tty_job_ioctl(linux_tty_t *tty, int master, uint64_t request, uint64_t argument);
 
-/* Fornecidos por linux_compat.c. */
+/* Fornecidos por linux_compat.c. O terminal do console do processo atual: */
+linux_tty_t *linux_process_tty(void);
 int linux_process_exists(uint64_t pid); /* vivo, ou encerrado à espera do wait */
 int linux_process_alive(uint32_t pid);
 uint32_t linux_process_parent(uint32_t pid); /* 0: nenhum */

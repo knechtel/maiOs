@@ -79,19 +79,6 @@ int linux_memfd_fd_used(unsigned int group, unsigned int fd)
     return group < MAIOS_TASK_LIMIT && fd < MEMFD_FD_LIMIT && memfd_fds[group][fd];
 }
 
-void linux_memfd_process_reset(void)
-{
-    memset(memfd_fds, 0, sizeof(memfd_fds));
-    for (unsigned int i = 0; i < MEMFD_COUNT; ++i) {
-        linux_memfd_t *file = &memfds[i];
-        for (uint32_t page = 0; page < file->page_count; ++page) {
-            memory_reset_shared_page_mappings(file->pages[page]);
-            memory_free_page(file->pages[page]);
-        }
-        *file = (linux_memfd_t){0};
-    }
-}
-
 void linux_memfd_process_fork(unsigned int parent, unsigned int child)
 {
     unsigned int source = task_linux_files_group(parent);

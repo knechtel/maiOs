@@ -59,6 +59,7 @@ void net_tcp_server_end(void);
 int net_tcp_accept(uint16_t port);
 int net_tcp_send(const uint8_t *data, uint16_t length);
 int net_tcp_receive(uint8_t *data, uint16_t capacity, uint16_t *length);
+int net_tcp_receive_ready(void);
 int net_tcp_receive_nowait(uint8_t *data, uint16_t capacity, uint16_t *length);
 int net_tcp_close(void);
 void net_tcp_peer(uint32_t *address, uint16_t *port);

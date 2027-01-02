@@ -3,74 +3,90 @@
 #include "gui.h"
 #include "linux_elf.h"
 #include "linux_fs.h"
-#include "memory.h"
 #include "scheduler.h"
 #include "shell.h"
 #include "system.h"
 
 /* Set by vi: the program gets its own screen, and the shell screen comes
- * back when it exits (maios_linux_console_reset leaves the alternate screen). */
-uint8_t run_linux_full_screen, linux_full_screen_pending;
+ * back when it exits (console_reset leaves the alternate screen). */
+uint8_t run_linux_full_screen;
 static uint8_t run_linux_quiet;
 
-static void run_linux_arguments(char **arguments, size_t argument_count, const char *missing_message,
-                                uint8_t full_screen, uint8_t quiet);
-
-enum { LOAD_OK, LOAD_MISSING, LOAD_SIZE, LOAD_MEMORY, LOAD_READ };
-
-/* Lê um arquivo para páginas seguidas. Em caso de erro, quem chama volta a memória
- * ao ponto anterior (memory_reset_user). */
-static int load_executable(const char *name, uint64_t *first_page, uint32_t *size)
+int64_t run_linux_launch(const linux_launch_t *launch, void (*finished)(int status))
 {
-    enum { MAX_ELF_SIZE = 64u * 1024u * 1024u };
-    if (!ext4_read_start(name, size)) return LOAD_MISSING;
-    if (!*size || *size > MAX_ELF_SIZE) { ext4_read_end(); return LOAD_SIZE; }
-    uint64_t pages = (*size + 4095u) / 4096u;
-    for (uint64_t i = 0; i < pages; ++i) {
-        uint64_t page = memory_alloc_page();
-        if (!page || (i && page != *first_page + i * 4096u)) { ext4_read_end(); return LOAD_MEMORY; }
-        if (!i) *first_page = page;
-    }
-    uint8_t block[1024];
-    int ok = 1;
-    for (uint32_t offset = 0; ok && offset < *size; offset += sizeof(block)) {
-        ok = ext4_read_block(offset / sizeof(block), block);
-        uint32_t count = *size - offset < sizeof(block) ? *size - offset : sizeof(block);
-        uint8_t *destination = (uint8_t *)(uintptr_t)(*first_page + offset);
-        for (uint32_t i = 0; ok && i < count; ++i) destination[i] = block[i];
-    }
-    ext4_read_end();
-    return ok ? LOAD_OK : LOAD_READ;
+    console_shared = 1;
+    linux_launch_t program = *launch;
+    program.console = (uint8_t)(console - consoles);
+    int64_t pid = linux_launch(&program);
+    if (pid < 0) return pid;
+    console_reset();
+    console->program = (uint32_t)pid;
+    console->finished = finished;
+    return pid;
 }
 
-int run_linux_program(const char *const *arguments, size_t argument_count)
+/* No desktop o programa fica com o terminal e o resto continua; no modo texto,
+ * espera aqui. */
+void run_linux_wait(void)
 {
-    if (!linux_session_begin()) return -1;
-    uint64_t checkpoint = memory_checkpoint(), first_page = 0;
-    uint32_t size = 0;
-    int status = -1;
-    if (load_executable(arguments[0], &first_page, &size) == LOAD_OK)
-        status = linux_elf_run((const void *)(uintptr_t)first_page, size, arguments, argument_count);
-    memory_reset_user(checkpoint);
-    linux_session_end();
+    if (gui_desktop_active) return;
+    int status = console_program_wait(console->program);
+    run_linux_finished(status);
+    console_program_unread(console);
+}
+
+void run_linux_finished(int status)
+{
+    void (*finished)(int) = console->finished;
+    uint8_t silent = console->quiet || console->full_screen;
+    console->program = 0;
+    console->finished = 0;
+    console->quiet = console->full_screen = 0;
+    console_reset();
+    if (!finished && !status && silent) return;
+    if (console->x) put_char('\n'); /* after "^C" or an unfinished line */
+    if (finished) { finished(status); return; }
+    print("Processo encerrado com codigo "); print_u32((uint32_t)status); put_char('\n');
+}
+
+int run_linux_program(const char *const *arguments, size_t argument_count, volatile uint32_t *running)
+{
+    int job = pacman_job_current(), status;
+    console_shared = 1;
+    int64_t pid = linux_launch(&(linux_launch_t){ .arguments = arguments, .argument_count = argument_count,
+        .console = job ? LINUX_CONSOLE_CAPTURE : (uint8_t)(console - consoles) });
+    if (pid < 0) return -1;
+    *running = (uint32_t)pid;
+    if (job) (void)linux_launch_wait((uint32_t)pid, UINT64_MAX, &status);
+    else {
+        console_reset();
+        status = console_program_wait((uint32_t)pid);
+        console_reset();
+    }
+    *running = 0;
     return status;
+}
+
+static void print_launch_error(int64_t error, const char *missing_message)
+{
+    if (linux_elf_refused_fixed_dynamic())
+        print("Executavel nao-PIE (endereco fixo baixo, como o gcc do Arch): o maiOS\n"
+              "so carrega programas PIE. Para compilar C, use o clang (pacman -S clang).\n");
+    else if (error == -2) print(linux_launch_script() ? "Interpretador do script nao encontrado.\n" : missing_message);
+    else if (error == -5) print("Erro ao ler executavel do ext4.\n");
+    else if (error == -7) print("Argumentos demais.\n");
+    else if (error == -11) print("Limite de processos atingido; feche algum programa.\n");
+    else if (error == -12) print("Memoria insuficiente para carregar o executavel.\n");
+    else if (error == -13 || error == -21) print("Nao e um arquivo executavel.\n");
+    else if (error == -40) print("O interpretador do script tambem e um script; nao suportado.\n");
+    else print("ELF invalido, interpretador ausente ou recurso incompativel.\n");
 }
 
 void run_linux_file(char *command_arguments, const char *missing_message)
 {
-    uint8_t full_screen = run_linux_full_screen;
-    uint8_t quiet = run_linux_quiet;
-    run_linux_full_screen = 0;
-    run_linux_quiet = 0;
-    if (background_ssh_running) {
-        print("Use ssh-stop antes de iniciar outro executavel Linux.\n");
-        return;
-    }
-    if (gui_firefox_pending && task_current_id() == 0) {
-        print("Feche o Firefox antes de iniciar outro executavel Linux.\n");
-        return;
-    }
-    char *arguments[16];
+    uint8_t full_screen = run_linux_full_screen && gui_desktop_active, quiet = run_linux_quiet;
+    run_linux_full_screen = run_linux_quiet = 0;
+    const char *arguments[64];
     size_t argument_count = 0;
     char *cursor = command_arguments;
     while (argument_count < sizeof(arguments) / sizeof(arguments[0])) {
@@ -82,101 +98,19 @@ void run_linux_file(char *command_arguments, const char *missing_message)
         print("Uso: run EXECUTAVEL [ARGUMENTOS...]\n");
         return;
     }
-    /* Reservada antes de alocar: a memória é devolvida em pilha. */
-    if (!linux_session_begin()) {
-        print("Outro programa Linux esta em execucao (ou o pacman roda um script); aguarde.\n");
-        return;
+    scheduler_critical_enter(); /* a mensagem sai antes do que o programa escrever */
+    int64_t pid = run_linux_launch(&(linux_launch_t){ .arguments = arguments, .argument_count = argument_count }, 0);
+    if (pid >= 0) {
+        console->quiet = quiet;
+        console->full_screen = full_screen;
+        if (full_screen) {
+            static const char enter[] = "\033[?1049h\033[H\033[2J";
+            maios_linux_console_write(enter, sizeof(enter) - 1);
+        } else if (!quiet) print("Iniciando ELF64 Linux...\n");
     }
-    run_linux_arguments(arguments, argument_count, missing_message, full_screen, quiet);
-    linux_session_end();
-}
-
-static void run_linux_arguments(char **arguments, size_t argument_count, const char *missing_message,
-                                uint8_t full_screen, uint8_t quiet)
-{
-    uint64_t checkpoint = memory_checkpoint(), first_page = 0;
-    uint32_t size = 0;
-    int loaded = load_executable(arguments[0], &first_page, &size);
-    if (loaded != LOAD_OK) {
-        memory_reset_user(checkpoint);
-        print(loaded == LOAD_MISSING ? missing_message :
-              loaded == LOAD_SIZE ? "ELF vazio ou maior que o limite de 64 MiB.\n" :
-              loaded == LOAD_MEMORY ? "Memoria insuficiente para carregar o executavel.\n" :
-              "Erro ao ler executavel do ext4.\n");
-        return;
-    }
-
-    /* Scripts ("#!/usr/bin/ruby", "#!/usr/bin/env python3") run through
-     * their interpreter: INTERPRETADOR [ARG] SCRIPT ARGUMENTOS... */
-    const uint8_t *image = (const uint8_t *)(uintptr_t)first_page;
-    if (size > 2 && image[0] == '#' && image[1] == '!') {
-        static uint8_t script_depth;
-        static char script_command[INPUT_SIZE + 160];
-        char line[160];
-        size_t length = 0;
-        for (uint32_t i = 2; i < size && image[i] != '\n' && length + 1 < sizeof(line); ++i)
-            line[length++] = (char)image[i];
-        while (length && (line[length - 1] == '\r' || line[length - 1] == ' ' || line[length - 1] == '\t')) --length;
-        line[length] = 0;
-        memory_reset_user(checkpoint);
-        if (script_depth) {
-            print("O interpretador do script tambem e um script; nao suportado.\n");
-            return;
-        }
-        char *interpreter = line;
-        while (*interpreter == ' ' || *interpreter == '\t') ++interpreter;
-        char *option = interpreter;
-        while (*option && *option != ' ' && *option != '\t') ++option;
-        if (*option) {
-            *option++ = 0;
-            while (*option == ' ' || *option == '\t') ++option;
-        }
-        if (!*interpreter) { print("Script sem interpretador na linha #!.\n"); return; }
-        size_t used = 0;
-        const char *base = interpreter;
-        for (const char *p = interpreter; *p; ++p) if (*p == '/') base = p + 1;
-        if (streq(base, "env") && *option) {
-            /* "#!/usr/bin/env NAME": NAME from /usr/bin (bin is a link to it). */
-            char *program = option;
-            while (*option && *option != ' ' && *option != '\t') ++option;
-            if (*option) { *option++ = 0; while (*option == ' ' || *option == '\t') ++option; }
-            if (*program != '/') for (const char *p = "/usr/bin/"; *p; ++p) script_command[used++] = *p;
-            interpreter = program;
-        }
-        for (const char *p = interpreter; *p && used + 1 < sizeof(script_command); ++p) script_command[used++] = *p;
-        if (*option && used + 1 < sizeof(script_command)) {
-            script_command[used++] = ' ';
-            for (const char *p = option; *p && used + 1 < sizeof(script_command); ++p) script_command[used++] = *p;
-        }
-        for (size_t a = 0; a < argument_count; ++a) {
-            if (used + 1 < sizeof(script_command)) script_command[used++] = ' ';
-            for (const char *p = arguments[a]; *p && used + 1 < sizeof(script_command); ++p) script_command[used++] = *p;
-        }
-        script_command[used] = 0;
-        run_linux_full_screen = full_screen;
-        run_linux_quiet = quiet;
-        ++script_depth;
-        run_linux_file(script_command, "Interpretador do script nao encontrado.\n");
-        --script_depth;
-        return;
-    }
-
-    /* linux_elf_run resets the console first, so the alternate screen is
-       entered when the process starts (maios_linux_console_process_active). */
-    if (full_screen && gui_desktop_active) linux_full_screen_pending = 1;
-    else if (!quiet) print("Iniciando ELF64 Linux...\n");
-    int status = linux_elf_run((const void *)(uintptr_t)first_page, size,
-                               (const char *const *)arguments, argument_count);
-    linux_full_screen_pending = 0;
-    memory_reset_user(checkpoint);
-    if (status < 0 && linux_elf_refused_fixed_dynamic())
-        print("Executavel nao-PIE (endereco fixo baixo, como o gcc do Arch): o maiOS\n"
-              "so carrega programas PIE. Para compilar C, use o clang (pacman -S clang).\n");
-    else if (status < 0) print("ELF invalido, interpretador ausente ou recurso incompativel.\n");
-    else if (status || (!full_screen && !quiet)) {
-        if (cursor_x) put_char('\n'); /* after "^C" or an unfinished line */
-        print("Processo encerrado com codigo "); print_u32((uint32_t)status); put_char('\n');
-    }
+    scheduler_critical_leave();
+    if (pid < 0) print_launch_error(pid, missing_message);
+    else run_linux_wait();
 }
 
 /* Unknown shell commands are looked up like a PATH (/usr/local/bin, /usr/bin,

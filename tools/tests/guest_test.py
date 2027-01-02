@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Roda programas de teste DENTRO do maiOS, comandado pela serial.
 
-uso: guest_test.py ISO SIGNALS FILES NETWORK EVENTS PROC
+uso: guest_test.py ISO SIGNALS FILES NETWORK EVENTS PROC SESSIONS
 
-Sobe a ISO no QEMU com um disco vazio (não toca em images/), cria a conta, sai do
-desktop para o console de texto, roda os programas de tools/tests/guest e confere também o
+Sobe a ISO no QEMU com um disco vazio (não toca em images/), cria a conta, abre
+vários terminais no desktop, sai dele para o console de texto, roda os programas de tools/tests/guest e confere também o
 Ctrl+C digitado no terminal. No fim, passa o e2fsck no disco usado.
 """
 import os
@@ -32,6 +32,7 @@ JOURNAL = not OLD_DISK or os.environ.get("GUEST_TEST_JOURNAL", "1") != "0"
 class Guest:
     def __init__(self, iso, disk, work):
         path = os.path.join(work, "serial.sock")
+        self.monitor = os.path.join(work, "monitor.sock")
         self.log = b""
         self.position = 0
         with socket.socket() as probe:  # porta livre no hospedeiro para a 9000 do maiOS
@@ -42,7 +43,8 @@ class Guest:
             "-m", "4096M", "-cpu", "max", "-smp", CPUS, "-cdrom", iso, "-boot", "d",
             "-drive", f"if=none,id=d,file={disk},format=raw",
             "-device", "virtio-blk-pci,drive=d,disable-modern=on",
-            "-nic", f"user,model=e1000,hostfwd=tcp:127.0.0.1:{self.port}-:9000", "-monitor", "none", "-no-reboot",
+            "-nic", f"user,model=e1000,hostfwd=tcp:127.0.0.1:{self.port}-:9000", "-no-reboot",
+            "-monitor", f"unix:{self.monitor},server=on,wait=off",
             "-serial", f"unix:{path},server=on,wait=off"])
         self.serial = socket.socket(socket.AF_UNIX)
         for _ in range(100):
@@ -81,9 +83,50 @@ class Guest:
             self.serial.sendall(bytes([byte]))
             time.sleep(0.01)
 
+    def keys(self, *names):
+        """Teclas do PS/2: da serial, o desktop só lê o Esc."""
+        with socket.socket(socket.AF_UNIX) as monitor:
+            monitor.connect(self.monitor)
+            for name in names:
+                monitor.sendall(f"sendkey {name} 20\n".encode())
+                self.pause(0.05)
+            self.pause(0.3)
+
+    def type(self, text):
+        special = {" ": "spc", "/": "ro", "\n": "ret"}
+        self.keys(*(special.get(character, character) for character in text))
+
     def close(self):
         self.qemu.kill()
         self.qemu.wait()
+
+
+def sessions(guest):
+    """Programas em terminais diferentes ao mesmo tempo. O desktop não aparece na
+    serial: só os avisos do kernel de que um processo começou ou acabou."""
+    started, ended = "maiOS Linux: start", "maiOS Linux: (exit|killed)"
+    guest.pause(1)
+    guest.keys("meta_l-ret")
+    guest.pause(1)
+    guest.type("run /sessions servidor\n")
+    guest.expect(started)
+    guest.pause(0.7)
+    guest.keys("meta_l-ret")
+    guest.type("run /sessions cliente\n")
+    guest.expect(started)
+    guest.pause(0.7)
+    guest.keys("ctrl-c")
+    guest.expect(ended, 10)
+    guest.pause(0.3)
+    guest.type("run /sessions janela\n")
+    guest.expect(started)
+    guest.pause(0.7)
+    guest.keys("meta_l-q")
+    guest.expect(ended, 10)
+    guest.pause(0.5)
+    guest.keys("ctrl-c")  # o foco voltou ao servidor
+    guest.expect(ended, 10)
+    guest.pause(0.5)
 
 
 def scenario(guest):
@@ -94,6 +137,8 @@ def scenario(guest):
         guest.expect("[Ss]enha[^\n]*: ")
         guest.send(PASSWORD + "\n")
     guest.expect("Verificando credenciais")
+    guest.pause(6)
+    sessions(guest)
     for attempt in range(20):  # Esc no desktop, assim que ele abrir
         guest.pause(1)
         guest.send("\x1b")
@@ -104,10 +149,16 @@ def scenario(guest):
             if attempt == 19:
                 raise
 
+    guest.send("run sessions resultado\n")
+    result = guest.expect(r"SESSOES: (\d+) falhas em (\d+) verificacoes", 20)
+    print(result.group().decode())
+    failed = result.group(1) != b"0"
+    guest.expect("maiOs:.*# ")
+
     guest.send("run signals\n")
     result = guest.expect(r"SINAIS: (\d+) falhas em (\d+) verificacoes", 120)
     print(result.group().decode())
-    failed = result.group(1) != b"0"
+    failed |= result.group(1) != b"0"
     guest.expect("maiOs:.*# ")
 
     guest.send("run files\n")
@@ -273,7 +324,7 @@ def power_loss(iso, disk, work):
 
 
 def main():
-    iso, signals, files, network, events, proc = sys.argv[1:7]
+    iso, signals, files, network, events, proc, sessions_program = sys.argv[1:8]
     with tempfile.TemporaryDirectory() as work:
         disk = os.path.join(work, "disk.img")
         with open(disk, "wb") as image:
@@ -285,7 +336,7 @@ def main():
         if OLD_DISK and JOURNAL:
             subprocess.run(["tune2fs", "-j", disk], check=True, stdout=subprocess.DEVNULL)
         for program, name in ((signals, "signals"), (files, "files"), (network, "network"),
-                              (events, "events"), (proc, "procfs")):
+                              (events, "events"), (proc, "procfs"), (sessions_program, "sessions")):
             subprocess.run(["debugfs", "-w", "-R", f"write {program} {name}", disk],
                            check=True, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
         guest_pacman.prepare(disk, work)

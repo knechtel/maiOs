@@ -57,8 +57,8 @@ void gui_cursor_draw(void)
   "......#W#...",".....##W##..",".....#...#..","............"
  };
  if(!gui_fb)return;
- /* Over the browser view (not the taskbar) use the browser's cursor image. */
- if(gui_custom_cursor_active&&gui_mouse_y>=gui_bar_physical()){
+ /* Over a browser, its own cursor image. */
+ if(gui_custom_cursor_active){
   if(gui_custom_cursor_hidden)return;
   int left=gui_mouse_x-gui_custom_cursor_hot_x,top=gui_mouse_y-gui_custom_cursor_hot_y;
   gui_cursor_save(left,top,gui_custom_cursor_width,gui_custom_cursor_height);

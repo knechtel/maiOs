@@ -83,16 +83,6 @@ static void initialize(void)
     set_path(root, root_path);
 }
 
-void tmpfs_reset(void)
-{
-    scheduler_critical_enter();
-    memset(nodes, 0, sizeof(nodes));
-    memset(node_hashes, 0, sizeof(node_hashes));
-    pages_in_use = 0;
-    initialized = 0;
-    scheduler_critical_leave();
-}
-
 static tmpfs_node_t *node_at(unsigned int handle)
 {
     if (!handle || handle > TMPFS_NODE_COUNT || !nodes[handle - 1u].used) return 0;

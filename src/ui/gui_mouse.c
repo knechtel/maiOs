@@ -107,32 +107,7 @@ static void gui_mouse_apply(int old_buttons,int old_x,int old_y,int wheel,
  if(gui_mouse_y>=(int)gui_height)gui_mouse_y=gui_height-1;
  if(old_x!=gui_mouse_x||old_y!=gui_mouse_y)*cursor_moved=1;
  if((gui_mouse_buttons&1)&&!(old_buttons&1))*clicked=1;
- if(!gui_netsurf_active)return;
- int view_width,view_height;
- gui_netsurf_view_size(&view_width,&view_height);
- int view_y=gui_mouse_y-gui_bar_physical();
- int in_view=gui_mouse_x<view_width&&view_y>=0&&view_y<view_height;
- /* Taskbar buttons are laid out in logical units. */
- int bar_x=gui_logical(gui_mouse_x),on_bar=gui_logical(gui_mouse_y)<GUI_BAR_HEIGHT;
- int on_close_button=on_bar&&bar_x>=8&&bar_x<130;
- int on_max_button=on_bar&&bar_x>=gui_ui_width-230&&bar_x<gui_ui_width-88;
- int x=in_view?gui_mouse_x*(int)gui_browser_frame_width/view_width:-1;
- int y=in_view?view_y*(int)gui_browser_frame_height/view_height:-1;
- if(in_view&&(x!=gui_netsurf_x||y!=gui_netsurf_y)){
-  gui_netsurf_mouse_push(MAIOS_DISPLAY_POINTER,x,y,0,0);
-  gui_netsurf_x=x;gui_netsurf_y=y;
- }
- uint8_t changed=(uint8_t)(old_buttons^gui_mouse_buttons);
- if(on_close_button&&(changed&1u)&&(gui_mouse_buttons&1u)){
-  gui_netsurf_mouse_push(MAIOS_DISPLAY_QUIT,x,y,0,0);
- }else if(on_max_button&&(changed&1u)&&(gui_mouse_buttons&1u)){
-  gui_netsurf_set_maximized(!gui_netsurf_maximized);
- }else if(in_view){
-  for(int bit=0;bit<3;++bit)if(changed&(1u<<bit))
-   gui_netsurf_mouse_push(MAIOS_DISPLAY_BUTTON,x,y,bit==0?1:bit==1?2:4,
-                          (gui_mouse_buttons&(1u<<bit))!=0);
-  if(wheel)gui_netsurf_mouse_push(MAIOS_DISPLAY_AXIS,x,y,(uint32_t)wheel,0);
- }
+ gui_apps_pointer(old_buttons,wheel);
 }
 
 static void gui_vmmouse_poll(int *clicked,int *cursor_moved){
@@ -177,7 +152,6 @@ int gui_mouse_poll(void){
   gui_mouse_apply(old,old_x,old_y,wheel,&clicked,&cursor_moved);
  }
  if(gui_vmmouse)gui_vmmouse_poll(&clicked,&cursor_moved);
- if(cursor_moved&&gui_netsurf_active){gui_cursor_restore();gui_cursor_draw();}
  return clicked;
 }
 
@@ -189,7 +163,7 @@ void maios_busy_pump(void)
 {
     static uint64_t last_tick, last_second;
     if (pacman_job_current()) { kernel_lock_yield_if_contended(); return; }
-    if (!gui_desktop_active || !gui_fb || gui_netsurf_active || task_current_id() != 0) return;
+    if (!gui_desktop_active || !gui_fb || task_current_id() != 0) return;
     uint64_t now = scheduler_ticks();
     if (now == last_tick) return;
     last_tick = now;
@@ -198,14 +172,10 @@ void maios_busy_pump(void)
         (void)gui_mouse_poll();
         if (gui_mouse_x != old_x || gui_mouse_y != old_y) { gui_cursor_restore(); gui_cursor_draw(); }
     }
+    (void)gui_terminals_refresh();
+    (void)gui_apps_refresh();
     if (now / 100u != last_second) {
         last_second = now / 100u;
         gui_cursor_restore(); gui_clock_draw(); gui_cursor_draw();
     }
-}
-
-void maios_gui_poll_mouse(void)
-{
- if(gui_netsurf_active&&task_current_id()==0&&gui_mouse_available)
-  (void)gui_mouse_poll();
 }

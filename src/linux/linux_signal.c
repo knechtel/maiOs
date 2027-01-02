@@ -137,14 +137,12 @@ static void drop_queued(uint32_t pid, unsigned int task, uint64_t numbers)
             (numbers & BIT(queue[i].number))) queue[i].number = 0;
 }
 
-void linux_signal_reset(void)
+void linux_signal_start(unsigned int task)
 {
-    for (unsigned int task = 0; task < MAIOS_TASK_LIMIT; ++task) {
-        clear_thread(task);
-        process_pending[task] = stopped[task] = 0;
-        for (unsigned int i = 0; i < SIGNAL_COUNT; ++i) actions[task][i] = (signal_action_t){0};
-    }
-    for (unsigned int i = 0; i < QUEUE_SIZE; ++i) queue[i].number = 0;
+    clear_thread(task);
+    drop_queued(0, task, UINT64_MAX);
+    linux_signal_process_exit(task + 1u);
+    for (unsigned int i = 0; i < SIGNAL_COUNT; ++i) actions[task][i] = (signal_action_t){0};
 }
 
 void linux_signal_clone_thread(unsigned int parent, unsigned int child)

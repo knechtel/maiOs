@@ -4,6 +4,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "linux_console.h"
 
 #define INPUT_SIZE 1100
 
@@ -71,11 +72,18 @@ size_t autocomplete_argument(char *input, size_t length);
 int create_directory(const char *name);
 
 /* run.c */
-extern uint8_t run_linux_full_screen, linux_full_screen_pending;
+extern uint8_t run_linux_full_screen;
+/* Inicia um programa no terminal em uso; pid ou -errno. finished recebe o código
+ * de saída, no mesmo terminal (0: a mensagem comum). Quem chama ainda precisa de
+ * run_linux_wait(), que no modo texto espera o programa acabar. */
+int64_t run_linux_launch(const linux_launch_t *launch, void (*finished)(int status));
+void run_linux_wait(void);
+void run_linux_finished(int status); /* o programa do terminal em uso acabou */
 void run_linux_file(char *command_arguments, const char *missing_message);
 int run_from_path(const char *command);
-/* Sem mensagens: o código de saída, ou -1 se não pôde executar. */
-int run_linux_program(const char *const *arguments, size_t argument_count);
+/* Espera o programa, sem mensagens: o código de saída, ou -1 se não pôde executar.
+ * Enquanto ele roda, *running tem o pid. */
+int run_linux_program(const char *const *arguments, size_t argument_count, volatile uint32_t *running);
 
 /* cmd_system.c */
 int sync_and_hold_disk(void);

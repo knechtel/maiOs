@@ -1,5 +1,6 @@
 /* Servidor SSH (Dropbear): ssh-server e ssh-stop. */
 #include "console.h"
+#include "ext4_inode.h"
 #include "gui.h"
 #include "linux_elf.h"
 #include "net.h"
@@ -13,18 +14,15 @@ extern const uint8_t _binary_maios_ssh_shell_start[];
 extern const uint8_t _binary_maios_ssh_shell_end[];
 volatile int background_ssh_running;
 static volatile int background_ssh_stop;
-static unsigned int background_ssh_task;
-static uint16_t background_ssh_port;
+static volatile unsigned int background_ssh_task;
+static uint16_t ssh_port;
+static uint8_t ssh_foreground; /* num terminal, à espera de Ctrl+C */
 
+/* O servidor e tudo que ele inicia têm a própria pilha TCP e o próprio diretório. */
 int maios_background_ssh_context(void)
 {
-    return background_ssh_task &&
-           (task_current_id() == background_ssh_task || task_is_linux_user());
-}
-
-int maios_background_ssh_should_exit(void)
-{
-    return background_ssh_task && background_ssh_stop && task_current_id() == background_ssh_task;
+    unsigned int task = task_current_id();
+    return (background_ssh_task && task == background_ssh_task) || linux_task_owner(task) == LINUX_OWNER_SSH;
 }
 
 static int ensure_directory_path(const char *path)
@@ -71,33 +69,31 @@ static int ensure_ssh_filesystem(void)
     if (!ext4_chdir("/bin")) { (void)ext4_chdir(previous); return 0; }
     int shell_ok = ext4_write("sh", _binary_maios_ssh_shell_start,
         (size_t)(_binary_maios_ssh_shell_end - _binary_maios_ssh_shell_start));
+    uint32_t inode;
+    const ext4_info_t executable = { .mode = 0755 };
+    shell_ok = shell_ok && ext4_inode_number("/bin/sh", &inode) &&
+               ext4_inode_set(inode, EXT4_SET_MODE, &executable);
     (void)ext4_chdir(previous);
     return passwd_ok && shell_ok;
 }
 
-/* O Dropbear ainda usa a pilha TCP antiga (net.c); os outros programas, o netsock. */
-static int ssh_server_task = -1;
+static void ssh_finished(int status);
 
-int maios_ssh_server_context(void) { return ssh_server_task == (int)task_current_id(); }
-
-static int run_ssh_server(uint16_t port)
+static int64_t launch_ssh_server(int foreground)
 {
-    char port_buffer[6];
-    size_t digits = 0;
-    do { port_buffer[digits++] = (char)('0' + port % 10); port /= 10; } while (port);
-    for (size_t i = 0; i < digits / 2; ++i) {
-        char swap = port_buffer[i];
-        port_buffer[i] = port_buffer[digits - i - 1];
-        port_buffer[digits - i - 1] = swap;
-    }
-    port_buffer[digits] = '\0';
-    const char *arguments[] = {"dropbear", "-F", "-R", "-p", port_buffer};
-    ssh_server_task = (int)task_current_id();
-    int status = linux_elf_run(_binary_ssh_server_start,
-                         (size_t)(_binary_ssh_server_end - _binary_ssh_server_start),
-                         arguments, sizeof(arguments) / sizeof(arguments[0]));
-    ssh_server_task = -1;
-    return status;
+    static char port_text[6];
+    static const char *const arguments[] = {"dropbear", "-F", "-R", "-p", port_text};
+    char digits[6];
+    size_t count = 0, length = 0;
+    uint16_t port = ssh_port;
+    do { digits[count++] = (char)('0' + port % 10); port /= 10; } while (port);
+    while (count) port_text[length++] = digits[--count];
+    port_text[length] = 0;
+    linux_launch_t launch = { .arguments = arguments, .argument_count = sizeof(arguments) / sizeof(arguments[0]),
+        .image = _binary_ssh_server_start, .image_size = (size_t)(_binary_ssh_server_end - _binary_ssh_server_start),
+        .console = LINUX_CONSOLE_SSH, .owner = LINUX_OWNER_SSH };
+    net_background_ssh_reset(ssh_port);
+    return foreground ? run_linux_launch(&launch, ssh_finished) : linux_launch(&launch);
 }
 
 static void background_ssh_worker(void *argument)
@@ -106,14 +102,26 @@ static void background_ssh_worker(void *argument)
     background_ssh_task = task_current_id();
     ext4_chdir("/");
     while (!background_ssh_stop) {
-        net_background_ssh_reset(background_ssh_port);
-        if (run_ssh_server(background_ssh_port) != 0) break;
-        task_yield();
+        int status;
+        int64_t pid = launch_ssh_server(0);
+        if (pid < 0) break;
+        while (!linux_launch_wait((uint32_t)pid, scheduler_ticks() + 10u, &status))
+            if (background_ssh_stop) linux_owner_kill(LINUX_OWNER_SSH);
+        if (status) break;
     }
+    linux_owner_kill(LINUX_OWNER_SSH);
     net_background_ssh_reset(0);
     background_ssh_task = 0;
     background_ssh_stop = 0;
     background_ssh_running = 0;
+}
+
+static void ssh_finished(int status)
+{
+    linux_owner_kill(LINUX_OWNER_SSH); /* as conexões abertas */
+    net_background_ssh_reset(0);
+    ssh_foreground = 0;
+    print("Servidor SSH encerrado com codigo "); print_u32((uint32_t)status); put_char('\n');
 }
 
 static void start_ssh_server(char *options)
@@ -132,8 +140,7 @@ static void start_ssh_server(char *options)
         return;
     }
     if (background_ssh_running) { print("Servidor SSH ja esta em segundo plano.\n"); return; }
-    if (!linux_session_begin()) { print("Outro programa Linux esta em execucao; aguarde.\n"); return; }
-    linux_session_end();
+    if (ssh_foreground) { print("Servidor SSH ja esta ativo em outro terminal.\n"); return; }
     if (!network_stack_ready) { print("Rede indisponivel.\n"); return; }
     if (!disk_ready) { print("Disco indisponivel.\n"); return; }
     if (!net_tcp_listen_port_available(port)) { print("A porta ja esta em uso.\n"); return; }
@@ -142,8 +149,8 @@ static void start_ssh_server(char *options)
         return;
     }
 
+    ssh_port = port;
     if (token) {
-        background_ssh_port = port;
         background_ssh_stop = 0;
         background_ssh_running = 1;
         net_background_ssh_reset(port);
@@ -159,9 +166,12 @@ static void start_ssh_server(char *options)
     }
     print("Servidor SSH ativo na porta "); print_u32(port);
     print(". Autenticacao somente por chave; Ctrl+C encerra.\n");
-    int status = run_ssh_server(port);
-    if (status < 0) print("Falha ao iniciar o servidor SSH (ELF ou recurso incompativel).\n");
-    else { print("Servidor SSH encerrado com codigo "); print_u32((uint32_t)status); put_char('\n'); }
+    ssh_foreground = 1;
+    if (launch_ssh_server(1) < 0) {
+        net_background_ssh_reset(0);
+        ssh_foreground = 0;
+        print("Falha ao iniciar o servidor SSH (ELF ou recurso incompativel).\n");
+    } else run_linux_wait();
 }
 
 static void command_ssh_server(char *command)
@@ -175,7 +185,7 @@ static void command_ssh_stop(char *command)
     if (background_ssh_running) {
         background_ssh_stop = 1;
         net_background_ssh_interrupt();
-        while (background_ssh_running) task_yield();
+        while (background_ssh_running) task_sleep_one_tick();
         print("Servidor SSH em segundo plano encerrado.\n");
     } else print("Nenhum servidor SSH em segundo plano.\n");
 }

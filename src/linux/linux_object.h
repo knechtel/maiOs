@@ -17,7 +17,6 @@ typedef struct {
     uint32_t mode, uid, gid;
 } linux_object_stat_t;
 
-void linux_object_reset(void);
 void linux_object_release(unsigned int handle);
 uint32_t linux_object_poll(unsigned int handle); /* bits de poll */
 int64_t linux_object_read(unsigned int handle, uint64_t buffer, uint64_t count);

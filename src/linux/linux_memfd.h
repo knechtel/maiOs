@@ -4,7 +4,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-void linux_memfd_process_reset(void);
 void linux_memfd_process_fork(unsigned int parent, unsigned int child);
 void linux_memfd_process_exit(unsigned int group, int last_group_reference);
 int64_t linux_memfd_retain_right(uint64_t fd);

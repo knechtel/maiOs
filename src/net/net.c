@@ -6,6 +6,7 @@
 extern int maios_poll_keyboard_interrupt(void);
 extern void maios_clear_keyboard_interrupt(void);
 extern int maios_background_ssh_context(void);
+extern int linux_signal_interrupted(void);
 /* A background Django worker owns a separate listener and packet queue. */
 static unsigned int background_http_task;
 static volatile int primary_interrupt, background_http_interrupt, background_ssh_interrupt;
@@ -296,7 +297,7 @@ static int deliver_ipv4(uint32_t source,uint32_t destination,uint8_t protocol,co
     entry->source=source;entry->destination=destination;entry->protocol=protocol;entry->length=length;
     bytes_copy(entry->data,payload,length);
     queue->tail=(uint8_t)((queue->tail+1)%IPV4_QUEUE_SIZE);queue->count++;
-    if(queue==&background_http_queue)io_event_signal();
+    if(queue!=&primary_queue)io_event_signal();
     return 1;
 }
 
@@ -385,14 +386,18 @@ static void net_poll_frames(int poll_keyboard)
 
 void net_poll(void)
 {
-    int background_ssh = maios_background_ssh_context();
-    net_poll_frames(!background_ssh);
-    if (background_ssh) {
-        /* Linux socket syscalls run with interrupts masked. Let the local
-           shell run even while Dropbear is blocked waiting for a peer. */
-        static uint8_t ssh_poll_count;
-        if (++ssh_poll_count == 0) task_yield();
-    }
+    net_poll_frames(!maios_background_ssh_context());
+}
+
+/* Uma espera do SSH: dorme até chegar um pacote ou passar um tick. Ele espera
+   dentro de uma syscall, em seção crítica; girando, seguraria o kernel lock.
+   Devolve 1 se um sinal interrompeu. */
+static int ssh_wait(uint32_t seen)
+{
+    if(!maios_background_ssh_context())return 0;
+    if(linux_signal_interrupted())return 1;
+    if(!background_ssh_queue.count)io_event_wait(seen,scheduler_ticks()+1u);
+    return 0;
 }
 
 void net_poll_without_keyboard(void)
@@ -692,6 +697,8 @@ uint32_t net_get_dns(void){return dns_ip;}
 
 #define TCP_HEADER_SIZE 20u
 #define TCP_ACK_WAIT_LOOPS 10000000u
+#define TCP_SSH_WAIT_TICKS 1000u
+#define TCP_SSH_CLOSE_TICKS 20u /* o cliente pode já ter ido embora */
 
 static uint16_t tcp_checksum(uint32_t source,uint32_t destination,const uint8_t *segment,uint16_t length)
 {
@@ -918,9 +925,13 @@ int net_tcp_accept(uint16_t port)
                 }
             }
             /* Em segundo plano, dorme até chegar um pacote (ou o próximo tick). */
-            if(!tcp_server_progress()&&is_background_http_task())io_event_wait(seen,scheduler_ticks()+1u);
+            if(!tcp_server_progress()){
+                if(ssh_wait(seen)){tcp_state.connected=0;return -1;}
+                if(is_background_http_task())io_event_wait(seen,scheduler_ticks()+1u);
+            }
             continue;
         }
+        if(ssh_wait(seen))return -1;
         while(net_ipv4_receive(&ip,data,sizeof(data))==1){
             if(ip.protocol!=6||ip.length<TCP_HEADER_SIZE)continue;
             uint16_t header=(uint16_t)(data[12]>>4)*4;
@@ -931,8 +942,12 @@ int net_tcp_accept(uint16_t port)
             tcp_state.pending_length=0;tcp_state.pending_fin=0;tcp_state.connected=0;
             if(!tcp_send_segment(0x12,0,0))return 0;
             tcp_state.send_sequence++;
+            uint64_t ssh_deadline=scheduler_ticks()+TCP_SSH_WAIT_TICKS;
             for(uint32_t ackwait=0;ackwait<3000000u;ackwait++){
-                net_poll();uint8_t flags,payload[TCP_MSS];uint16_t length;uint32_t seq,ack;
+                uint32_t seen_ack=io_event_generation();
+                net_poll();
+                if(maios_background_ssh_context()&&(ssh_wait(seen_ack)||scheduler_ticks()>=ssh_deadline))return 0;
+                uint8_t flags,payload[TCP_MSS];uint16_t length;uint32_t seq,ack;
                 if(interrupt_pending){tcp_state.connected=0;return -1;}
                 int next=tcp_next_segment(&flags,&seq,&ack,payload,sizeof(payload),&length);
                 if(next==1&&(flags&0x04))return 0;
@@ -975,11 +990,19 @@ static int tcp_take_pending(uint8_t *data,uint16_t capacity,uint16_t *length)
     return 0;
 }
 
-static int tcp_wait_ack(uint32_t expected)
+/* ssh_ticks: quanto o SSH espera, que não gira (ver ssh_wait). */
+static int tcp_wait_ack(uint32_t expected,uint64_t ssh_ticks)
 {
     uint8_t payload[TCP_MSS],flags;uint16_t length;uint32_t sequence,acknowledgment;
+    uint64_t ssh_deadline=scheduler_ticks()+ssh_ticks;
     for(uint32_t wait=0;wait<TCP_ACK_WAIT_LOOPS;wait++){
+        uint32_t seen=io_event_generation();
         net_poll();
+        /* Um sinal comum não corta o envio no meio; só o prazo. */
+        if(maios_background_ssh_context()){
+            if(interrupt_pending||scheduler_ticks()>=ssh_deadline)return 0;
+            if(!background_ssh_queue.count)io_event_wait(seen,scheduler_ticks()+1u);
+        }
         int next;
         while((next=tcp_next_segment(&flags,&sequence,&acknowledgment,payload,sizeof(payload),&length))!=0){
             if(next<0){tcp_send_error=NET_TCP_SEND_ERROR_BAD_ACK_DATA;continue;}
@@ -1048,7 +1071,7 @@ int net_tcp_send(const uint8_t *data,uint16_t length)
             }
             uint32_t expected=tcp_state.send_sequence+length;
             tcp_state.send_sequence=expected;
-            if(tcp_wait_ack(expected)!=1){
+            if(tcp_wait_ack(expected,TCP_SSH_WAIT_TICKS)!=1){
                 if(tcp_send_error==NET_TCP_SEND_ERROR_NONE)
                     tcp_send_error=NET_TCP_SEND_ERROR_ACK_TIMEOUT;
                 return 0;
@@ -1100,6 +1123,13 @@ int net_tcp_receive(uint8_t *data,uint16_t capacity,uint16_t *length)
     return tcp_receive(data,capacity,length,10000000);
 }
 
+/* A conexão do SSH tem algo a ler (talvez só um ACK: aí a leitura não traz nada). */
+int net_tcp_receive_ready(void)
+{
+    net_poll();
+    return !tcp_state.connected||tcp_state.pending_length||tcp_state.pending_fin||background_ssh_queue.count;
+}
+
 int net_tcp_receive_nowait(uint8_t *data,uint16_t capacity,uint16_t *length)
 {
     int result=tcp_receive(data,capacity,length,1);
@@ -1115,7 +1145,7 @@ int net_tcp_close(void)
             int sent=tcp_send_segment(0x11,0,0);
             if(sent){
                 tcp_state.send_sequence++;
-                sent=tcp_wait_ack(tcp_state.send_sequence)==1;
+                sent=tcp_wait_ack(tcp_state.send_sequence,TCP_SSH_CLOSE_TICKS)==1;
             }
             slot->phase=0;
             tcp_server_active=-1;
@@ -1129,7 +1159,7 @@ int net_tcp_close(void)
         return 1;
     }
     if(!tcp_send_segment(0x11,0,0)){tcp_state.connected=0;return 0;}
-    tcp_state.send_sequence++;int result=tcp_wait_ack(tcp_state.send_sequence);
+    tcp_state.send_sequence++;int result=tcp_wait_ack(tcp_state.send_sequence,TCP_SSH_CLOSE_TICKS);
     tcp_state.connected=0;return result==1;
 }
 

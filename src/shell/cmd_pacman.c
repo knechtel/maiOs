@@ -74,24 +74,26 @@ void pacman_job_drain(void){
   if(pacman_job_finished){pacman_job_task=0;net_client_reserve(0);}
   return;
  }
- if(pacman_job_slot!=gui_terminal_current||term_cells!=term_shadow)return;
  uint32_t head=__atomic_load_n(&pacman_job_head,__ATOMIC_ACQUIRE);
+ console_t *previous=console_select(gui_terminal_console(pacman_job_slot));
  if(head!=pacman_job_tail){
   ++term_defer_flush;
   while(pacman_job_tail!=head){put_char(pacman_job_output[pacman_job_tail%PACMAN_JOB_OUTPUT]);++pacman_job_tail;}
   --term_defer_flush;
-  gui_terminal_flush(0);
+  gui_terminal_flush();
  }
+ (void)console_select(previous);
  if(pacman_job_finished&&pacman_job_tail==__atomic_load_n(&pacman_job_head,__ATOMIC_ACQUIRE)){
+  int slot=pacman_job_slot;
   pacman_job_task=0;pacman_job_slot=-1;net_client_reserve(0);
-  gui_console_char('\n');gui_terminal_prompt();
+  gui_terminal_done(slot);
  }
 }
 
 extern int maios_poll_keyboard_interrupt(void);
 extern void maios_clear_keyboard_interrupt(void);
 
-static volatile uint8_t pacman_script_running;
+static volatile uint32_t pacman_script_running; /* pid */
 
 /* A primeira vez cancela downloads e o script em execução; as outras, só o script. */
 void pacman_job_interrupt(void)
@@ -100,7 +102,7 @@ void pacman_job_interrupt(void)
     print(pacman_job_cancel ? "^C\n" : "^C (cancelando o pacman...)\n");
     pacman_job_cancel = 1;
     scheduler_critical_enter();
-    if (pacman_script_running) linux_tty_interrupt();
+    if (pacman_script_running) linux_launch_signal(pacman_script_running, 2); /* SIGINT */
     scheduler_critical_leave();
 }
 
@@ -173,22 +175,6 @@ static void report_package_installed(const char *name, const char *version)
     if (pacman_list_dependencies) print_declared_dependencies();
 }
 
-/* Reserva a sessão Linux, esperando o programa que a estiver usando. */
-static int wait_linux_session(void)
-{
-    int told = 0;
-    while (background_ssh_running || gui_firefox_pending || !linux_session_begin()) {
-        if (!told) print(":: Esperando outro programa Linux terminar para rodar o script (Ctrl+C pula)...\n");
-        told = 1;
-        if (maios_poll_keyboard_interrupt()) {
-            if (!pacman_job_current()) maios_clear_keyboard_interrupt();
-            return 0;
-        }
-        task_sleep_one_tick();
-    }
-    return 1;
-}
-
 /* Os scripts da transação. No desktop a saída vai para o terminal do pacman, e o
  * teclado e a tela continuam com o desktop. */
 static int run_transaction_script(const char *path)
@@ -199,16 +185,9 @@ static int run_transaction_script(const char *path)
         print("aviso: script nao executado: falta o pacote bash\n");
         return -1;
     }
-    if (!wait_linux_session()) { print("aviso: script nao executado\n"); return -1; }
     const char *arguments[] = {shell, path};
-    int job = pacman_job_current();
-    if (job) linux_console_capture = pacman_job_put;
-    pacman_script_running = 1;
-    int status = run_linux_program(arguments, 2);
-    pacman_script_running = 0;
-    if (job) linux_console_capture = 0;
-    else if (cursor_x) put_char('\n');
-    linux_session_end();
+    int status = run_linux_program(arguments, 2, &pacman_script_running);
+    if (!pacman_job_current() && console->x) put_char('\n');
     if (status < 0) print("erro: nao foi possivel executar /usr/bin/bash\n");
     return status;
 }
@@ -263,19 +242,9 @@ static void report_arch_install_error(void)
     put_char('.');put_char('\n');
 }
 
-/* Os scripts precisam da sessão Linux. A tarefa do desktop pode esperar por ela;
- * no modo texto não haveria como digitar ssh-stop enquanto isso. */
-static int pacman_scripts_blocked(void)
-{
-    if (pacman_job_current() || !background_ssh_running) return 0;
-    print("Use ssh-stop antes: os scripts dos pacotes nao rodam junto com o servidor SSH.\n");
-    return 1;
-}
-
 /* Executa a transação preparada e relata a falha. */
 static int pacman_commit(void)
 {
-    if (pacman_scripts_blocked()) return 0;
     archpkg_set_progress_callback(report_arch_extract_progress);
     int ok = transaction_commit();
     archpkg_set_progress_callback(0);
@@ -572,7 +541,6 @@ static void pacman_command(char *arguments)
         }
         if (refresh)
             print(":: As bases core/extra sao consultadas em archlinux.org a cada operacao; nada para sincronizar.\n");
-        if ((upgrade || target_count) && pacman_scripts_blocked()) return;
         archrepo_begin();
         if (upgrade && !pacman_upgrade_system(0)) return;
         if (!target_count) {

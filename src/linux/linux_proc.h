@@ -34,7 +34,6 @@ int64_t linux_proc_readlink(uint32_t node, char *target, size_t capacity);
 int64_t linux_proc_write(uint32_t node, const char *text, size_t length);
 
 /* Ciclo de vida, chamado por linux_compat.c e linux_elf.c. */
-void linux_proc_reset(unsigned int root_task);
 void linux_proc_task_started(unsigned int parent, unsigned int child, int process);
 /* A tarefa executou um programa: nome (sem o diretório) e argumentos. */
 void linux_proc_exec(unsigned int task, const char *path, const char *const *arguments, size_t count);

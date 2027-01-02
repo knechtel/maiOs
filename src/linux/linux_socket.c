@@ -340,28 +340,6 @@ static int sockaddr_write(uint64_t address, uint64_t length_pointer,
     return memory_copy_to_user(length_pointer, &length, sizeof(length)) ? 0 : -EFAULT;
 }
 
-void linux_socket_process_reset(void)
-{
-    socket_eagain_trace_count = 0;
-    socket_path_trace_count = 0;
-    socket_listener_trace_count = 0;
-    socket_data_trace_count = 0;
-    if (listening_socket >= 0) net_tcp_server_end();
-    else if (active_socket >= 0) (void)net_tcp_close();
-    for (unsigned int i = 0; i < SOCKET_COUNT; ++i) {
-        socket_release_rights(&sockets[i]);
-        if (sockets[i].net_tcp) netsock_tcp_close(sockets[i].net_tcp - 1);
-        if (sockets[i].net_udp) netsock_udp_close(sockets[i].net_udp - 1);
-        sockets[i] = (linux_socket_t){0};
-    }
-    for (unsigned int task = 0; task < MAIOS_TASK_LIMIT; ++task)
-        for (unsigned int fd = 0; fd < SOCKET_FD_LIMIT; ++fd)
-            task_fd_socket[task][fd] = 0;
-    for (unsigned int i = 0; i < SOCKET_COUNT; ++i) socket_references[i] = 0;
-    active_socket = listening_socket = -1;
-    linux_object_reset();
-}
-
 void linux_socket_process_fork(unsigned int parent_task, unsigned int child_task)
 {
     if (parent_task >= MAIOS_TASK_LIMIT || child_task >= MAIOS_TASK_LIMIT) return;
@@ -539,18 +517,13 @@ uint32_t linux_socket_poll(uint64_t fd)
     return events;
 }
 
-int linux_socket_poll_supported(uint64_t fd)
-{
-    linux_socket_t *socket = socket_get(fd);
-    return socket && (socket->is_local || socket->object || socket->net_tcp || socket->net_udp);
-}
-
 int linux_socket_read_ready(uint64_t fd)
 {
     linux_socket_t *socket = socket_get(fd);
     if (!socket) return 0;
     if (socket->net_tcp || socket->net_udp) return (linux_socket_poll(fd) & 0x019u) != 0;
-    if (!socket->is_local) return socket->state == SOCKET_CONNECTED;
+    if (!socket->is_local) /* o SSH: accept() espera lá dentro */
+        return socket->state == SOCKET_LISTENING || (socket->state == SOCKET_CONNECTED && net_tcp_receive_ready());
     if (socket->state == SOCKET_LISTENING) {
         if (socket->local_pending_count && socket_listener_trace_count < 8) {
             trace_local_path("listener readable", socket->local_path);

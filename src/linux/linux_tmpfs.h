@@ -20,11 +20,6 @@
 #define TMPFS_PATH_CAPACITY 512u
 #define TMPFS_NAME_MAX 255u
 
-/* Forgets every file without freeing pages. Called when a Linux session ends,
- * because memory_reset_user() reclaims the whole user page pool, including
- * the pages tmpfs took from it. */
-void tmpfs_reset(void);
-
 /* Builds the normalized absolute form of `path` (relative paths start at the
  * current ext4 directory). Returns 1 when it lies inside /tmp, 0 when it
  * belongs to ext4, or a negative errno when the path is invalid. */

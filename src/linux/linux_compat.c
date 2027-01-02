@@ -15,12 +15,12 @@
 #include "linux_job.h"
 #include "linux_signal.h"
 #include "linux_object.h"
+#include "linux_console.h"
 
 #include "scheduler.h"
 
 extern int maios_ssh_django_runserver(void);
 extern int maios_ssh_django_stop(void);
-extern void maios_linux_console_write(const char *, size_t);
 static void linux_print_hex64(uint64_t value);
 static void linux_trace_write(const char *text, size_t length);
 static void linux_trace_hex64(uint64_t value);
@@ -29,7 +29,6 @@ extern void maios_debug_write(const char *text, size_t length);
 #define LINUX_ENOSYS 38
 #define LINUX_EBADF 9
 #define LINUX_AT_FDCWD ((uint64_t)(int64_t)-100)
-#define LINUX_EXIT_SENTINEL ((int64_t)0x8000000000000000ull)
 /* Volta ao usuário pelos campos iret_* e fpu da área de syscall (boot.s). */
 #define LINUX_IRET_SENTINEL ((int64_t)0x8000000000000001ull)
 #define MSR_EFER 0xC0000080u
@@ -48,7 +47,7 @@ extern void maios_debug_write(const char *text, size_t length);
  * a da tarefa atual e o escalonador o troca junto com a tarefa, então ela não
  * serve como dado por CPU. O estado por CPU fica em percpu.h. */
 typedef struct {
-    uint64_t user_rsp, kernel_rsp, return_rsp, exit_code, kernel_rflags;
+    uint64_t user_rsp, kernel_rsp, unused[3];
     uint64_t iret_rip, iret_rflags, padding;
     uint8_t fpu[512] __attribute__((aligned(64)));
     uint64_t fault_vector, fault_error, fault_address;
@@ -64,7 +63,6 @@ static uint8_t linux_thread_stacks[MAIOS_TASK_LIMIT][LINUX_THREAD_STACK_SIZE]
     __attribute__((aligned(16)));
 static uint64_t linux_thread_clear_tid[MAIOS_TASK_LIMIT];
 static uint32_t linux_timer_ids[16];
-static uint32_t linux_timer_count;
 typedef struct {
     uint32_t id, clock_id, notify, signal_number, target_tid, owner_pid;
     uint64_t signal_value, deadline, interval;
@@ -80,15 +78,15 @@ typedef struct {
     uint8_t exited;
     uint8_t leader_exited;
     uint8_t vfork_active;
+    uint8_t launched;   /* de linux_launch(): quem o recolhe é uma tarefa do kernel */
+    uint8_t console;
+    uint8_t owner;
 } linux_process_t;
 static linux_posix_timer_t linux_timers[16];
 /* setitimer(ITIMER_REAL) e alarm, por processo (índice pid - 1), em ticks. */
 static struct { uint64_t deadline, interval; } linux_alarms[MAIOS_TASK_LIMIT];
-static unsigned int linux_root_task;
-/* exit_group ou sinal fatal numa thread do processo raiz: só a tarefa raiz
- * pode voltar a quem a iniciou, então a thread deixa o código para ela. */
-static uint8_t linux_root_exit_requested;
-static uint32_t linux_root_exit_code;
+/* Índice pid - 1. O pid 1 é um init sem programa: existe sempre, e os órfãos são
+ * dele. A tarefa 0 nunca roda um programa Linux. */
 static linux_process_t linux_processes[MAIOS_TASK_LIMIT];
 static uint8_t linux_wait_keys[MAIOS_TASK_LIMIT];
 static volatile uint64_t linux_wait_generations[MAIOS_TASK_LIMIT];
@@ -118,132 +116,213 @@ static linux_vm_layout_t *linux_vm_layout(unsigned int task)
 #define TTY_INTR 3u
 #define TTY_QUIT 28u
 #define TTY_SUSP 26u
-static uint32_t terminal_lflag = TTY_ECHO | TTY_ICANON | TTY_ISIG;
-static uint32_t terminal_iflag = 0x500u; /* ICRNL | IXON */
-extern int maios_linux_console_read_char(void);
-extern int maios_linux_console_input_ready(void);
-extern int maios_linux_console_paste_interrupted(void);
-extern void maios_linux_console_write(const char *, size_t);
-extern void maios_linux_console_unread(const uint8_t *text, size_t length);
+#define TTY_LFLAG (TTY_ECHO | TTY_ICANON | TTY_ISIG)
+#define TTY_IFLAG 0x500u /* ICRNL | IXON */
 extern int maios_background_ssh_context(void);
-extern void (*volatile linux_console_capture)(char c);
 
-/* Teclas já lidas do teclado que nenhum programa consumiu ainda. Ler antes de
- * alguém pedir é o que permite achar um Ctrl+C digitado enquanto o programa
- * calcula ou dorme. */
-static uint8_t tty_input[256];
-static size_t tty_input_head, tty_input_count;
-static uint8_t canonical_line[1024];
-static size_t canonical_length, canonical_offset;
-static uint8_t canonical_ready; /* a linha terminou (Enter ou Ctrl+D) */
+typedef struct {
+    uint32_t lflag, iflag;
+    uint8_t input[1024];  /* teclas que nenhum programa consumiu ainda */
+    size_t head, count;
+    uint8_t line[1024];
+    size_t length, offset;
+    uint8_t ready;        /* a linha terminou (Enter ou Ctrl+D) */
+} console_tty_t;
+/* O último é o dos programas sem terminal. */
+static console_tty_t console_ttys[LINUX_CONSOLES + 1];
 
-static void tty_flush(void)
+unsigned int linux_task_console(unsigned int task)
 {
-    tty_input_head = tty_input_count = 0;
-    canonical_length = canonical_offset = 0;
-    canonical_ready = 0;
+    uint32_t pid = task < MAIOS_TASK_LIMIT ? linux_process_pids[task] : 0;
+    return pid ? linux_processes[pid - 1u].console : LINUX_CONSOLE_NONE;
 }
 
-/* Passa o que o teclado tiver para tty_input. Com ISIG, Ctrl+C, Ctrl+\\ e
- * Ctrl+Z viram sinais em vez de entrada. */
-void linux_tty_poll(void)
+unsigned int linux_task_owner(unsigned int task)
 {
-    if (maios_background_ssh_context()) return;
-    if (tty_input_count == sizeof(tty_input) && maios_linux_console_paste_interrupted())
-        tty_input_head = tty_input_count = 0;
-    while (tty_input_count < sizeof(tty_input) && maios_linux_console_input_ready()) {
-        uint8_t key = (uint8_t)maios_linux_console_read_char();
-        if ((terminal_lflag & TTY_ISIG) &&
-            (key == TTY_INTR || key == TTY_QUIT || key == TTY_SUSP)) {
+    uint32_t pid = task < MAIOS_TASK_LIMIT ? linux_process_pids[task] : 0;
+    return pid ? linux_processes[pid - 1u].owner : LINUX_OWNER_NONE;
+}
+
+unsigned int linux_group_console(unsigned int group)
+{
+    for (unsigned int task = 1; task < MAIOS_TASK_LIMIT; ++task)
+        if (linux_process_pids[task] && task_linux_files_group(task) == group) return linux_task_console(task);
+    return LINUX_CONSOLE_NONE;
+}
+
+static unsigned int tty_index(void)
+{
+    unsigned int console = linux_task_console(task_current_id());
+    return console < LINUX_CONSOLES ? console : LINUX_CONSOLES;
+}
+
+linux_tty_t *linux_process_tty(void) { return &linux_console_ttys[tty_index()]; }
+
+static void tty_flush(console_tty_t *tty)
+{
+    tty->head = tty->count = 0;
+    tty->length = tty->offset = 0;
+    tty->ready = 0;
+}
+
+static void tty_push(console_tty_t *tty, uint8_t byte)
+{
+    if (tty->count == sizeof(tty->input)) return;
+    tty->input[(tty->head + tty->count++) % sizeof(tty->input)] = byte;
+}
+
+size_t linux_console_room(unsigned int console)
+{
+    return sizeof(console_ttys[0].input) - console_ttys[console].count;
+}
+
+void linux_console_input(unsigned int console, const uint8_t *text, size_t length)
+{
+    console_tty_t *tty = &console_ttys[console];
+    for (size_t i = 0; i < length; ++i) {
+        uint8_t key = text[i];
+        if ((tty->lflag & TTY_ISIG) && (key == TTY_INTR || key == TTY_QUIT || key == TTY_SUSP)) {
             char echo[2] = {'^', (char)(key + '@')};
-            if (!(terminal_lflag & TTY_NOFLSH)) tty_flush();
-            if (terminal_lflag & TTY_ECHO) maios_linux_console_write(echo, sizeof(echo));
+            if (!(tty->lflag & TTY_NOFLSH)) tty_flush(tty);
+            if (tty->lflag & TTY_ECHO) maios_console_write(console, echo, sizeof(echo));
             const linux_siginfo_t info = { .code = 0x80 }; /* SI_KERNEL */
-            (void)linux_job_signal(linux_console_tty.foreground, key == TTY_INTR ? LINUX_SIGINT :
+            (void)linux_job_signal(linux_console_ttys[console].foreground, key == TTY_INTR ? LINUX_SIGINT :
                                    key == TTY_QUIT ? LINUX_SIGQUIT : LINUX_SIGTSTP, &info);
-            continue;
-        }
-        tty_input[(tty_input_head + tty_input_count++) % sizeof(tty_input)] = key;
-        io_event_signal();
+        } else tty_push(tty, key);
     }
+    if (length) io_event_signal();
 }
 
-void linux_tty_interrupt(void)
+void linux_console_reply(unsigned int console, const char *text, size_t length)
+{
+    for (size_t i = 0; i < length; ++i) tty_push(&console_ttys[console], (uint8_t)text[i]);
+    if (length) io_event_signal();
+}
+
+int linux_console_take(unsigned int console)
+{
+    console_tty_t *tty = &console_ttys[console];
+    if (!tty->count) return -1;
+    int byte = tty->input[tty->head];
+    tty->head = (tty->head + 1u) % sizeof(tty->input);
+    --tty->count;
+    return byte;
+}
+
+void linux_console_restart(unsigned int console)
+{
+    tty_flush(&console_ttys[console]);
+    console_ttys[console].lflag = TTY_LFLAG;
+    console_ttys[console].iflag = TTY_IFLAG;
+}
+
+void linux_console_resized(unsigned int console)
 {
     const linux_siginfo_t info = { .code = 0x80 }; /* SI_KERNEL */
-    (void)linux_job_signal(linux_console_tty.foreground, LINUX_SIGINT, &info);
+    scheduler_critical_enter();
+    (void)linux_job_signal(linux_console_ttys[console].foreground, LINUX_SIGWINCH, &info);
+    scheduler_critical_leave();
+}
+
+void linux_console_hangup(unsigned int console)
+{
+    scheduler_critical_enter();
+    linux_tty_hangup(&linux_console_ttys[console]);
+    /* Quem continuar roda sem terminal: o console vai ser de outra janela. */
+    for (unsigned int i = 0; i < MAIOS_TASK_LIMIT; ++i)
+        if (linux_processes[i].used && linux_processes[i].console == console)
+            linux_processes[i].console = LINUX_CONSOLE_NONE;
+    tty_flush(&console_ttys[console]);
+    io_event_signal();
+    scheduler_critical_leave();
 }
 
 /* The Enter key is a carriage return, as on a real terminal; like Linux, the
  * tty turns it into '\n' only while ICRNL is set. Raw-mode programs (nano)
  * clear ICRNL and expect '\r': '\n' would be Ctrl+J. -1: nothing typed. */
-static int tty_next_char(void)
+static int tty_next_char(unsigned int console)
 {
-    while (tty_input_count) {
-        int ch = tty_input[tty_input_head];
-        tty_input_head = (tty_input_head + 1u) % sizeof(tty_input);
-        --tty_input_count;
+    const console_tty_t *tty = &console_ttys[console];
+    int ch;
+    while ((ch = linux_console_take(console)) >= 0) {
         if (ch == '\n') ch = '\r';
-        if (ch == '\r' && (terminal_iflag & 0x80u)) continue;      /* IGNCR */
-        if (ch == '\r' && (terminal_iflag & 0x100u)) ch = '\n';   /* ICRNL */
+        if (ch == '\r' && (tty->iflag & 0x80u)) continue;      /* IGNCR */
+        if (ch == '\r' && (tty->iflag & 0x100u)) ch = '\n';   /* ICRNL */
         return ch;
     }
     return -1;
 }
 
-static int tty_input_ready(void)
+static void tty_echo(unsigned int console, int ch)
 {
-    linux_tty_poll();
-    return tty_input_count || canonical_ready;
+    char text[2] = {(char)ch, 0};
+    size_t length = 1;
+    if (!(console_ttys[console].lflag & TTY_ECHO)) return;
+    if (ch == 0x1b) { text[0] = '^'; text[1] = '['; length = 2; }
+    else if (ch == 0x7f) text[0] = '\b';
+    else if (ch < 0x20 && ch != '\n' && ch != '\r' && ch != '\b' && ch != '\t') return;
+    maios_console_write(console, text, length);
 }
 
-/* read() do console. Dorme entre as consultas ao teclado: girar aqui com o
- * kernel lock parava os outros processos e os sinais. */
+static int tty_input_ready(void)
+{
+    unsigned int console = tty_index();
+    return console_ttys[console].count || console_ttys[console].ready || console == LINUX_CONSOLES;
+}
+
+/* read() do console: dorme até chegar uma tecla ou um sinal. */
 static int64_t tty_read(uint64_t address, uint64_t count)
 {
-    if (!count || maios_background_ssh_context() || linux_console_capture) return 0;
+    unsigned int console = tty_index();
+    console_tty_t *tty = &console_ttys[console];
+    if (!count || console == LINUX_CONSOLES) return 0;
     for (;;) {
-        int64_t allowed = linux_tty_access(&linux_console_tty, LINUX_SIGTTIN);
+        int64_t allowed = linux_tty_access(&linux_console_ttys[console], LINUX_SIGTTIN);
         if (allowed) return allowed;
         uint32_t seen = io_event_generation();
-        linux_tty_poll();
         int ch;
-        if (!(terminal_lflag & TTY_ICANON)) {
-            if ((ch = tty_next_char()) >= 0) {
+        if (!(tty->lflag & TTY_ICANON)) {
+            if ((ch = tty_next_char(console)) >= 0) {
                 uint8_t byte = (uint8_t)ch;
+                tty_echo(console, ch);
                 return memory_copy_to_user(address, &byte, 1) ? 1 : -14;
             }
         } else {
-            while (!canonical_ready && (ch = tty_next_char()) >= 0) {
+            while (!tty->ready && (ch = tty_next_char(console)) >= 0) {
                 if (ch == '\b' || ch == 0x7f) {
-                    if (canonical_length) --canonical_length;
+                    if (!tty->length) continue;
+                    while (tty->length > 1u && (tty->line[tty->length - 1u] & 0xc0u) == 0x80u) --tty->length;
+                    --tty->length;
+                    tty_echo(console, ch);
                     continue;
                 }
-                if (ch == 4) { canonical_ready = 1; break; }
-                canonical_line[canonical_length++] = (uint8_t)ch;
-                if (ch == '\n' || canonical_length == sizeof(canonical_line)) canonical_ready = 1;
+                if (ch == 4) { tty->ready = 1; break; }
+                tty_echo(console, ch);
+                tty->line[tty->length++] = (uint8_t)ch;
+                if (ch == '\n' || tty->length == sizeof(tty->line)) tty->ready = 1;
             }
-            if (canonical_ready) {
-                size_t length = canonical_length - canonical_offset;
+            if (tty->ready) {
+                size_t length = tty->length - tty->offset;
                 if (length > count) length = (size_t)count;
-                if (!memory_copy_to_user(address, canonical_line + canonical_offset, length)) return -14;
-                canonical_offset += length;
-                if (canonical_offset == canonical_length) {
-                    canonical_length = canonical_offset = 0;
-                    canonical_ready = 0;
+                if (!memory_copy_to_user(address, tty->line + tty->offset, length)) return -14;
+                tty->offset += length;
+                if (tty->offset == tty->length) {
+                    tty->length = tty->offset = 0;
+                    tty->ready = 0;
                 }
                 return (int64_t)length;
             }
         }
         if (linux_signal_interrupted()) return -LINUX_ERESTARTSYS;
-        (void)io_event_wait(seen, scheduler_ticks() + 1u);
+        (void)io_event_wait(seen, UINT64_MAX);
     }
 }
 
 static int64_t tty_write(uint64_t address, uint64_t count)
 {
-    if (terminal_lflag & TTY_TOSTOP) {
-        int64_t allowed = linux_tty_access(&linux_console_tty, LINUX_SIGTTOU);
+    unsigned int console = tty_index();
+    if (console_ttys[console].lflag & TTY_TOSTOP) {
+        int64_t allowed = linux_tty_access(&linux_console_ttys[console], LINUX_SIGTTOU);
         if (allowed) return allowed;
     }
     char buffer[256];
@@ -251,7 +330,7 @@ static int64_t tty_write(uint64_t address, uint64_t count)
     while (done < count) {
         size_t size = count - done < sizeof(buffer) ? (size_t)(count - done) : sizeof(buffer);
         if (!memory_copy_from_user(buffer, address + done, size)) return done ? (int64_t)done : -14;
-        maios_linux_console_write(buffer, size);
+        maios_console_write(linux_task_console(task_current_id()), buffer, size);
         done += size;
     }
     return (int64_t)done;
@@ -703,12 +782,7 @@ static int64_t linux_duplicate_fd(uint64_t source, uint64_t target)
     return linux_pty_dup_to(source, target);
 }
 extern void linux_syscall_entry(void);
-extern void maios_linux_console_write(const char *, size_t);
-extern void maios_linux_console_set_echo(int enabled);
-extern void maios_linux_console_reset(void);
-extern void maios_linux_console_size(unsigned short *rows, unsigned short *cols);
-extern int maios_background_ssh_should_exit(void);
-extern void maios_gui_poll_mouse(void);
+extern void maios_linux_console_write(const char *text, size_t length);
 extern int64_t maios_realtime_offset(void);
 
 
@@ -740,15 +814,15 @@ uint32_t linux_task_pid(unsigned int task)
 int linux_process_exists(uint64_t pid)
 {
     if (!pid || pid > MAIOS_TASK_LIMIT) return 0;
-    if (pid == 1) return linux_process_pids[linux_root_task] == 1u;
+    if (pid == 1) return 1;
     /* Encerrado e sem pai: ninguém vai fazer wait, já não existe. */
     const linux_process_t *process = &linux_processes[pid - 1u];
-    return process->used && (!process->exited || process->parent_pid);
+    return process->used && (!process->exited || process->parent_pid || process->launched);
 }
 
 int linux_process_alive(uint32_t pid)
 {
-    return linux_process_exists(pid) && !linux_processes[pid - 1u].exited;
+    return pid != 1u && linux_process_exists(pid) && !linux_processes[pid - 1u].exited;
 }
 
 uint32_t linux_process_parent(uint32_t pid) { return linux_processes[pid - 1u].parent_pid; }
@@ -757,16 +831,14 @@ uint32_t linux_process_parent(uint32_t pid) { return linux_processes[pid - 1u].p
 
 uint32_t linux_thread_id(uint32_t pid, unsigned int task)
 {
-    if (task >= MAIOS_TASK_LIMIT || !pid || linux_process_pids[task] != pid) return 0;
-    return pid == 1u && task == linux_root_task ? 1u : task + 1u;
+    if (pid == 1u) return task ? 0 : 1u; /* o init */
+    return task < MAIOS_TASK_LIMIT && pid && linux_process_pids[task] == pid ? task + 1u : 0;
 }
 
-/* gettid() do processo raiz é o número da tarefa dele, que pode não ser a 0: os
- * dois números valem. */
 unsigned int linux_thread_task(uint32_t pid, uint32_t tid)
 {
     if (!tid || tid > MAIOS_TASK_LIMIT) return MAIOS_TASK_LIMIT;
-    if (pid == 1u && tid == 1u) return linux_root_task;
+    if (pid == 1u) return tid == 1u ? 0 : MAIOS_TASK_LIMIT;
     return linux_process_pids[tid - 1u] == pid ? tid - 1u : MAIOS_TASK_LIMIT;
 }
 
@@ -774,9 +846,9 @@ int linux_process_info(uint32_t pid, linux_process_info_t *info)
 {
     if (!linux_process_exists(pid)) return 0;
     const linux_process_t *process = &linux_processes[pid - 1u];
-    *info = (linux_process_info_t){ .task = pid == 1u ? linux_root_task : pid - 1u,
+    *info = (linux_process_info_t){ .task = pid - 1u,
         .cpu_ticks = process_cpu_ticks[pid - 1u], .children_ticks = linux_children_ticks[pid - 1u] };
-    if (pid != 1u) { /* o raiz não usa a tabela */
+    if (pid != 1u) {
         info->parent = process->parent_pid ? process->parent_pid : 1u;
         info->exited = process->exited;
         info->exit_status = process->exited ? process->exit_status : 0;
@@ -791,10 +863,11 @@ int linux_process_info(uint32_t pid, linux_process_info_t *info)
 
 int linux_fd_describe(unsigned int group, unsigned int fd, char *text, size_t capacity)
 {
-    const char *name = 0;
+    char pty[16];
+    const char *name = pty;
     uint64_t inode = 0;
     if (group >= MAIOS_TASK_LIMIT || fd >= LINUX_FD_NUMBERS || !capacity) return 0;
-    if (!(name = linux_pty_fd_name(group, fd)) && !(name = linux_socket_fd_kind(group, fd, &inode))) {
+    if (!linux_pty_fd_name(group, fd, pty) && !(name = linux_socket_fd_kind(group, fd, &inode))) {
         if (linux_memfd_fd_used(group, fd)) name = "/memfd: (deleted)";
         else if (fd >= EVENTFD_FIRST && fd < EVENTFD_FIRST + EVENTFD_COUNT && task_event_fds[group][fd - EVENTFD_FIRST])
             name = "anon_inode:[eventfd]";
@@ -836,7 +909,7 @@ static int64_t linux_kill(int64_t pid, uint64_t number, const linux_siginfo_t *i
     if (pid <= 0) return linux_job_signal(pid ? (uint32_t)-pid : linux_job_group(self),
                                           (uint32_t)number, info);
     if (!linux_process_exists((uint64_t)pid)) return -3;
-    if (!number || linux_processes[pid - 1].exited) return 0;
+    if (!number || pid == 1 || linux_processes[pid - 1].exited) return 0; /* o init ignora todos */
     return linux_signal_send_process((uint32_t)pid, (uint32_t)number, info);
 }
 
@@ -978,6 +1051,8 @@ void linux_compat_cpu_init(void)
     __asm__ volatile("wrmsr" : : "c"(MSR_STAR), "a"((uint32_t)star), "d"((uint32_t)(star >> 32)));
     __asm__ volatile("wrmsr" : : "c"(MSR_LSTAR), "a"((uint32_t)lstar), "d"((uint32_t)(lstar >> 32)));
     __asm__ volatile("wrmsr" : : "c"(MSR_FMASK), "a"(0x4700u), "d"(0));
+    /* Seletores de usuário já no kernel: o iretq para o ring 3 não os troca. */
+    __asm__ volatile("movw %w0, %%ds; movw %w0, %%es; movw %w0, %%fs; movw %w0, %%gs" : : "r"(0x2b));
     wrmsr64(MSR_GS_BASE, 0);
     wrmsr64(MSR_KERNEL_GS_BASE, 0);
 }
@@ -985,6 +1060,9 @@ void linux_compat_cpu_init(void)
 void linux_compat_init(void)
 {
     linux_compat_cpu_init();
+    linux_fs_init();
+    linux_job_hold_ids();
+    for (unsigned int i = 0; i <= LINUX_CONSOLES; ++i) linux_console_restart(i);
     /* A tarefa 0 (kernel_main) começa com a sua área de syscall no GS. */
     wrmsr64(MSR_GS_BASE, (uint64_t)(uintptr_t)&syscall_cpus[0]);
 }
@@ -997,19 +1075,6 @@ void linux_scheduler_set_context(uint64_t fs_base, uint64_t gs_base,
     wrmsr64(MSR_GS_BASE, gs_base);
     wrmsr64(MSR_KERNEL_GS_BASE, kernel_gs_base);
     percpu_set_kernel_stack(kernel_stack);
-}
-
-void linux_set_kernel_stack(uint64_t stack_top)
-{
-    unsigned int id = task_current_id();
-    syscall_cpus[id].kernel_rsp = stack_top;
-    percpu_set_kernel_stack(stack_top);
-    task_set_current_kernel_stack(stack_top);
-    uint64_t cpu_base = (uint64_t)(uintptr_t)&syscall_cpus[id];
-    wrmsr64(MSR_FS_BASE, 0);
-    wrmsr64(MSR_GS_BASE, cpu_base);
-    wrmsr64(MSR_KERNEL_GS_BASE, 0);
-    task_set_current_cpu_context(0, cpu_base, 0);
 }
 
 void linux_set_program_break(uint64_t address)
@@ -1025,68 +1090,6 @@ void linux_exec_set_state(uint64_t user_stack)
     current_syscall_cpu()->user_rsp = user_stack;
     wrmsr64(MSR_FS_BASE, 0);
     wrmsr64(MSR_KERNEL_GS_BASE, 0);
-}
-
-void linux_process_reset(void)
-{
-    uint64_t flags = kernel_lock_irqsave();
-    task_kill_linux_threads();
-    linux_lifecycle_trace_count = 0;
-    linux_wait_trace_count = 0;
-    task_linux_files_reset();
-    linux_socket_process_reset();
-    linux_memfd_process_reset();
-    for (unsigned int i = 0; i < EVENTFD_OBJECT_COUNT; ++i) eventfds[i] = (__typeof__(eventfds[0])){0};
-    for (unsigned int task = 0; task < MAIOS_TASK_LIMIT; ++task)
-        for (unsigned int i = 0; i < EVENTFD_COUNT; ++i) task_event_fds[task][i] = 0;
-    for (unsigned int i = 0; i < EPOLL_OBJECT_COUNT; ++i) epolls[i] = (linux_epoll_t){0};
-    for (unsigned int task = 0; task < MAIOS_TASK_LIMIT; ++task)
-        for (unsigned int i = 0; i < EPOLL_COUNT; ++i) task_epoll_fds[task][i] = 0;
-    linux_pty_process_reset();
-    linux_fs_process_reset();
-    unsigned int root_task = task_current_id();
-    for (unsigned int i = 0; i < MAIOS_TASK_LIMIT; ++i) {
-        syscall_cpus[i].exit_code = 0;
-        syscall_cpus[i].user_rsp = 0;
-        syscall_cpus[i].kernel_rsp = 0;
-        syscall_cpus[i].return_rsp = 0;
-        syscall_cpus[i].kernel_rflags = 0;
-        linux_thread_clear_tid[i] = 0;
-    }
-    linux_timer_count = 0;
-    for (unsigned int i = 0; i < MAIOS_TASK_LIMIT; ++i) {
-        linux_processes[i] = (linux_process_t){0};
-        linux_wait_keys[i] = 0;
-        linux_wait_generations[i] = 0;
-        linux_vm_layouts[i] = (linux_vm_layout_t){0};
-        linux_process_pids[i] = i == root_task ? 1u : 0u;
-    }
-    for (unsigned int i = 0; i < 16; ++i) {
-        linux_timer_ids[i] = 0;
-        linux_timers[i] = (linux_posix_timer_t){0};
-    }
-    for (unsigned int i = 0; i < MAIOS_TASK_LIMIT; ++i)
-        linux_alarms[i].deadline = linux_alarms[i].interval = 0;
-    linux_root_task = root_task;
-    linux_root_exit_requested = 0;
-    process_cpu_ticks[0] = task_cpu_ticks[root_task] = 0; /* o programa novo começa do zero */
-    memset(linux_children_ticks, 0, sizeof(linux_children_ticks));
-    linux_proc_reset(root_task);
-    linux_signal_reset();
-    linux_job_reset(!maios_background_ssh_context());
-    /* O que foi digitado e nenhum programa leu fica para o shell do maiOS. */
-    if (!maios_background_ssh_context())
-        while (tty_input_count) {
-            maios_linux_console_unread(&tty_input[tty_input_head], 1);
-            tty_input_head = (tty_input_head + 1u) % sizeof(tty_input);
-            --tty_input_count;
-        }
-    tty_flush();
-    terminal_lflag = TTY_ECHO | TTY_ICANON | TTY_ISIG;
-    terminal_iflag = 0x500u;
-    maios_linux_console_reset();
-    wrmsr64(MSR_FS_BASE, 0);
-    kernel_lock_irqrestore(flags);
 }
 
 void linux_process_set_address_space(uint64_t address_space)
@@ -1114,6 +1117,153 @@ static void linux_reap_child(unsigned int slot)
     memory_destroy_address_space(child_space);
 }
 
+/* Recolhe os encerrados que ninguém vai esperar: os que perderam o pai (todos os
+ * do init) e os filhos de parent, se ele ignora SIGCHLD. */
+static void linux_reap_unwanted(uint32_t parent)
+{
+    int reaps = parent && linux_signal_reaps_children(parent);
+    for (unsigned int i = 1; i < MAIOS_TASK_LIMIT; ++i)
+        if (linux_processes[i].used && linux_processes[i].exited && !linux_processes[i].launched &&
+            (!linux_processes[i].parent_pid || (reaps && linux_processes[i].parent_pid == parent)))
+            linux_reap_child(i);
+}
+
+void linux_init_service(void)
+{
+    static uint64_t next;
+    if (scheduler_ticks() < next) return;
+    next = scheduler_ticks() + SCHEDULER_HZ / 2u;
+    scheduler_critical_enter();
+    linux_reap_unwanted(0);
+    scheduler_critical_leave();
+}
+
+/* Uma vaga para um processo de parent (0: o kernel), ou MAIOS_TASK_LIMIT. */
+static unsigned int linux_free_slot(uint32_t parent)
+{
+    linux_reap_unwanted(parent);
+    linux_job_hold_ids();
+    for (unsigned int slot = 1; slot < MAIOS_TASK_LIMIT; ++slot)
+        if (task_slot_available(slot) && !syscall_cpus[slot].kernel_rsp && !linux_processes[slot].used) return slot;
+    return MAIOS_TASK_LIMIT;
+}
+
+static uint64_t linux_kernel_stack(unsigned int slot)
+{
+    return (uint64_t)(uintptr_t)(linux_thread_stacks[slot] + LINUX_THREAD_STACK_SIZE);
+}
+
+static void linux_trace_lifecycle(const char *event, uint32_t pid, uint32_t parent)
+{
+    if (linux_lifecycle_trace_count++ >= 48) return;
+    linux_trace_write("maiOS Linux: ", 13);
+    linux_trace_write(event, strlen(event));
+    linux_trace_write(" pid=0x", 7);
+    linux_trace_hex64(pid);
+    linux_trace_write(" parent=0x", 10);
+    linux_trace_hex64(parent);
+    linux_trace_write("\n", 1);
+}
+
+/* ---- Programas iniciados pelo kernel (linux_console.h) ---- */
+
+static uint8_t linux_launch_keys[MAIOS_TASK_LIMIT];
+static volatile uint32_t linux_launch_generations[MAIOS_TASK_LIMIT];
+
+int64_t linux_process_start(const linux_start_t *start)
+{
+    const linux_launch_t *launch = start->launch;
+    linux_lifecycle_trace_count = linux_wait_trace_count = 0;
+    unsigned int slot = linux_free_slot(0);
+    if (slot == MAIOS_TASK_LIMIT) return -11;
+    const uint64_t registers[15] = {0};
+    if (task_create_linux_user(slot, registers, start->entry, start->stack, 0x202, 0, 0,
+                               (uint64_t)(uintptr_t)&syscall_cpus[slot], linux_kernel_stack(slot),
+                               start->address_space) < 0) return -11;
+    task_reset_fpu(slot);
+    syscall_cpus[slot].kernel_rsp = linux_kernel_stack(slot);
+    linux_processes[slot] = (linux_process_t){ .address_space = start->address_space, .used = 1, .launched = 1,
+                                               .console = launch->console, .owner = launch->owner };
+    uint32_t pid = linux_process_pids[slot] = slot + 1u;
+    process_cpu_ticks[slot] = linux_children_ticks[slot] = 0;
+    linux_alarms[slot].deadline = linux_alarms[slot].interval = 0;
+    linux_thread_clear_tid[slot] = 0;
+    linux_vm_layouts[slot] = (linux_vm_layout_t){ .program_break = (start->program_break + 4095u) & ~4095ull,
+                                                  .mmap_cursor = MAIOS_USER_BASE + 0x20000000ull };
+    linux_signal_start(slot);
+    if (launch->console < LINUX_CONSOLES) linux_console_restart(launch->console);
+    linux_job_start(pid, launch->console < LINUX_CONSOLES ? &linux_console_ttys[launch->console] : 0);
+    linux_fs_process_start(slot, start->path, start->directory);
+    linux_proc_task_started(0, slot, 1);
+    linux_proc_exec(slot, launch->arguments[0], start->arguments, start->argument_count);
+    linux_trace_lifecycle("start", pid, 0);
+    return pid;
+}
+
+int linux_launch_poll(uint32_t pid, int *status)
+{
+    int finished = 0;
+    scheduler_critical_enter();
+    const linux_process_t *process = &linux_processes[pid - 1u];
+    if (process->used && process->launched && process->exited) {
+        uint32_t code = process->exit_status;
+        *status = (code & 0x7fu) ? 128 + (int)(code & 0x7fu) : (int)(code >> 8 & 0xffu);
+        finished = 1;
+        linux_reap_child(pid - 1u);
+    }
+    scheduler_critical_leave();
+    return finished;
+}
+
+int linux_launch_wait(uint32_t pid, uint64_t deadline, int *status)
+{
+    for (;;) {
+        uint32_t seen = linux_launch_generations[pid - 1u];
+        if (linux_launch_poll(pid, status)) return 1;
+        if (scheduler_ticks() >= deadline) return 0;
+        uint64_t critical = scheduler_critical_suspend();
+        (void)task_block_on_if_u32_unchanged((uint64_t)(uintptr_t)&linux_launch_keys[pid - 1u],
+                                             &linux_launch_generations[pid - 1u], seen, deadline);
+        scheduler_critical_resume(critical);
+    }
+}
+
+void linux_launch_forget(uint32_t pid)
+{
+    scheduler_critical_enter();
+    linux_process_t *process = &linux_processes[pid - 1u];
+    if (process->used && process->launched) {
+        process->launched = 0;
+        if (process->exited) linux_reap_child(pid - 1u);
+    }
+    scheduler_critical_leave();
+}
+
+void linux_launch_signal(uint32_t pid, uint32_t number)
+{
+    const linux_siginfo_t info = { .code = 0x80 }; /* SI_KERNEL */
+    scheduler_critical_enter();
+    if (linux_process_alive(pid)) (void)linux_job_signal(linux_job_group(pid), number, &info);
+    scheduler_critical_leave();
+}
+
+void linux_owner_kill(unsigned int owner)
+{
+    const linux_siginfo_t info = { .code = 0x80 }; /* SI_KERNEL */
+    scheduler_critical_enter();
+    for (uint32_t pid = 2; pid <= MAIOS_TASK_LIMIT; ++pid)
+        if (linux_process_alive(pid) && linux_processes[pid - 1u].owner == owner)
+            (void)linux_signal_send_process(pid, LINUX_SIGKILL, &info);
+    scheduler_critical_leave();
+}
+
+/* O Dropbear ainda usa a pilha TCP antiga (net.c); os outros programas, o netsock. */
+int maios_ssh_server_context(void)
+{
+    uint32_t pid = linux_process_pids[task_current_id()];
+    return pid && linux_processes[pid - 1u].launched && linux_processes[pid - 1u].owner == LINUX_OWNER_SSH;
+}
+
 static int64_t linux_fork_process(uint64_t *saved_registers, uint64_t child_stack,
                                   int wait_for_exec, int clear_handlers)
 {
@@ -1125,20 +1275,7 @@ static int64_t linux_fork_process(uint64_t *saved_registers, uint64_t child_stac
      * espera do vfork, porque o execve do filho precisa dele. */
     fs_lock_enter();
     scheduler_critical_enter();
-    /* Filhos encerrados que ninguém vai esperar saem de cena aqui: os de quem
-     * ignora SIGCHLD e os que perderam o pai. */
-    int reaps = linux_signal_reaps_children(linux_process_pids[parent_task]);
-    for (unsigned int i = 1; i < MAIOS_TASK_LIMIT; ++i)
-        if (linux_processes[i].used && linux_processes[i].exited &&
-            (!linux_processes[i].parent_pid ||
-             (reaps && linux_processes[i].parent_pid == linux_process_pids[parent_task])))
-            linux_reap_child(i);
-    linux_job_hold_ids();
-    unsigned int slot;
-    for (slot = 1; slot < MAIOS_TASK_LIMIT; ++slot) {
-        if (task_slot_available(slot) && !syscall_cpus[slot].kernel_rsp &&
-            !linux_processes[slot].used) break;
-    }
+    unsigned int slot = linux_free_slot(linux_process_pids[parent_task]);
     if (slot == MAIOS_TASK_LIMIT) {
         scheduler_critical_leave();
         fs_lock_leave();
@@ -1154,8 +1291,7 @@ static int64_t linux_fork_process(uint64_t *saved_registers, uint64_t child_stac
     for (unsigned int i = 0; i < 15; ++i) registers[i] = saved_registers[i];
     registers[14] = 0; /* fork returns zero in the child */
     uint64_t child_user_stack = child_stack ? child_stack : current_syscall_cpu()->user_rsp;
-    uint64_t child_kernel_stack = (uint64_t)(uintptr_t)
-        (linux_thread_stacks[slot] + LINUX_THREAD_STACK_SIZE);
+    uint64_t child_kernel_stack = linux_kernel_stack(slot);
     uint64_t child_user_gs = rdmsr64(MSR_KERNEL_GS_BASE);
     int child_task = task_create_linux_user(slot, registers, saved_registers[12],
         child_user_stack, saved_registers[4],
@@ -1175,6 +1311,8 @@ static int64_t linux_fork_process(uint64_t *saved_registers, uint64_t child_stac
         .parent_pid = linux_process_pids[parent_task]
             ? linux_process_pids[parent_task] : parent_task + 1,
         .used = 1,
+        .console = (uint8_t)linux_task_console(parent_task),
+        .owner = (uint8_t)linux_task_owner(parent_task),
         .vfork_active = wait_for_exec != 0
     };
     linux_process_pids[child_task] = child_task + 1;
@@ -1184,15 +1322,7 @@ static int64_t linux_fork_process(uint64_t *saved_registers, uint64_t child_stac
     linux_signal_fork(parent_task, (unsigned int)child_task, clear_handlers);
     linux_proc_task_started(parent_task, (unsigned int)child_task, 1);
     *linux_vm_layout((unsigned int)child_task) = *linux_vm_layout(parent_task);
-    if (linux_lifecycle_trace_count < 48) {
-        linux_trace_write("maiOS Linux: fork pid=0x",
-                                  sizeof("maiOS Linux: fork pid=0x") - 1);
-        linux_trace_hex64((uint64_t)child_task + 1);
-        linux_trace_write(" parent=0x", 10);
-        linux_trace_hex64(linux_processes[child_task].parent_pid);
-        linux_trace_write("\n", 1);
-        ++linux_lifecycle_trace_count;
-    }
+    linux_trace_lifecycle("fork", (uint32_t)child_task + 1u, linux_processes[child_task].parent_pid);
     task_linux_files_clone(parent_task, (unsigned int)child_task, 0);
     linux_socket_process_fork(parent_task, (unsigned int)child_task);
     linux_fs_process_fork(parent_task, (unsigned int)child_task);
@@ -1414,7 +1544,8 @@ void linux_process_exec_stop_threads(void)
     }
 }
 
-static void linux_process_exit(uint32_t wait_status, int group_exit)
+/* Encerra a thread ou o processo atual (wait_status como em wait4). Não volta. */
+__attribute__((noreturn)) static void linux_process_exit(uint32_t wait_status, int group_exit)
 {
     unsigned int id = task_current_id();
     unsigned int pid = linux_process_pids[id];
@@ -1439,18 +1570,7 @@ static void linux_process_exit(uint32_t wait_status, int group_exit)
         if (!group_exit) goto exit_task;
         linux_stop_task(i, i == leader);
     }
-    if (linux_lifecycle_trace_count < 48) {
-        linux_trace_write("maiOS Linux: exit pid=0x",
-                                  sizeof("maiOS Linux: exit pid=0x") - 1);
-        linux_trace_hex64(pid);
-        linux_trace_write(" status=0x", 10);
-        linux_trace_hex64(process->exit_status & 0x7fu
-            ? 128u + (process->exit_status & 0x7fu) : process->exit_status >> 8);
-        linux_trace_write(" parent=0x", 10);
-        linux_trace_hex64(process->parent_pid);
-        linux_trace_write("\n", 1);
-        ++linux_lifecycle_trace_count;
-    }
+    linux_trace_lifecycle(process->exit_status & 0x7fu ? "killed" : "exit", pid, process->parent_pid);
     linux_vfork_complete(leader);
     process->exited = 1;
     linux_job_exit(pid);
@@ -1471,30 +1591,16 @@ static void linux_process_exit(uint32_t wait_status, int group_exit)
         (void)linux_signal_send_process(process->parent_pid, LINUX_SIGCHLD, &child_info);
         linux_wake_waiters(process->parent_pid);
     }
+    if (process->launched) {
+        ++linux_launch_generations[leader];
+        (void)task_wake_key((uint64_t)(uintptr_t)&linux_launch_keys[leader], UINT32_MAX);
+    }
 
 exit_task:
     scheduler_critical_leave();
     fs_lock_leave();
     task_yield();
     for (;;) __asm__ volatile("cli; hlt");
-}
-
-/* Encerra o processo atual (wait_status como em wait4). Só volta na tarefa
- * raiz, com o código de saída já guardado: quem chama a faz sair do modo
- * usuário por LINUX_EXIT_SENTINEL ou linux_signal_exit_stub. */
-static void linux_process_die(uint32_t wait_status)
-{
-    uint32_t code = (wait_status & 0x7fu) ? 128u + (wait_status & 0x7fu) : (wait_status >> 8) & 0xffu;
-    if (task_is_linux_user()) {
-        if (linux_process_pids[task_current_id()] == 1u) {
-            const linux_siginfo_t info = { .code = 0x80 };
-            if (!linux_root_exit_requested) linux_root_exit_code = code;
-            linux_root_exit_requested = 1;
-            (void)linux_signal_send_thread(linux_root_task, LINUX_SIGKILL, &info);
-        }
-        linux_process_exit(wait_status, 1);
-    }
-    current_syscall_cpu()->exit_code = linux_root_exit_requested ? linux_root_exit_code : code;
 }
 
 static uint64_t rdmsr64(uint32_t msr)
@@ -1589,7 +1695,6 @@ static void linux_report_exception(const char *kind, uint64_t vector, uint64_t e
 
 /* Quadro montado pelos stubs de boot.s: 15 registradores e o iretq. */
 enum { FRAME_RIP = 15, FRAME_CS, FRAME_RFLAGS, FRAME_RSP, FRAME_SS };
-extern void linux_signal_exit_stub(void);
 
 static linux_user_context_t frame_context(uint64_t *frame, uint8_t *fpu)
 {
@@ -1601,13 +1706,7 @@ static void frame_finish(uint64_t *frame, const linux_user_context_t *context, i
                          uint32_t fatal)
 {
     if (outcome == LINUX_DELIVER_FATAL) {
-        linux_process_die(fatal);
-        /* Tarefa raiz: o iretq cai em linux_signal_exit_stub, em ring 0. */
-        frame[FRAME_RIP] = (uint64_t)(uintptr_t)linux_signal_exit_stub;
-        frame[FRAME_CS] = 0x18;
-        frame[FRAME_RFLAGS] = 2;
-        frame[FRAME_RSP] = current_syscall_cpu()->kernel_rsp;
-        frame[FRAME_SS] = 0x10;
+        linux_process_exit(fatal, 1);
     } else if (outcome == LINUX_DELIVER_HANDLER) {
         frame[FRAME_RIP] = context->rip;
         frame[FRAME_RFLAGS] = context->rflags;
@@ -1950,7 +2049,6 @@ static uint32_t linux_select_events(uint64_t fd)
     uint32_t events;
     /* Sockets da pilha TCP antiga (servidor SSH) não sabem dizer se estão
      * prontos; quem usa select com eles conta com EAGAIN na leitura. */
-    if (linux_socket_fd_valid(fd) && !linux_socket_poll_supported(fd)) return 0x005u;
     (void)epoll_fd_event(fd, 0x005u, &events);
     return events;
 }
@@ -2093,10 +2191,7 @@ static int64_t linux_syscall_finish(uint64_t *registers, uint64_t number, int64_
     uint32_t fatal = LINUX_SIGSEGV;
     int outcome = returning && !linux_signal_return(&context) ? LINUX_DELIVER_FATAL :
         linux_signal_deliver(&context, returning ? 0 : &result, number, &fatal);
-    if (outcome == LINUX_DELIVER_FATAL) {
-        linux_process_die(fatal);
-        return LINUX_EXIT_SENTINEL;
-    }
+    if (outcome == LINUX_DELIVER_FATAL) linux_process_exit(fatal, 1);
     if (outcome == LINUX_DELIVER_NONE && !returning) {
         registers[12] = context.rip; /* recuado se a syscall recomeça */
         return result;
@@ -2133,7 +2228,7 @@ int64_t linux_syscall_dispatch(uint64_t *saved_registers)
         if (!fs_reported++) maios_linux_console_write(message, sizeof(message) - 1);
         fs_lock_release_all();
     }
-    if (result != LINUX_EXIT_SENTINEL) result = linux_syscall_finish(saved_registers, number, result);
+    result = linux_syscall_finish(saved_registers, number, result);
     kernel_lock_release();
     return result;
 }
@@ -2146,11 +2241,6 @@ static void linux_signal_broken_pipe(void)
 
 static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
 {
-    if (maios_background_ssh_should_exit()) {
-        current_syscall_cpu()->exit_code = 0;
-        return LINUX_EXIT_SENTINEL;
-    }
-    maios_gui_poll_mouse();
     uint64_t nr = saved_registers[14], a1 = saved_registers[8];
     uint64_t a2 = saved_registers[9], a3 = saved_registers[11];
     uint64_t a4 = saved_registers[5], a5 = saved_registers[7];
@@ -2189,7 +2279,7 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
         return epoll_wait_linux(a1, a2, a3, (int32_t)a4);
     }
     if (nr == MAIOS_SYS_DJANGO_RUNSERVER || nr == MAIOS_SYS_DJANGO_STOP) {
-        if (!linux_pty_fd_valid(0) || !linux_pty_fd_valid(1)) return -LINUX_EBADF;
+        if (!maios_background_ssh_context() || !linux_pty_fd_valid(0) || !linux_pty_fd_valid(1)) return -LINUX_EBADF;
         linux_fs_export_directory(); /* o servidor usa o diretório do shell SSH */
         return nr == MAIOS_SYS_DJANGO_RUNSERVER
             ? maios_ssh_django_runserver() : maios_ssh_django_stop();
@@ -2298,7 +2388,6 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
         timer->signal_value = a2 ? signal_value : id; timer->deadline = timer->interval = 0;
         timer->active = 0;
         linux_timer_ids[id - 1] = id;
-        if (id > linux_timer_count) linux_timer_count = id;
         return memory_copy_to_user(a3, &id, sizeof(id)) ? 0 : -14;
     }
     if (nr == 223) { /* timer_settime */
@@ -2705,7 +2794,9 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
     if (nr == 282 || nr == 283 || nr == 286 || nr == 287 || nr == 289 || nr == 294 ||
         (nr >= 253 && nr <= 255)) /* signalfd, timerfd e inotify */
         return linux_object_syscall(nr, a1, a2, a3, a4);
-    if (nr == 115) return 0; /* getgroups: nenhum grupo suplementar */
+    /* getgroups: nenhum grupo suplementar. O Dropbear, compilado para um usuário só,
+     * encerra a conexão se a chamada existir. */
+    if (nr == 115) return linux_task_owner(task_current_id()) == LINUX_OWNER_SSH ? -38 : 0;
     if (nr == 105 || nr == 106 || nr == 113 || nr == 114 || nr == 116 || nr == 117 || nr == 119)
         return 0; /* set*id, setgroups: tudo roda como root */
     if (nr == 118 || nr == 120) { /* getresuid / getresgid: maiOs runs as root */
@@ -3079,11 +3170,12 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
         if (linux_pty_fd_valid(a1)) return linux_pty_ioctl(a1, a2, a3);
         if (linux_socket_fd_valid(a1)) return linux_socket_ioctl(a1, a2, a3);
         if (!linux_fs_fd_console(a1)) return linux_fd_valid(a1) ? -25 : -LINUX_EBADF; /* ENOTTY */
-        int64_t job = linux_tty_job_ioctl(&linux_console_tty, 0, a2, a3);
+        console_tty_t *tty = &console_ttys[tty_index()];
+        int64_t job = linux_tty_job_ioctl(linux_process_tty(), 0, a2, a3);
         if (job <= 0) return job;
         if (a2 == 0x5401u || a2 == 0x802c542au) { /* TCGETS / TCGETS2 */
-            linux_kernel_termios_t termios = { .iflag = terminal_iflag, .oflag = 0x5u,
-                .cflag = 0xbfu, .lflag = terminal_lflag };
+            linux_kernel_termios_t termios = { .iflag = tty->iflag, .oflag = 0x5u,
+                .cflag = 0xbfu, .lflag = tty->lflag };
             termios.cc[0] = 3;  /* VINTR */
             termios.cc[1] = 28; /* VQUIT */
             termios.cc[2] = 127;/* VERASE */
@@ -3107,29 +3199,28 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
         if (a2 == 0x5402u || a2 == 0x5403u || a2 == 0x5404u ||
             a2 == 0x402c542bu || a2 == 0x402c542cu || a2 == 0x402c542du) {
             /* TCSETS* / TCSETS*2 */
-            int64_t allowed = linux_tty_access(&linux_console_tty, LINUX_SIGTTOU);
+            int64_t allowed = linux_tty_access(linux_process_tty(), LINUX_SIGTTOU);
             if (allowed) return allowed;
             linux_kernel_termios_t termios;
             if (a2 == 0x402c542bu || a2 == 0x402c542cu || a2 == 0x402c542du) {
                 linux_kernel_termios2_t termios2;
                 if (!memory_copy_from_user(&termios2, a3, sizeof(termios2))) return -14;
-                terminal_lflag = termios2.lflag;
-                terminal_iflag = termios2.iflag;
+                tty->lflag = termios2.lflag;
+                tty->iflag = termios2.iflag;
             } else {
                 if (!memory_copy_from_user(&termios, a3, sizeof(termios))) return -14;
-                terminal_lflag = termios.lflag;
-                terminal_iflag = termios.iflag;
+                tty->lflag = termios.lflag;
+                tty->iflag = termios.iflag;
             }
-            maios_linux_console_set_echo((terminal_lflag & 0x8u) != 0);
-            if (!(terminal_lflag & TTY_ICANON)) {
-                canonical_length = canonical_offset = 0;
-                canonical_ready = 0;
+            if (!(tty->lflag & TTY_ICANON)) {
+                tty->length = tty->offset = 0;
+                tty->ready = 0;
             }
             return 0;
         }
         if (a2 == 0x5413u) { /* TIOCGWINSZ */
             unsigned short rows, cols;
-            maios_linux_console_size(&rows, &cols);
+            maios_console_size(linux_task_console(task_id), &rows, &cols);
             linux_winsize_t size = {rows, cols, 0, 0};
             return memory_copy_to_user(a3, &size, sizeof(size)) ? 0 : -14;
         }
@@ -3152,15 +3243,7 @@ static int64_t linux_syscall_dispatch_locked(uint64_t *saved_registers)
         if (linux_memfd_fd_valid(a1)) return linux_memfd_read(a1, a2, a3, 0, 0);
         return linux_fs_fd_console(a1) ? tty_read(a2, a3) : linux_fs_read(a1, a2, a3, 0, 0);
     }
-    if (nr == 60 || nr == 231) {
-        if (nr == 231 && linux_process_pids[task_id] == 1u) {
-            linux_process_die((uint32_t)(a1 & 0xffu) << 8); /* de qualquer thread da raiz */
-            return LINUX_EXIT_SENTINEL;
-        }
-        if (task_is_linux_user()) linux_process_exit((uint32_t)(a1 & 0xffu) << 8, nr == 231);
-        current_syscall_cpu()->exit_code = a1 & 0xffu;
-        return LINUX_EXIT_SENTINEL;
-    }
+    if (nr == 60 || nr == 231) linux_process_exit((uint32_t)(a1 & 0xffu) << 8, nr == 231);
     static uint8_t reported[512]; /* cada chamada que falta aparece uma vez */
     if (nr < sizeof(reported) && !reported[nr]) {
         reported[nr] = 1;

@@ -25,7 +25,6 @@ void clipboard_paste_start(int bracketed);
 void clipboard_paste_stop(void);
 int clipboard_paste_waiting(void);
 int clipboard_paste_key(void); /* em Latin-1, sem as marcas */
-/* Próximo byte UTF-8; *echo recebe o caractere a ecoar, ou 0. */
-int clipboard_paste_byte(char *echo);
+int clipboard_paste_byte(void); /* em UTF-8, com as marcas */
 
 #endif

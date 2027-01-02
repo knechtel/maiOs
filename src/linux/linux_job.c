@@ -20,7 +20,7 @@ typedef struct {
 
 /* Índice pid - 1. Um processo encerrado mantém os seus até o wait. */
 static linux_job_t jobs[MAIOS_TASK_LIMIT];
-linux_tty_t linux_console_tty, linux_pty_tty;
+linux_tty_t linux_console_ttys[LINUX_CONSOLES + 1], linux_pty_ttys[LINUX_PTYS];
 
 static const linux_siginfo_t from_kernel = { .code = 0x80 }; /* SI_KERNEL */
 
@@ -30,13 +30,18 @@ static uint32_t current_pid(void)
     return pid && pid <= MAIOS_TASK_LIMIT ? pid : 1u;
 }
 
-void linux_job_reset(int console)
+/* O i-ésimo terminal: os consoles e depois os ptys. 0: acabaram. */
+static linux_tty_t *tty_at(unsigned int i)
 {
-    for (unsigned int i = 0; i < MAIOS_TASK_LIMIT; ++i) jobs[i] = (linux_job_t){0};
-    jobs[0] = (linux_job_t){ .group = 1, .session = 1, .executed = 1 };
-    linux_console_tty = console ? (linux_tty_t){ .session = 1, .foreground = 1 } : (linux_tty_t){0};
-    linux_pty_tty = (linux_tty_t){0};
-    linux_job_hold_ids();
+    return i < LINUX_CONSOLES ? &linux_console_ttys[i] :
+           i < LINUX_CONSOLES + LINUX_PTYS ? &linux_pty_ttys[i - LINUX_CONSOLES] : 0;
+}
+
+void linux_job_start(uint32_t pid, linux_tty_t *tty)
+{
+    jobs[0] = (linux_job_t){ .group = 1, .session = 1, .executed = 1 }; /* o init */
+    jobs[pid - 1u] = (linux_job_t){ .group = pid, .session = pid, .executed = 1 };
+    if (tty) *tty = (linux_tty_t){ .session = pid, .foreground = pid };
 }
 
 void linux_job_fork(uint32_t parent, uint32_t child)
@@ -55,8 +60,8 @@ void linux_job_hold_ids(void)
     for (unsigned int i = 0; i <= MAIOS_TASK_LIMIT; ++i) used[i] = 0;
     for (unsigned int i = 0; i < MAIOS_TASK_LIMIT; ++i)
         used[jobs[i].group] = used[jobs[i].session] = used[jobs[i].lost_foreground] = 1;
-    used[linux_console_tty.foreground] = used[linux_console_tty.session] = 1;
-    used[linux_pty_tty.foreground] = used[linux_pty_tty.session] = 1;
+    const linux_tty_t *tty;
+    for (unsigned int i = 0; (tty = tty_at(i)); ++i) used[tty->foreground] = used[tty->session] = 1;
     for (unsigned int i = 1; i < MAIOS_TASK_LIMIT; ++i) task_hold_slot(i, used[i + 1u]);
 }
 
@@ -116,8 +121,8 @@ static void release_tty(linux_tty_t *tty)
 void linux_job_exit(uint32_t pid)
 {
     if (jobs[pid - 1u].session == pid) {
-        if (linux_console_tty.session == pid) release_tty(&linux_console_tty);
-        if (linux_pty_tty.session == pid) release_tty(&linux_pty_tty);
+        linux_tty_t *tty;
+        for (unsigned int i = 0; (tty = tty_at(i)); ++i) if (tty->session == pid) release_tty(tty);
         hang_up(jobs[pid - 1u].lost_foreground);
     }
     if (links(linux_process_parent(pid), pid)) hang_up_if_stranded(jobs[pid - 1u].group);
@@ -185,12 +190,20 @@ int64_t linux_setsid(void)
 
 /* ---- Terminal ---------------------------------------------------------------- */
 
-linux_tty_t *linux_tty_current(void)
+linux_tty_t *linux_session_tty(uint32_t session)
 {
-    uint32_t session = jobs[current_pid() - 1u].session;
-    if (!session) return 0;
-    return linux_console_tty.session == session ? &linux_console_tty :
-           linux_pty_tty.session == session ? &linux_pty_tty : 0;
+    linux_tty_t *tty;
+    for (unsigned int i = 0; session && (tty = tty_at(i)); ++i) if (tty->session == session) return tty;
+    return 0;
+}
+
+linux_tty_t *linux_tty_current(void) { return linux_session_tty(jobs[current_pid() - 1u].session); }
+
+uint32_t linux_tty_device(const linux_tty_t *tty)
+{
+    if (tty >= linux_pty_ttys && tty < linux_pty_ttys + LINUX_PTYS)
+        return LINUX_PTY_DEVICE + (uint32_t)(tty - linux_pty_ttys);
+    return LINUX_CONSOLE_DEVICE + (uint32_t)(tty - linux_console_ttys);
 }
 
 void linux_tty_opened(linux_tty_t *tty)

@@ -206,18 +206,11 @@ int linux_proc_info(uint32_t node, linux_proc_info_t *info)
 /* ---- Nomes, argumentos e início de cada tarefa -------------------------------- */
 
 #define ARGUMENTS_MAX 4096u
-static char task_names[MAIOS_TASK_LIMIT][LINUX_TASK_NAME];
+static char task_names[MAIOS_TASK_LIMIT][LINUX_TASK_NAME] = { "init" };
 static uint64_t task_started[MAIOS_TASK_LIMIT];
 static char process_arguments[MAIOS_TASK_LIMIT][ARGUMENTS_MAX]; /* índice pid - 1 */
 static uint16_t process_arguments_length[MAIOS_TASK_LIMIT];
 static uint64_t processes_created;
-
-void linux_proc_reset(unsigned int root_task)
-{
-    memset(task_names, 0, sizeof(task_names));
-    memset(process_arguments_length, 0, sizeof(process_arguments_length));
-    if (root_task < MAIOS_TASK_LIMIT) task_started[root_task] = scheduler_ticks();
-}
 
 void linux_proc_task_started(unsigned int parent, unsigned int child, int process)
 {
@@ -633,14 +626,13 @@ static void maps(output_t *out, const linux_process_info_t *info)
 
 static char state_letter(uint32_t pid, const linux_process_info_t *info, unsigned int task)
 {
-    return info->exited ? 'Z' : linux_signal_stopped(pid) ? 'T' : task_run_state(task);
+    return info->exited ? 'Z' : linux_signal_stopped(pid) ? 'T' : pid == 1u ? 'S' : task_run_state(task);
 }
 
 static void process_stat(output_t *out, uint32_t pid, uint32_t tid, const linux_process_info_t *info, unsigned int task)
 {
     uint32_t session = (uint32_t)linux_getsid(pid), ticks = tid ? task_cpu_ticks[task] : info->cpu_ticks;
-    const linux_tty_t *tty = session && session == linux_console_tty.session ? &linux_console_tty :
-                             session && session == linux_pty_tty.session ? &linux_pty_tty : 0;
+    const linux_tty_t *tty = linux_session_tty(session);
     usage_t usage = memory_usage(info);
     uint64_t masks[5];
     linux_signal_masks(pid, task, masks);
@@ -657,7 +649,7 @@ static void process_stat(output_t *out, uint32_t pid, uint32_t tid, const linux_
     text(out, " ");
     number(out, session);
     text(out, " ");
-    number(out, !tty ? 0 : tty == &linux_console_tty ? LINUX_CONSOLE_DEVICE : LINUX_PTY_DEVICE);
+    number(out, tty ? linux_tty_device(tty) : 0);
     text(out, " ");
     if (tty) number(out, tty->foreground);
     else text(out, "-1");

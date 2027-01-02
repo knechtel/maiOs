@@ -56,7 +56,7 @@ typedef struct {
 enum { LINUX_DELIVER_NONE, LINUX_DELIVER_HANDLER, LINUX_DELIVER_FATAL };
 
 /* Ciclo de vida. */
-void linux_signal_reset(void);
+void linux_signal_start(unsigned int task); /* programa iniciado pelo kernel */
 void linux_signal_fork(unsigned int parent, unsigned int child, int clear_handlers);
 void linux_signal_clone_thread(unsigned int parent, unsigned int child);
 void linux_signal_exec(void);

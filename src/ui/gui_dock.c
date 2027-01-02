@@ -14,11 +14,12 @@ static int gui_dock_running(int target, int window)
 {
  (void)window;
  if (target == 1) {
-  for (int i = 0; i < GUI_TERMINALS; ++i) if (gui_terminals[i].open) return 1;
+  for (int i = 0; i < GUI_TERMINALS; ++i) if (gui_terminal_console(i)->open) return 1;
   return 0;
  }
  switch (target) {
  case 2: case 3: case 4: case 5: return gui_window_exists(target);
+ case 6: case 7: return gui_app_running(target);
  default: return 0;
  }
 }

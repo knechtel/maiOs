@@ -134,8 +134,8 @@ _Static_assert(sizeof(linux_statx_t) == 256, "Linux statx ABI must be 256 bytes"
  *
  * Every process of a browser opens and maps the same large files (libxul.so,
  * omni.ja). Copying them per open and again per mmap exhausted the user page
- * pool, and reread them from disk each time. Cached pages are loaded once per
- * Linux session and mapped copy-on-write: the cache holds one reference on
+ * pool, and reread them from disk each time. Cached pages are loaded once and
+ * mapped copy-on-write: the cache holds one reference on
  * each page, so a process's first write gets a private copy and the cached
  * contents never change. */
 #define CACHE_COUNT 64u
@@ -158,8 +158,8 @@ static uint8_t file_fds[MAIOS_TASK_LIMIT][FD_LIMIT];
 static uint8_t devnull_fds[MAIOS_TASK_LIMIT][DEVNULL_COUNT];
 static uint8_t file_cloexec[MAIOS_TASK_LIMIT][FD_LIMIT]; /* FD_CLOEXEC per descriptor */
 static char executable_paths[MAIOS_TASK_LIMIT][LINUX_PATH_MAX];
-/* Diretório atual de cada processo (caminho sem links, pode ser em /tmp). Vazio:
- * o do shell do maiOS que iniciou a sessão. */
+/* Diretório atual de cada processo (caminho sem links, pode ser em /tmp). Uma
+ * tarefa do kernel usa o do shell do maiOS. */
 static char working_directories[MAIOS_TASK_LIMIT][LINUX_PATH_MAX];
 static uint16_t file_masks[MAIOS_TASK_LIMIT]; /* umask */
 #define DEFAULT_UMASK 022u
@@ -401,10 +401,8 @@ static void inode_deleted(uint64_t key)
     linux_inotify_deleted(key);
 }
 
-static void linux_fs_set_executable_path_unlocked(const char *path)
+static void set_executable_path(unsigned int group, const char *path)
 {
-    unsigned int group = files_group();
-    if (group >= MAIOS_TASK_LIMIT) return;
     char *destination = executable_paths[group], absolute[LINUX_PATH_MAX];
     resolved_t file;
     destination[0] = 0;
@@ -413,7 +411,13 @@ static void linux_fs_set_executable_path_unlocked(const char *path)
         strcpy(destination, !resolve(absolute, 1, &file) && file.kind ? file.path : absolute);
 }
 
-int linux_fs_exec_lookup(const char *path, linux_exec_file_t *file)
+static void linux_fs_set_executable_path_unlocked(const char *path)
+{
+    unsigned int group = files_group();
+    if (group < MAIOS_TASK_LIMIT) set_executable_path(group, path);
+}
+
+int linux_fs_exec_lookup(const char *path, int any_mode, linux_exec_file_t *file)
 {
     char absolute[LINUX_PATH_MAX];
     resolved_t found;
@@ -429,7 +433,7 @@ int linux_fs_exec_lookup(const char *path, linux_exec_file_t *file)
         else if (found.temporary ? tmpfs_info(found.node, &temporary) : ext4_inode_info(found.inode, &info))
             mode = found.temporary ? temporary.mode : info.mode;
         /* Root também precisa de algum bit x para executar. */
-        if (found.kind != KIND_FILE || !(mode & 0111)) error = -LINUX_EACCES;
+        if (found.kind != KIND_FILE || (!any_mode && !(mode & 0111))) error = -LINUX_EACCES;
         file->inode = found.inode;
         file->node = found.node;
     }
@@ -494,6 +498,18 @@ static int user_path_at(uint64_t dirfd, uint64_t user_path, char absolute[LINUX_
 }
 
 /* O caminho só existe para open(): dispositivos e arquivos de rede gerados. */
+/* O número N de /dev/ttyN, se esse console existe; 0 se não. */
+static unsigned int console_number(const char *path)
+{
+    if (strncmp(path, "/dev/tty", 8) != 0 || !path[8] || path[8] == '0') return 0;
+    unsigned int number = 0;
+    for (const char *p = path + 8; *p; ++p) {
+        if (*p < '0' || *p > '9' || number > LINUX_CONSOLES) return 0;
+        number = number * 10u + (unsigned int)(*p - '0');
+    }
+    return number <= LINUX_CONSOLES ? number : 0;
+}
+
 static int is_special_path(const char *path)
 {
     return strncmp(path, "/dev/", 5) == 0 ||
@@ -558,6 +574,15 @@ static void cache_invalidate(uint32_t inode)
         }
 }
 
+/* Out of memory: gives back the files nobody has open. */
+static int cache_reclaim(void)
+{
+    int dropped = 0;
+    for (unsigned int i = 0; i < CACHE_COUNT; ++i)
+        if (caches[i].used && !caches[i].opens) { cache_drop(&caches[i]); dropped = 1; }
+    return dropped;
+}
+
 /* Finds or loads the cache entry for a file. Returns its index, or a negative errno (-ENOMEM: caller should fall back
  * to a private copy). */
 static int cache_acquire(uint32_t inode, uint32_t size)
@@ -589,7 +614,7 @@ static int cache_acquire(uint32_t inode, uint32_t size)
         if (!entry) return -LINUX_ENOMEM;
         cache_drop(entry);
     }
-    entry->used = 1;
+    entry->used = entry->opens = 1; /* aberto: cache_reclaim() não o tira no meio */
     entry->inode = inode;
     entry->size = size;
     uint32_t file_size = 0;
@@ -623,7 +648,6 @@ static int cache_acquire(uint32_t inode, uint32_t size)
     }
     ext4_read_end();
     if (result) { cache_drop(entry); return result; }
-    entry->opens = 1;
     entry->last_use = now;
     return (int)(entry - caches);
 }
@@ -802,26 +826,6 @@ static int release_file(unsigned int index)
     notify_file(&files[index], files[index].writable ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE);
     discard_file(&files[index]);
     return ok;
-}
-
-static void linux_fs_process_reset_unlocked(void)
-{
-    memset(file_fds, 0, sizeof(file_fds));
-    memset(file_cloexec, 0, sizeof(file_cloexec));
-    memset(file_refs, 0, sizeof(file_refs));
-    memset(devnull_fds, 0, sizeof(devnull_fds));
-    memset(executable_paths, 0, sizeof(executable_paths));
-    memset(working_directories, 0, sizeof(working_directories));
-    for (size_t i = 0; i < MAIOS_TASK_LIMIT; ++i) file_masks[i] = DEFAULT_UMASK;
-    for (size_t i = 0; i < FILE_OBJECT_COUNT; ++i) {
-        if (files[i].used) flush_file(&files[i]);
-        discard_file(&files[i]);
-    }
-    /* Called when a Linux session starts or ends; memory_reset_user() then
-     * reclaims every user page, including cached and tmpfs ones. */
-    memset(caches, 0, sizeof(caches));
-    cache_pages = 0;
-    tmpfs_reset();
 }
 
 static void linux_fs_process_fork_unlocked(unsigned int parent, unsigned int child)
@@ -1091,8 +1095,11 @@ static int64_t linux_fs_openat_unlocked(uint64_t dirfd, uint64_t user_path, uint
         file->inode = path[5] == 'u' ? 0x7ffe0009u : 0x7ffe0008u;
         return publish_file(group, descriptor, (unsigned int)index);
     }
-    if (strcmp(path, "/dev/console") == 0 ||
-        (strcmp(path, "/dev/tty") == 0 && linux_tty_current() == &linux_console_tty)) {
+    const linux_tty_t *own = linux_process_tty();
+    unsigned int console = console_number(path);
+    if (console && &linux_console_ttys[console - 1u] != own) return -LINUX_EACCES;
+    if (console || strcmp(path, "/dev/console") == 0 ||
+        (strcmp(path, "/dev/tty") == 0 && linux_tty_current() == own)) {
         int descriptor = find_descriptor(group, FD_FIRST);
         if (descriptor < 0) return -24;
         file_fds[group][descriptor] = FD_CONSOLE;
@@ -1418,14 +1425,20 @@ static int stat_resolved(const resolved_t *at, linux_stat_t *stat)
            at->temporary ? stat_tmpfs(at->node, stat) : stat_inode(at->inode, stat);
 }
 
+/* Um console aberto, ou /dev/ttyN de qualquer um (o ps procura o terminal de cada
+ * processo assim). */
+static linux_stat_t console_stat(const linux_tty_t *tty)
+{
+    uint32_t device = tty == &linux_console_ttys[LINUX_CONSOLES] ? 0x501u : linux_tty_device(tty);
+    return (linux_stat_t){ .st_dev = 1, .st_ino = device, .st_nlink = 1, .st_mode = 0020600,
+                           .st_rdev = device, .st_blksize = FILE_BLOCK_SIZE };
+}
+
 static int64_t linux_fs_fstat_unlocked(uint64_t fd, uint64_t user_stat)
 {
     if (linux_memfd_fd_valid(fd)) return linux_memfd_fstat(fd, user_stat);
     if (is_console(files_group(), fd)) {
-        linux_stat_t stat = {0};
-        stat.st_dev = 1; stat.st_ino = 1; stat.st_nlink = 1;
-        stat.st_mode = 0020600; /* console descriptors are character terminals */
-        stat.st_rdev = LINUX_CONSOLE_DEVICE; stat.st_blksize = FILE_BLOCK_SIZE;
+        linux_stat_t stat = console_stat(linux_process_tty());
         return memory_copy_to_user(user_stat, &stat, sizeof(stat)) ? 0 : -LINUX_EFAULT;
     }
     if (is_devnull(files_group(), fd)) {
@@ -1518,6 +1531,10 @@ static int64_t linux_fs_stat_path_unlocked(uint64_t dirfd, uint64_t user_path, i
     char path[LINUX_PATH_MAX];
     int error = user_path_at(dirfd, user_path, path);
     if (error) return error;
+    if (console_number(path)) {
+        linux_stat_t console = console_stat(&linux_console_ttys[console_number(path) - 1u]);
+        return memory_copy_to_user(user_stat, &console, sizeof(console)) ? 0 : -LINUX_EFAULT;
+    }
     if (is_special_path(path)) return -LINUX_ENOSYS; /* quem chama abre e usa fstat */
     resolved_t at;
     error = resolve(path, follow, &at);
@@ -2064,7 +2081,18 @@ int linux_fs_fd_path(unsigned int group, unsigned int fd, char *text, size_t cap
 {
     if (group >= MAIOS_TASK_LIMIT || !capacity) return 0;
     const char *name = 0, *suffix = "";
-    if (is_console(group, fd)) name = "/dev/console";
+    char console[16] = "/dev/console";
+    if (is_console(group, fd)) {
+        unsigned int number = linux_group_console(group) + 1u;
+        if (number <= LINUX_CONSOLES) {
+            char *end = console + sizeof("/dev/tty") - 1;
+            memcpy(console, "/dev/tty", sizeof("/dev/tty"));
+            if (number > 9) *end++ = (char)('0' + number / 10u);
+            *end++ = (char)('0' + number % 10u);
+            *end = 0;
+        }
+        name = console;
+    }
     else if (is_devnull(group, fd)) name = "/dev/null";
     else if (fd < FD_LIMIT && entry_is_file(file_fds[group][fd])) {
         const linux_file_t *file = &files[file_fds[group][fd] - 1u];
@@ -2082,10 +2110,14 @@ int linux_fs_fd_path(unsigned int group, unsigned int fd, char *text, size_t cap
 
 /* ---- Entradas públicas: cada uma segura o fs lock (fslock.h) ---------- */
 
-void linux_fs_process_reset(void)
+void linux_fs_process_start(unsigned int task, const char *path, const char *directory)
 {
+    unsigned int group = task_linux_files_group(task);
+    if (group >= MAIOS_TASK_LIMIT) return;
     fs_lock_enter();
-    linux_fs_process_reset_unlocked();
+    set_executable_path(group, path);
+    strcpy(working_directories[group], directory);
+    file_masks[group] = DEFAULT_UMASK;
     fs_lock_leave();
 }
 
@@ -2399,4 +2431,11 @@ void linux_fs_export_directory(void)
     fs_lock_enter();
     if (working_directory(path)) (void)ext4_chdir(path);
     fs_lock_leave();
+}
+
+void linux_fs_init(void)
+{
+    for (size_t i = 0; i < MAIOS_TASK_LIMIT; ++i) file_masks[i] = DEFAULT_UMASK;
+    memory_set_reclaim(cache_reclaim);
+    ext4_set_inode_changed(cache_invalidate);
 }

@@ -127,7 +127,11 @@ uint64_t memory_free_bytes(void)
     return total;
 }
 
-uint64_t memory_alloc_page(void)
+static int (*reclaim_pages)(void);
+
+void memory_set_reclaim(int (*reclaim)(void)) { reclaim_pages = reclaim; }
+
+static uint64_t take_page(void)
 {
     uint64_t page;
     if (free_page_count) page = (uint64_t)free_pages[--free_page_count] * PAGE_SIZE;
@@ -141,6 +145,14 @@ uint64_t memory_alloc_page(void)
         page = next_free_page;
         next_free_page += PAGE_SIZE;
     }
+    return page;
+}
+
+uint64_t memory_alloc_page(void)
+{
+    uint64_t page = take_page();
+    if (!page && reclaim_pages && reclaim_pages()) page = take_page();
+    if (!page) return 0;
     uint8_t *bytes = (uint8_t *)(uintptr_t)page;
     for (size_t i = 0; i < PAGE_SIZE; ++i) bytes[i] = 0;
     return page;
@@ -153,28 +165,6 @@ void memory_free_page(uint64_t physical_address)
         !page_in_ram(physical_address))
         return;
     free_pages[free_page_count++] = (uint32_t)(physical_address / PAGE_SIZE);
-}
-
-uint64_t memory_checkpoint(void)
-{
-    return next_free_page;
-}
-
-void memory_reset_user(uint64_t checkpoint)
-{
-    if (!checkpoint || checkpoint > next_free_page) return;
-    uint64_t *root = active_pml4;
-    for (unsigned int i = 1; i < 256; ++i) root[i] = 0;
-    free_page_count = 0;
-    uint64_t *active_pdpt = (uint64_t *)(uintptr_t)(root[0] & PAGE_ADDRESS);
-    for (unsigned int i = 256; i < 512; ++i) active_pdpt[i] = 0;
-    next_free_page = checkpoint;
-    current_range = range_at(checkpoint);
-    for (size_t i = 0; i < FREE_PAGE_CAPACITY; ++i) cow_page_mappings[i] = 0;
-    uint64_t cr3;
-    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
-    __asm__ volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
-    tlb_shootdown(cr3 & PAGE_ADDRESS, TLB_FLUSH);
 }
 
 uint64_t memory_current_address_space(void)
@@ -242,7 +232,7 @@ static void release_user_mapping(uint64_t entry)
     }
 }
 
-void memory_clear_user_space(uint64_t address_space)
+static void clear_user_space(uint64_t address_space)
 {
     if (!address_space) return;
     /* Outras CPUs ainda com este CR3 (ex.: threads mortas que não saíram da
@@ -286,7 +276,7 @@ void memory_destroy_address_space(uint64_t address_space)
 {
     if (!address_space || address_space == memory_current_address_space() ||
         address_space == memory_kernel_address_space()) return;
-    memory_clear_user_space(address_space);
+    clear_user_space(address_space);
     uint64_t *root = (uint64_t *)(uintptr_t)address_space;
     if (root[0] & PAGE_PRESENT) memory_free_page(root[0] & PAGE_ADDRESS);
     memory_free_page(address_space);
@@ -631,11 +621,6 @@ static int memory_map_user_page_cow_unsynced(uint64_t virtual_address, uint64_t 
 unsigned int memory_shared_page_mappings(uint64_t physical_address)
 {
     return shared_page_mappings[physical_address / PAGE_SIZE];
-}
-
-void memory_reset_shared_page_mappings(uint64_t physical_address)
-{
-    shared_page_mappings[physical_address / PAGE_SIZE] = 0;
 }
 
 int memory_user_page_mapped(uint64_t virtual_address)

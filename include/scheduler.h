@@ -23,8 +23,6 @@ unsigned int task_current_id(void);
 unsigned int task_linux_files_group(unsigned int task);
 void task_linux_files_clone(unsigned int parent, unsigned int child, int share);
 int task_linux_files_exit(unsigned int task, unsigned int *group);
-void task_linux_files_reset(void);
-void task_set_current_kernel_stack(uint64_t top);
 void task_set_current_address_space(uint64_t address_space);
 void task_set_current_cpu_context(uint64_t fs_base, uint64_t gs_base,
                                   uint64_t kernel_gs_base);
@@ -50,7 +48,7 @@ void task_set_interruptible(int interruptible);
 void task_interrupt(unsigned int id);
 void task_mark_exited(unsigned int id, int waitable);
 void task_reap(unsigned int id);
-void task_kill_linux_threads(void);
+void task_reset_fpu(unsigned int id);
 void task_yield(void);
 /* Se a tarefa atual foi encerrada por outra (ex.: exit_group numa outra CPU
  * enquanto esta esperava o kernel lock), sai dela e não volta. */

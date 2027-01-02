@@ -7,10 +7,12 @@
 /* Arquivo a executar: inode do ext4 ou nó do tmpfs (node != 0). */
 typedef struct { uint32_t inode, node; } linux_exec_file_t;
 /* Acha um executável pelo caminho (relativo ao diretório do processo) e confere
- * a permissão de execução. 0 ou -errno. */
-int linux_fs_exec_lookup(const char *path, linux_exec_file_t *file);
+ * a permissão de execução, a menos que any_mode. 0 ou -errno. */
+int linux_fs_exec_lookup(const char *path, int any_mode, linux_exec_file_t *file);
 
-void linux_fs_process_reset(void);
+void linux_fs_init(void);
+/* Programa iniciado pelo kernel. */
+void linux_fs_process_start(unsigned int task, const char *path, const char *directory);
 void linux_fs_process_fork(unsigned int parent, unsigned int child);
 void linux_fs_process_exit(unsigned int group, int last_group_reference);
 void linux_fs_set_executable_path(const char *path);

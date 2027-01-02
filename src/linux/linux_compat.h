@@ -14,15 +14,26 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "linux_console.h"
 
 void linux_compat_init(void);
+/* A parte do init que roda de tempos em tempos: devolve a memória dos órfãos
+ * encerrados. */
+void linux_init_service(void);
+/* Cria o processo de um programa já carregado em address_space (linux_elf.c), com
+ * o fs lock e em seção crítica: o pid ou -errno. */
+typedef struct {
+    const linux_launch_t *launch;
+    const char *const *arguments; /* os finais, com o interpretador de um script */
+    size_t argument_count;
+    const char *path, *directory;
+    uint64_t address_space, entry, stack, program_break;
+} linux_start_t;
+int64_t linux_process_start(const linux_start_t *start);
 int64_t linux_syscall_dispatch(uint64_t *saved_registers);
 /* MSRs de syscall da CPU atual (BSP via linux_compat_init, APs no boot). */
 void linux_compat_cpu_init(void);
-int linux_enter_user(uint64_t entry, uint64_t user_stack, uint64_t kernel_stack);
-void linux_set_kernel_stack(uint64_t stack_top);
 void linux_set_program_break(uint64_t address);
-void linux_process_reset(void);
 void linux_process_set_address_space(uint64_t address_space);
 void linux_process_exec_stop_threads(void);
 void linux_exec_set_state(uint64_t user_stack);
@@ -30,11 +41,6 @@ void linux_exec_set_state(uint64_t user_stack);
  * registradores + iretq) e o estado de FPU salvo com fxsave. */
 void linux_user_exception(uint64_t *frame, uint8_t *fpu);
 void linux_interrupt_signals(uint64_t *frame, uint8_t *fpu);
-/* Lê o teclado para o terminal dos programas Linux e transforma Ctrl+C,
- * Ctrl+\ e Ctrl+Z em sinais. Em seção crítica ou numa syscall. */
-void linux_tty_poll(void);
-/* Ctrl+C para o grupo em primeiro plano, sem passar pelo teclado. */
-void linux_tty_interrupt(void);
 /* Fills buffer with random bytes: RDRAND when the CPU has it, otherwise a
  * TSC-seeded generator (not cryptographic, but never fails). */
 void linux_random_bytes(uint8_t *buffer, size_t length);
